@@ -1,5 +1,6 @@
 use crate::{
     Checkpoint,
+    deepseek::{DeepSeek, DeepSeekPromptSnap},
     inkling2::{Inkling2, Inkling2PromptSnap},
     mistral5::{Mistral5, Mistral5PromptSnap},
     muse_glimmer::{MuseGlimmer, MuseGlimmerPromptSnap},
@@ -10,6 +11,7 @@ use crate::{
 use std::sync::Arc;
 
 pub(crate) enum PromptSnapshot {
+    DeepSeek(DeepSeekPromptSnap),
     Inkling2(Inkling2PromptSnap),
     Mistral5(Mistral5PromptSnap),
     MuseGlimmer(MuseGlimmerPromptSnap),
@@ -20,6 +22,7 @@ pub(crate) enum PromptSnapshot {
 impl PromptSnapshot {
     pub(crate) fn pos(&self) -> usize {
         match self {
+            Self::DeepSeek(s) => s.pos,
             Self::Inkling2(s) => s.pos,
             Self::Mistral5(s) => s.pos,
             Self::MuseGlimmer(s) => s.pos,
@@ -59,6 +62,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
 }
 
 enum State {
+    DeepSeek(DeepSeek),
     Inkling2(Inkling2),
     MuseGlimmer(MuseGlimmer),
     Qwen35(Qwen35),
@@ -109,14 +113,23 @@ impl Checkpoint {
                 State::Inkling2(Inkling2::new(self)?)
             }
             "muse_glimmer" | "muse_glimmer_text" => State::MuseGlimmer(MuseGlimmer::new(self)?),
+            "deepseek_v41"
+            | "deepseek_v41_text"
+            | "deepseek_v3"
+            | "deepseek_v3_text"
+            | "deepseek_v32"
+            | "deepseek_v4"
+            | "deepseek_v2" => State::DeepSeek(DeepSeek::new(self, max_model_len)?),
             _ => return Err(format!("unsupported text model_type: {kind}")),
         };
         let vocab = match &state {
+            State::DeepSeek(s) => s.vocab_size(),
             State::Inkling2(s) => s.vocab_size(),
             State::MuseGlimmer(s) => s.vocab_size(),
             _ => vocab,
         };
         let limit = match &mut state {
+            State::DeepSeek(s) => model_max.min(s.context_limit()),
             State::Inkling2(s) => {
                 if let Some(req) = max_model_len {
                     s.set_context_limit(req);
@@ -181,6 +194,7 @@ impl Decoder<'_> {
             return None;
         }
         match &mut self.state {
+            State::DeepSeek(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::DeepSeek),
             State::Inkling2(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Inkling2),
             State::Mistral5(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Mistral5),
             State::MuseGlimmer(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::MuseGlimmer),
@@ -192,6 +206,7 @@ impl Decoder<'_> {
     /// Rewind this decoder to a previously captured prompt-boundary snapshot.
     pub(crate) fn restore_prompt_snapshot(&mut self, snap: &PromptSnapshot) -> bool {
         let ok = match (&mut self.state, snap) {
+            (State::DeepSeek(s), PromptSnapshot::DeepSeek(ds)) => s.restore_prompt_snapshot(self.checkpoint, ds),
             (State::Inkling2(s), PromptSnapshot::Inkling2(is)) => s.restore_prompt_snapshot(self.checkpoint, is),
             (State::Mistral5(s), PromptSnapshot::Mistral5(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
             (State::MuseGlimmer(s), PromptSnapshot::MuseGlimmer(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
@@ -213,6 +228,7 @@ impl Decoder<'_> {
             return None;
         }
         let cloned_state = match &mut self.state {
+            State::DeepSeek(s) => State::DeepSeek(s.clone_live(self.checkpoint)?),
             State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
             State::MuseGlimmer(s) => State::MuseGlimmer(s.clone_live(self.checkpoint, pos)?),
             State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
@@ -236,6 +252,13 @@ impl Decoder<'_> {
 
     /// Append a nonempty prompt, projecting only its last state to vocabulary logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if matches!(self.state, State::DeepSeek(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::DeepSeek(s) = &mut self.state else { unreachable!() };
+            let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true, false)?;
+            return self.finish_projection(end, logits);
+        }
         if matches!(self.state, State::Inkling2(_)) {
             let end = self.begin_chunk(tokens)?;
             let start = end - tokens.len();
@@ -417,6 +440,7 @@ impl Decoder<'_> {
 
     pub(crate) fn can_verify(&mut self) -> bool {
         match &mut self.state {
+            State::DeepSeek(s) => s.can_verify(),
             State::Inkling2(s) => s.can_verify(),
             State::MuseGlimmer(s) => s.can_verify(),
             State::Qwen4(s) => s.can_verify(),
@@ -431,6 +455,7 @@ impl Decoder<'_> {
 
     pub fn has_builtin_mtp(&self) -> bool {
         match &self.state {
+            State::DeepSeek(s) => s.has_mtp(),
             State::Inkling2(s) => s.has_mtp(),
             State::Mistral5(s) => s.has_mtp(),
             State::Qwen4(s) => s.has_mtp(),
@@ -440,6 +465,7 @@ impl Decoder<'_> {
 
     pub fn enable_mtp(&mut self) -> Result<(), String> {
         match &mut self.state {
+            State::DeepSeek(s) => { s.enable_mtp(); Ok(()) }
             State::Inkling2(s) => s.enable_mtp(self.checkpoint),
             State::Mistral5(s) => { s.enable_mtp(); Ok(()) }
             State::Qwen4(s) => { s.enable_mtp(); Ok(()) }
@@ -451,6 +477,7 @@ impl Decoder<'_> {
         let head = self.head().to_owned();
         let vocab = self.vocab;
         match &mut self.state {
+            State::DeepSeek(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
             State::Inkling2(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
             State::Mistral5(s) => s.propose_mtp(self.checkpoint, anchor_token, max_drafts),
             State::Qwen4(s) => s.propose_mtp(self.checkpoint, &head, vocab, anchor_token, max_drafts),
@@ -474,6 +501,22 @@ impl Decoder<'_> {
     ) -> Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let c = first.checkpoint;
+        if matches!(first.state, State::DeepSeek(_)) {
+            return rows.iter_mut().map(|(decoder, tokens)| {
+                if !std::ptr::eq(decoder.checkpoint, c) {
+                    return Err("mixed verification checkpoints".into());
+                }
+                let end = decoder.begin_chunk(tokens)?;
+                let start = end - tokens.len();
+                let submitted = tokens.len() - 1;
+                let State::DeepSeek(s) = &mut decoder.state else {
+                    return Err("mixed verification model types".into());
+                };
+                let (ids, replayed) = s.verify_greedy(c, tokens, start)?;
+                decoder.finish_advance(start + ids.len());
+                Ok((ids, submitted, replayed, Vec::new()))
+            }).collect();
+        }
         if matches!(first.state, State::Inkling2(_)) {
             return rows.iter_mut().map(|(decoder, tokens)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
@@ -629,6 +672,7 @@ impl Decoder<'_> {
 
     pub(crate) fn head(&self) -> &str {
         match &self.state {
+            State::DeepSeek(s) => s.head_base(),
             State::Inkling2(_) => "language_model.lm_head",
             State::MuseGlimmer(s) => s.head_base(),
             State::Qwen35(s) => s.head.as_str(),
@@ -648,6 +692,14 @@ impl Decoder<'_> {
 
     /// Append an intermediate prompt chunk without computing vocabulary logits.
     pub fn advance(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if matches!(self.state, State::DeepSeek(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::DeepSeek(s) = &mut self.state else { unreachable!() };
+            let _ = s.forward_tokens(self.checkpoint, tokens, start, false, false)?;
+            self.finish_advance(end);
+            return Ok(());
+        }
         if matches!(self.state, State::Inkling2(_)) {
             let end = self.begin_chunk(tokens)?;
             let start = end - tokens.len();
@@ -679,7 +731,7 @@ impl Decoder<'_> {
         }
         let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
         match &self.state {
-            State::Inkling2(_) | State::MuseGlimmer(_) | State::Qwen35(_) => (),
+            State::DeepSeek(_) | State::Inkling2(_) | State::MuseGlimmer(_) | State::Qwen35(_) => (),
             State::Qwen4(s) => s.check_position(end - 1)?,
             State::Mistral5(s) => s.check_position(end - 1)?,
         }
@@ -708,6 +760,13 @@ impl Decoder<'_> {
         if matches!(self.state, State::Qwen4(_)) {
             return Self::qwen4_chunks_capturing(self.checkpoint, &mut [(self, tokens)], capture_layers, &[emit_greedy])
                 .pop().ok_or("missing Qwen4 row")?;
+        }
+        if matches!(self.state, State::DeepSeek(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            let State::DeepSeek(s) = &mut self.state else { unreachable!() };
+            let (_, pre_tok) = s.forward_tokens(self.checkpoint, tokens, start, false, emit_greedy)?;
+            return Ok((end, Vec::new(), Vec::new(), pre_tok));
         }
         if matches!(self.state, State::Inkling2(_)) {
             let end = self.begin_chunk(tokens)?;

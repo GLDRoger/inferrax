@@ -675,6 +675,10 @@ impl Checkpoint {
         self.config.get("text_config").filter(|v| v.is_object()).unwrap_or(&self.config)
     }
 
+    pub(crate) fn config_model_type(&self) -> Option<&str> {
+        self.config.get("model_type").and_then(Value::as_str)
+    }
+
     pub fn summary(&self) -> String {
         let cfg = self.text();
         let mut s = format!("model_type={} text={} layers={} width={} shards={} tensors={} bits={} group={}",
@@ -736,6 +740,24 @@ impl Checkpoint {
     pub(crate) fn raw_tensor(&self, name: &str) -> Result<(Dtype, &[usize], &[u8]), String> {
         let t = self.entry(name)?;
         Ok((t.dtype, &t.shape, self.data(t)))
+    }
+
+    pub(crate) fn checkpoint_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Return the underlying shard `File`, byte offset, byte length, dtype, and shape
+    /// WITHOUT touching the shard's mmap (used for zero-RAM `pread` Engram lookups).
+    pub(crate) fn tensor_file_range(
+        &self,
+        name: &str,
+    ) -> Result<(&File, usize, usize, Dtype, &[usize]), String> {
+        let t = self.entry(name)?;
+        let file = self
+            .sources
+            .get(t.shard)
+            .ok_or_else(|| format!("{name}: missing backing shard file {}", t.shard))?;
+        Ok((file, t.range.start, t.range.len(), t.dtype, &t.shape))
     }
 
     pub(crate) fn inspect_matrix(&self, base: &str) -> Result<Matrix<'_>, String> {
@@ -991,6 +1013,18 @@ impl Checkpoint {
             .unwrap_or(&self.config["quantization_config"]);
         let spec = lookup(defaults, base)
             .or_else(|| self.config.get("quantization_config").and_then(|t| lookup(t, base)))
+            .or_else(|| {
+                self.config
+                    .get("omlx_deepseek_v41")
+                    .and_then(|o| o.get("quantized_modules"))
+                    .and_then(|t| lookup(t, base))
+            })
+            .or_else(|| {
+                self.config
+                    .get("omlx_deepseek_v41")
+                    .and_then(|o| o.get("engram_tables"))
+                    .and_then(|t| lookup(t, base))
+            })
             .unwrap_or(defaults);
         (defaults, spec)
     }
@@ -1550,6 +1584,12 @@ impl Checkpoint {
             || base.ends_with(".in_proj_a")
             || base.ends_with(".in_proj_b")
             || base.contains(".indexer.")
+            || base.contains(".compressor.")
+            || base.ends_with(".hc_attn_fn")
+            || base.ends_with(".hc_ffn_fn")
+            || base.contains(".markov_head.")
+            || base.contains(".confidence_head.")
+            || base.ends_with(".attn.wo_a")
             || base.ends_with(".wk")
             || base.ends_with(".weights_proj")
             || base.contains(".ple.")
@@ -1557,7 +1597,10 @@ impl Checkpoint {
             || base.contains("mix_weight")
             || base.contains(".block_inject_weight");
         let is_qwen4_resident_shared = base.contains(".shared_expert.");
-        let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
+        let is_lm_head = base.ends_with(".lm_head")
+            || base == "lm_head"
+            || base == "language_model.head"
+            || base == "head";
         let eligible = eff_fmt.is_some_and(|fmt| {
             let is_4bit = matches!(
                 fmt,
@@ -2060,6 +2103,62 @@ impl Checkpoint {
         Ok((addrs, slabs))
     }
 
+    pub(crate) fn expert_cache_budget(&self) -> usize {
+        self.experts.as_ref().map_or(0, |c| c.borrow().budget())
+    }
+
+    /// Touch all currently-resident `unique_ids` (promoting them to protected MRU tail so they
+    /// cannot be evicted while an overlapped GPU CB reads them!) and immediately enqueue async
+    /// SSD `pread` jobs for every missing `(w1, w3, w2)` plane without blocking.
+    /// Returns `(n_hit_experts, n_miss_planes)`!
+    pub(crate) fn start_prefetch_experts_3(
+        &self,
+        switch_names: &[String; 3],
+        unique_ids: &[u32],
+        expected_bytes: [u32; 3],
+        is_mxfp4: bool,
+    ) -> Result<(usize, usize), String> {
+        let Some(cache) = &self.experts else {
+            return Ok((0, 0));
+        };
+        let mut missing: Vec<(usize, usize)> = Vec::new();
+        let mut hit_experts = 0usize;
+        {
+            let mut rw = cache.borrow_mut();
+            if !rw.slab_enabled() {
+                return Ok((0, 0));
+            }
+            for &id_u32 in unique_ids {
+                let id = id_u32 as usize;
+                let mut all_hit = true;
+                for (j, name) in switch_names.iter().enumerate() {
+                    let ready = rw
+                        .ready_addrs(name)
+                        .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
+                    if ready {
+                        let _ = rw.get_scan(name, id)?;
+                    } else {
+                        all_hit = false;
+                        missing.push((j, id));
+                    }
+                }
+                if all_hit {
+                    hit_experts += 1;
+                }
+            }
+        }
+        let n_miss = missing.len();
+        const MAX_PREFETCH: usize = 64;
+        for &(j, id) in missing.iter().take(MAX_PREFETCH) {
+            if is_mxfp4 {
+                self.prefetch_mxfp4_expert(&switch_names[j], id)?;
+            } else {
+                self.prefetch_expert(&switch_names[j], id)?;
+            }
+        }
+        Ok((hit_experts, n_miss))
+    }
+
     /// Bulk-ensure all `unique_ids` experts of `switch_names` (gate/up/down) are resident
     /// in slab-backed Metal buffers, pipelining disk reads up to 6 planes ahead while
     /// preserving bounded LRU residency and accurate hit/miss/byte counters.
@@ -2152,6 +2251,12 @@ impl Checkpoint {
         }
         let slabs = rw.slab_handles().to_vec();
         Ok((addrs, slabs))
+    }
+
+    /// Touch LRU entries for a completed 3-plane (w1/w3/w2) MoE layer.
+    pub(crate) fn touch_experts_3(&self, names: &[String; 3], ids: &[u32]) -> Result<(), String> {
+        let mut cache = self.experts.as_ref().ok_or("missing expert cache")?.borrow_mut();
+        cache.touch_selected(names, ids)
     }
 
     /// Touch LRU entries for a completed 2-plane (w1/w2) MoE layer.
@@ -2443,7 +2548,7 @@ impl Checkpoint {
         let mode = spec.get("mode").or_else(|| defaults.get("mode")).and_then(Value::as_str);
         let bits = spec.get("bits").or_else(|| defaults.get("bits")).and_then(Value::as_u64);
         let group = spec.get("group_size").or_else(|| defaults.get("group_size")).and_then(Value::as_u64);
-        if mode != Some("mxfp4") || bits != Some(4) || group != Some(32) {
+        if mode != Some("mxfp4") || bits != Some(4) || group.unwrap_or(32) != 32 {
             return Ok(None);
         }
         let w = self.entry(&format!("{base}.weight"))?;
@@ -2556,6 +2661,111 @@ impl Checkpoint {
         Ok(true)
     }
 
+    pub(crate) fn ensure_mxfp4_experts_resident_3(
+        &self,
+        switch_names: &[String; 3],
+        unique_ids: &[u32],
+        expected_bytes: [u32; 3],
+    ) -> Result<bool, String> {
+        let Some(cache) = &self.experts else { return Ok(false) };
+        for &id_u32 in unique_ids {
+            if (id_u32 as usize) >= crate::experts::MAX_RESIDENT_EXPERTS {
+                return Err(format!(
+                    "expert {id_u32} out of bounds ({})",
+                    crate::experts::MAX_RESIDENT_EXPERTS
+                ));
+            }
+        }
+        {
+            let ro = cache.borrow();
+            if !ro.slab_enabled() { return Ok(false); }
+            let per_exp: usize = expected_bytes.iter().map(|&b| b as usize).sum();
+            let need = unique_ids.len().saturating_mul(per_exp);
+            if need > ro.budget() { return Ok(false); }
+        }
+        for attempt in 0..2 {
+            let mut missing: Vec<(usize, usize)> = Vec::new();
+            {
+                let mut rw = cache.borrow_mut();
+                for &id_u32 in unique_ids {
+                    let id = id_u32 as usize;
+                    for (j, name) in switch_names.iter().enumerate() {
+                        let ready = rw
+                            .ready_addrs(name)
+                            .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
+                        if ready {
+                            if attempt == 0 {
+                                let _ = rw.get(name, id)?;
+                            }
+                        } else {
+                            rw.evict_unslabbed(name, id)?;
+                            missing.push((j, id));
+                        }
+                    }
+                }
+            }
+            if missing.is_empty() { break; }
+            const PIPE: usize = 64;
+            let mut scheduled = 0usize;
+            for resolve_idx in 0..missing.len() {
+                while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
+                    let (j, id) = missing[scheduled];
+                    self.prefetch_mxfp4_expert(&switch_names[j], id)?;
+                    scheduled += 1;
+                }
+                let (j, id) = missing[resolve_idx];
+                let _ = cache.borrow_mut().get(&switch_names[j], id)?;
+            }
+        }
+        let rw = cache.borrow();
+        let (Some(t0), Some(t1), Some(t2)) = (
+            rw.ready_addrs(&switch_names[0]),
+            rw.ready_addrs(&switch_names[1]),
+            rw.ready_addrs(&switch_names[2]),
+        ) else {
+            return Ok(false);
+        };
+        for &id_u32 in unique_ids {
+            let id = id_u32 as usize;
+            let (a0, l0) = t0[id];
+            let (a1, l1) = t1[id];
+            let (a2, l2) = t2[id];
+            if a0 == 0 || a1 == 0 || a2 == 0
+                || l0 != expected_bytes[0] || l1 != expected_bytes[1] || l2 != expected_bytes[2]
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn has_deepseek_v41_mtp(&self) -> bool {
+        let t = self.text();
+        let mt = t.get("model_type").and_then(Value::as_str).unwrap_or("");
+        let top_mt = self.config.get("model_type").and_then(Value::as_str).unwrap_or("");
+        let is_v41 = matches!(mt, "deepseek_v41" | "deepseek_v41_text")
+            || matches!(top_mt, "deepseek_v41" | "deepseek_v41_text");
+        if !is_v41 {
+            return false;
+        }
+        let n_mtp = t.get("num_nextn_predict_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let block = t.get("dspark_block_size").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if n_mtp == 0 || block == 0 {
+            return false;
+        }
+        let last = n_mtp - 1;
+        let pfx = if self.has("language_model.mtp.0.main_proj.weight") {
+            "language_model.mtp"
+        } else if self.has("mtp.0.main_proj.weight") {
+            "mtp"
+        } else {
+            return false;
+        };
+        self.has(&format!("{pfx}.{last}.markov_head.embed.weight"))
+            && self.has(&format!("{pfx}.{last}.markov_head.head.weight"))
+            && self.has(&format!("{pfx}.{last}.norm.weight"))
+    }
+
     pub fn has_mistral5_mtp(&self) -> bool {
         self.text()["model_type"] == "mistral_large5"
             && self.has("language_model.mtp.eagle_linear.weight")
@@ -2620,7 +2830,23 @@ impl Checkpoint {
     /// Recommended default MTP draft depth (`4` for Inkling-2 MoE DSpark where 5-token verify
     /// maximizes tok/s across active experts, `3` for Mistral5/Qwen4; override with `--lookahead`).
     pub fn default_mtp_lookahead(&self) -> usize {
-        if self.has_inkling2_mtp() {
+        if self.has_deepseek_v41_mtp() {
+            let bs = self
+                .text()
+                .get("dspark_block_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(5) as usize;
+            // On disk-streamed 64 GiB setups (expert budget < 220 GiB), lookahead=2
+            // is the optimal Pareto point (~74% accept, +16% decode tok/s over L0),
+            // whereas higher lookaheads stream extra tail-rejected experts from SSD.
+            // Fully resident setups (>= 220 GiB or unbudgeted tests) use the full block.
+            let budget = self.expert_cache_budget();
+            if budget > 0 && budget < (220 << 30) {
+                bs.clamp(1, 2)
+            } else {
+                bs.clamp(1, 5)
+            }
+        } else if self.has_inkling2_mtp() {
             let bs = self
                 .config
                 .get("mtp_config")
@@ -2650,7 +2876,7 @@ impl Checkpoint {
     }
 
     pub fn has_builtin_mtp(&self) -> bool {
-        self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp()
+        self.has_deepseek_v41_mtp() || self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp()
     }
 
     /// Total effective layer visits (equals `num_hidden_layers` for non-looped models,

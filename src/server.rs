@@ -186,6 +186,13 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
             needed
         };
         usize::try_from(needed.min(ram_cap)).unwrap_or(2048 << 20)
+    } else if matches!(model_type, "deepseek_v41" | "deepseek_v41_text") {
+        if low_ram { 10240 << 20 } else { 12288 << 20 }
+    } else if matches!(
+        model_type,
+        "deepseek_v3" | "deepseek_v3_text" | "deepseek_v32" | "deepseek_v4" | "deepseek_v2"
+    ) {
+        if low_ram { 4096 << 20 } else { 6144 << 20 }
     } else if model_type == "mistral_large5" {
         if low_ram { 4096 << 20 } else { 6144 << 20 }
     } else if matches!(model_type, "inkling2" | "inkling2_text") {
@@ -201,6 +208,17 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     };
     let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5" | "muse_glimmer" | "muse_glimmer_text") {
         0
+    } else if matches!(model_type, "deepseek_v41" | "deepseek_v41_text") {
+        // Reserve ~11 GiB resident shared+attention + ~25 GiB macOS/Metal headroom -> guaranteed 0 B swap!
+        if host_bytes >= (48 << 30) {
+            let cap = host_bytes.saturating_sub(36 << 30);
+            usize::try_from(cap.max(8 << 30)).unwrap_or(default_expert_cache_bytes())
+        } else if host_bytes > 0 {
+            let cap = host_bytes.saturating_sub(18 << 30).max(4 << 30);
+            usize::try_from(cap).unwrap_or(default_expert_cache_bytes())
+        } else {
+            default_expert_cache_bytes()
+        }
     } else {
         default_expert_cache_bytes()
     };
@@ -292,6 +310,7 @@ impl ChatFormatter {
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
             TemplateKind::MuseGlimmer => "muse_glimmer",
+            TemplateKind::DeepSeekV41 => "deepseek_v41",
             TemplateKind::Raw => "raw",
         }
     }
@@ -363,6 +382,7 @@ enum TemplateKind {
     Mistral,
     Inkling2,
     MuseGlimmer,
+    DeepSeekV41,
     Raw,
 }
 
@@ -407,6 +427,11 @@ struct ChatTokenizer {
     muse_eom: Option<u32>,
     muse_eot: Option<u32>,
     muse_end_of_text: Option<u32>,
+    ds_bos: Option<u32>,
+    ds_eos: Option<u32>,
+    ds_system: Option<u32>,
+    ds_user: Option<u32>,
+    ds_assistant: Option<u32>,
 }
 
 impl ChatTokenizer {
@@ -467,8 +492,18 @@ impl ChatTokenizer {
         let muse_eom = tokenizer.token_to_id("<|eom|>");
         let muse_eot = tokenizer.token_to_id("<|eot|>");
         let muse_end_of_text = tokenizer.token_to_id("<|end_of_text|>");
+        let ds_bos = tokenizer.token_to_id("<｜begin▁of▁sentence｜>");
+        let ds_eos = tokenizer.token_to_id("<｜end▁of▁sentence｜>");
+        let ds_system = tokenizer.token_to_id("<｜System｜>");
+        let ds_user = tokenizer.token_to_id("<｜User｜>");
+        let ds_assistant = tokenizer.token_to_id("<｜Assistant｜>");
 
-        let kind = if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text")
+        let kind = if model_type.starts_with("deepseek_")
+            && ds_user.is_some()
+            && ds_assistant.is_some()
+        {
+            TemplateKind::DeepSeekV41
+        } else if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text")
             && muse_start.is_some()
             && muse_message.is_some()
             && muse_eot.is_some()
@@ -506,6 +541,8 @@ impl ChatTokenizer {
             && muse_eot.is_some()
         {
             TemplateKind::MuseGlimmer
+        } else if ds_user.is_some() && ds_assistant.is_some() {
+            TemplateKind::DeepSeekV41
         } else {
             TemplateKind::Raw
         };
@@ -551,6 +588,11 @@ impl ChatTokenizer {
             muse_eom,
             muse_eot,
             muse_end_of_text,
+            ds_bos,
+            ds_eos,
+            ds_system,
+            ds_user,
+            ds_assistant,
         })
     }
 
@@ -600,6 +642,13 @@ impl ChatTokenizer {
                 }
             }
         }
+        if self.kind == TemplateKind::DeepSeekV41 {
+            for tok in ["<｜end▁of▁sentence｜>", "<｜begin▁of▁sentence｜>"] {
+                if s.contains(tok) {
+                    s = s.replace(tok, "");
+                }
+            }
+        }
         Ok(s)
     }
 
@@ -611,6 +660,7 @@ impl ChatTokenizer {
             || self.ink_end_sampling == Some(id)
             || (self.kind == TemplateKind::MuseGlimmer
                 && (self.muse_eot == Some(id) || self.muse_end_of_text == Some(id)))
+            || (self.kind == TemplateKind::DeepSeekV41 && self.ds_eos == Some(id))
     }
 
     fn extra_eos_ids(&self) -> Vec<u32> {
@@ -625,6 +675,13 @@ impl ChatTokenizer {
         }
         if self.kind == TemplateKind::MuseGlimmer {
             for id in [self.muse_eot, self.muse_end_of_text].into_iter().flatten() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        if self.kind == TemplateKind::DeepSeekV41 {
+            if let Some(id) = self.ds_eos {
                 if !out.contains(&id) {
                     out.push(id);
                 }
@@ -1504,6 +1561,238 @@ impl ChatTokenizer {
                 ids.extend(self.encode_plain("assistant")?);
                 initial_think_close = Some(MUSE_HEADER_SENTINEL);
             }
+            TemplateKind::DeepSeekV41 => {
+                // Exact DeepSeek-V4.1 chat_template.jinja implementation
+                let thinking = !matches!(effort, "off" | "none");
+                let budget: u32 = match effort {
+                    "minimal" | "low" => 50,
+                    "max" => 100,
+                    _ => 75,
+                };
+                if let Some(bos) = self.ds_bos {
+                    ids.push(bos);
+                }
+                let t_sys = self.ds_system;
+                let t_user = self.ds_user.unwrap();
+                let t_asst = self.ds_assistant.unwrap();
+                let t_eos = self.ds_eos;
+                let t_think_open = self.think_open;
+                let t_think_close = self.think_close;
+
+                #[derive(Clone)]
+                enum DsBlock {
+                    Text(String),
+                    ToolResult { id: String, content: String },
+                }
+                #[derive(Clone)]
+                struct DsMsg {
+                    role: String,
+                    content: String,
+                    blocks: Vec<DsBlock>,
+                    reasoning: String,
+                    tool_calls: Vec<ToolCall>,
+                }
+                let mut merged: Vec<DsMsg> = Vec::new();
+                for msg in messages {
+                    match msg.role.as_str() {
+                        "tool" => {
+                            let tb = DsBlock::ToolResult {
+                                id: msg.tool_call_id.clone().unwrap_or_default(),
+                                content: msg.content.clone(),
+                            };
+                            if let Some(last) = merged.last_mut().filter(|m| m.role == "user") {
+                                last.blocks.push(tb);
+                            } else {
+                                merged.push(DsMsg {
+                                    role: "user".into(),
+                                    content: String::new(),
+                                    blocks: vec![tb],
+                                    reasoning: String::new(),
+                                    tool_calls: Vec::new(),
+                                });
+                            }
+                        }
+                        "user" => {
+                            let tb = DsBlock::Text(msg.content.clone());
+                            if let Some(last) = merged.last_mut().filter(|m| m.role == "user") {
+                                last.blocks.push(tb);
+                            } else {
+                                merged.push(DsMsg {
+                                    role: "user".into(),
+                                    content: String::new(),
+                                    blocks: vec![tb],
+                                    reasoning: String::new(),
+                                    tool_calls: Vec::new(),
+                                });
+                            }
+                        }
+                        _ => {
+                            merged.push(DsMsg {
+                                role: msg.role.clone(),
+                                content: msg.content.clone(),
+                                blocks: Vec::new(),
+                                reasoning: msg.reasoning.clone(),
+                                tool_calls: msg.tool_calls.clone(),
+                            });
+                        }
+                    }
+                }
+                let mut prev_tc_ids: Vec<String> = Vec::new();
+                for m in &mut merged {
+                    if m.role == "assistant" && !m.tool_calls.is_empty() {
+                        prev_tc_ids = m.tool_calls.iter().map(|tc| tc.id.clone()).collect();
+                    } else if m.role == "user" && !prev_tc_ids.is_empty() {
+                        let mut tr_indices = Vec::new();
+                        let mut tr_blocks = Vec::new();
+                        for (i, b) in m.blocks.iter().enumerate() {
+                            if let DsBlock::ToolResult { id, .. } = b {
+                                let ord = prev_tc_ids
+                                    .iter()
+                                    .position(|tc_id| !tc_id.is_empty() && tc_id == id)
+                                    .unwrap_or(0);
+                                tr_indices.push(i);
+                                tr_blocks.push((ord, b.clone()));
+                            }
+                        }
+                        if tr_blocks.len() > 1 {
+                            tr_blocks.sort_by_key(|(ord, _)| *ord);
+                            for (slot, (_, blk)) in tr_indices.into_iter().zip(tr_blocks) {
+                                m.blocks[slot] = blk;
+                            }
+                        }
+                    }
+                }
+                let has_tools = !effective_tools.is_empty();
+                let need_sys_head = has_tools || !extra_sys.is_empty();
+                if need_sys_head && merged.first().is_none_or(|m| m.role != "system" && m.role != "developer") {
+                    merged.insert(0, DsMsg {
+                        role: "system".into(),
+                        content: String::new(),
+                        blocks: Vec::new(),
+                        reasoning: String::new(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+
+                let mut last_user_idx: isize = -1;
+                for (i, m) in merged.iter().enumerate() {
+                    let starts_turn = (matches!(m.role.as_str(), "system" | "developer") && i > 0)
+                        || (m.role == "user"
+                            && (m.blocks.is_empty()
+                                || m.blocks.iter().any(|b| matches!(b, DsBlock::Text(_)))));
+                    if starts_turn {
+                        last_user_idx = i as isize;
+                    }
+                }
+                let effective_drop = !opts.preserve_thinking.unwrap_or(false) && !has_tools;
+
+                for (idx, m) in merged.iter().enumerate() {
+                    if idx == 0 {
+                        if thinking || matches!(m.role.as_str(), "system" | "developer") {
+                            if let Some(sys_tok) = t_sys {
+                                ids.push(sys_tok);
+                            }
+                        }
+                        if thinking && t_sys.is_some() {
+                            ids.extend(self.encode_plain(&format!(
+                                "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                            ))?);
+                        }
+                    }
+                    match m.role.as_str() {
+                        "system" | "developer" => {
+                            if idx > 0 {
+                                if let Some(sys_tok) = t_sys {
+                                    ids.push(sys_tok);
+                                }
+                            }
+                            let mut body = m.content.clone();
+                            if idx == 0 && !extra_sys.is_empty() {
+                                if !body.is_empty() {
+                                    body.push_str("\n\n");
+                                }
+                                body.push_str(extra_sys.trim());
+                            }
+                            if idx == 0 && has_tools {
+                                body.push_str("\n\n");
+                                body.push_str(&render_deepseek_v41_tools(effective_tools));
+                            }
+                            if idx == 0 {
+                                if let ResponseFormat::JsonSchema { schema, .. } = &opts.response_format {
+                                    body.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                                    body.push_str(schema);
+                                }
+                            }
+                            ids.extend(self.encode_plain(&body)?);
+                            boundaries.push(ids.len());
+                        }
+                        "user" => {
+                            ids.push(t_user);
+                            let mut parts = Vec::new();
+                            for b in &m.blocks {
+                                match b {
+                                    DsBlock::Text(t) => parts.push(t.clone()),
+                                    DsBlock::ToolResult { content, .. } => {
+                                        parts.push(format!("<tool_result>{content}</tool_result>"));
+                                    }
+                                }
+                            }
+                            let joined = parts.join("\n\n");
+                            self.encode_content_with_images(&joined, vcfg, images, &mut ids, &mut spans)?;
+                            boundaries.push(ids.len());
+                        }
+                        "assistant" => {
+                            if thinking && (!effective_drop || (idx as isize) > last_user_idx) {
+                                ids.extend(self.encode_plain(&m.reasoning)?);
+                                if let Some(tc) = t_think_close {
+                                    ids.push(tc);
+                                } else {
+                                    ids.extend(self.encode_plain("</think>")?);
+                                }
+                            }
+                            ids.extend(self.encode_plain(&m.content)?);
+                            if !m.tool_calls.is_empty() {
+                                ids.extend(self.encode_plain(&render_deepseek_v41_tool_calls(&m.tool_calls))?);
+                            }
+                            if let Some(eos) = t_eos {
+                                ids.push(eos);
+                            }
+                            boundaries.push(ids.len());
+                        }
+                        other => return Err(format!("unsupported message role: {other}")),
+                    }
+                    let is_last = idx + 1 == merged.len();
+                    let next_is_asst = merged
+                        .get(idx + 1)
+                        .is_some_and(|n| n.role == "assistant");
+                    if (is_last || next_is_asst)
+                        && (m.role == "user" || (matches!(m.role.as_str(), "system" | "developer") && idx > 0))
+                    {
+                        ids.push(t_asst);
+                        let open_think = thinking && (!effective_drop || (idx as isize) >= last_user_idx);
+                        if open_think {
+                            if let Some(to) = t_think_open {
+                                ids.push(to);
+                            } else {
+                                ids.extend(self.encode_plain("<think>")?);
+                            }
+                        } else if let Some(tc) = t_think_close {
+                            ids.push(tc);
+                        } else {
+                            ids.extend(self.encode_plain("</think>")?);
+                        }
+                    }
+                }
+                if merged.is_empty() {
+                    ids.push(t_asst);
+                    if thinking {
+                        if let Some(to) = t_think_open { ids.push(to); }
+                    } else if let Some(tc) = t_think_close {
+                        ids.push(tc);
+                    }
+                }
+                initial_think_close = if thinking { Some("</think>") } else { None };
+            }
             TemplateKind::Raw => {
                 let mut text = String::new();
                 if !extra_sys.is_empty() {
@@ -2091,6 +2380,7 @@ enum ParseMode {
     InklingToolCall,
     MuseHeader,
     MuseToolCall,
+    DsmlToolCall,
 }
 
 impl StreamParser {
@@ -2289,6 +2579,7 @@ impl StreamParser {
                         InklingTool(usize),
                         MuseHeader(usize),
                         MuseTool(usize),
+                        DsmlTool(usize),
                         Skip(usize),
                     }
                     let mut earliest: Option<(usize, OpenTag)> = None;
@@ -2352,6 +2643,11 @@ impl StreamParser {
                             earliest = Some((p, OpenTag::MistralTool("[TOOL_CALLS]".len())));
                         }
                     }
+                    if let Some(p) = s.find("<｜DSML｜ calls>") {
+                        if earliest.is_none_or(|(best, _)| p < best) {
+                            earliest = Some((p, OpenTag::DsmlTool("<｜DSML｜ calls>".len())));
+                        }
+                    }
 
                     match earliest {
                         Some((p, OpenTag::Think(close, len))) => {
@@ -2409,6 +2705,14 @@ impl StreamParser {
                             self.tool_buf.clear();
                             self.mode = ParseMode::MistralToolCall;
                         }
+                        Some((p, OpenTag::DsmlTool(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::DsmlToolCall;
+                        }
                         Some((p, OpenTag::InklingTool(len))) => {
                             if p > 0 {
                                 // Inkling-2 emits `<|message_model|><tool_name><|content_invoke_tool_json|>{...}`.
@@ -2458,6 +2762,7 @@ impl StreamParser {
                                         suffix_prefix_overlap(s, "<|content_invoke_tool_json|>"),
                                         suffix_prefix_overlap(s, "<tool_call>"),
                                         suffix_prefix_overlap(s, "[TOOL_CALLS]"),
+                                        suffix_prefix_overlap(s, "<｜DSML｜ calls>"),
                                         muse_hold,
                                     ])
                                     .max()
@@ -2822,9 +3127,164 @@ impl StreamParser {
                         break;
                     }
                 }
+                ParseMode::DsmlToolCall => {
+                    self.tool_buf.push_str(s);
+                    let close_tag = "</｜DSML｜ calls>";
+                    if let Some(end_pos) = self.tool_buf.find(close_tag) {
+                        let body = self.tool_buf[..end_pos].to_owned();
+                        let remainder = self.tool_buf[end_pos + close_tag.len()..].to_owned();
+                        self.tool_buf.clear();
+                        self.mode = ParseMode::Text;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_dsml_tool_calls(&body, || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else if !body.trim().is_empty() {
+                            out.push(OutputChunk::Text(format!("<｜DSML｜ calls>{body}{close_tag}")));
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof && !self.tool_buf.is_empty() {
+                        let body = std::mem::take(&mut self.tool_buf);
+                        self.mode = ParseMode::Text;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_dsml_tool_calls(&body, || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else {
+                            out.push(OutputChunk::Text(format!("<｜DSML｜ calls>{body}")));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
     }
+}
+
+fn render_deepseek_v41_tools(tools: &[ToolSpec]) -> String {
+    let mut schemas = Vec::with_capacity(tools.len());
+    for t in tools {
+        let obj = json!({
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters,
+        });
+        schemas.push(obj.to_string());
+    }
+    format!(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. \
+         You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n\
+         <｜DSML｜ calls>\n\
+         <｜DSML｜ invoke name=\"$TOOL_NAME\">\n\
+         <｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n\
+         ...\n\
+         </｜DSML｜ invoke>\n\
+         <｜DSML｜ invoke name=\"$TOOL_NAME2\">\n\
+         ...\n\
+         </｜DSML｜ invoke>\n\
+         </｜DSML｜ calls>\n\n\
+         String parameters should be specified as is and set `string=\"true\"`. \
+         For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n\
+         If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n\
+         Otherwise, output directly after </think> with tool calls or final response.\n\n\
+         ### Available Tool Schemas\n\n{}\n\n\
+         You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
+        schemas.join("\n")
+    )
+}
+
+fn render_deepseek_v41_tool_calls(calls: &[ToolCall]) -> String {
+    let mut invokes = Vec::with_capacity(calls.len());
+    for tc in calls {
+        let mut params = Vec::new();
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tc.arguments_json) {
+            for (k, v) in map {
+                let (is_str, val_str) = match v {
+                    Value::String(s) => ("true", s),
+                    other => ("false", other.to_string()),
+                };
+                params.push(format!(
+                    "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{val_str}</｜DSML｜ parameter>"
+                ));
+            }
+        }
+        invokes.push(format!(
+            "<｜DSML｜ invoke name=\"{}\">\n{}\n</｜DSML｜ invoke>",
+            tc.name,
+            params.join("\n")
+        ));
+    }
+    format!("\n\n<｜DSML｜ calls>\n{}\n</｜DSML｜ calls>", invokes.join("\n"))
+}
+
+fn parse_dsml_tool_calls(body: &str, mut next_id: impl FnMut() -> String) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    let inv_open = "<｜DSML｜ invoke ";
+    let inv_close = "</｜DSML｜ invoke>";
+    let param_open = "<｜DSML｜ parameter ";
+    let param_close = "</｜DSML｜ parameter>";
+    let mut rest = body;
+    while let Some(s) = rest.find(inv_open) {
+        rest = &rest[s + inv_open.len()..];
+        let Some(gt) = rest.find('>') else { break };
+        let attrs = &rest[..gt];
+        rest = &rest[gt + 1..];
+        let Some(end) = rest.find(inv_close) else { break };
+        let inner = &rest[..end];
+        rest = &rest[end + inv_close.len()..];
+
+        let name = extract_xml_attr(attrs, "name").unwrap_or_default().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let mut args = Map::new();
+        let mut pre = inner;
+        while let Some(ps) = pre.find(param_open) {
+            pre = &pre[ps + param_open.len()..];
+            let Some(pgt) = pre.find('>') else { break };
+            let pattrs = &pre[..pgt];
+            pre = &pre[pgt + 1..];
+            let Some(pend) = pre.find(param_close) else { break };
+            let raw_val = &pre[..pend];
+            pre = &pre[pend + param_close.len()..];
+            let key = extract_xml_attr(pattrs, "name").unwrap_or_default().to_owned();
+            if key.is_empty() {
+                continue;
+            }
+            let is_str = extract_xml_attr(pattrs, "string")
+                .is_none_or(|v| v.eq_ignore_ascii_case("true"));
+            let val = if is_str {
+                Value::String(raw_val.to_owned())
+            } else {
+                serde_json::from_str::<Value>(raw_val.trim())
+                    .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+            };
+            args.insert(key, val);
+        }
+        out.push(ToolCall {
+            id: next_id(),
+            name,
+            arguments_json: Value::Object(args).to_string(),
+        });
+    }
+    out
 }
 
 fn muse_esc(value: &str) -> String {
@@ -3461,8 +3921,8 @@ impl Server {
                     } else {
                         cfg_for_thread.shared_cache_bytes
                     };
-                    let expert_budget = if rec_expert == 0 && cfg_for_thread.expert_cache_bytes == default_expert_cache_bytes() {
-                        0
+                    let expert_budget = if cfg_for_thread.expert_cache_bytes == default_expert_cache_bytes() {
+                        rec_expert
                     } else {
                         cfg_for_thread.expert_cache_bytes
                     };
@@ -3470,7 +3930,7 @@ impl Server {
                     model.set_act_quant(cfg_for_thread.act_quant);
                     model.set_shared_cache_bytes(shared_budget);
                     model.set_expert_cache_bytes(expert_budget)?;
-                    if model_type == "mistral_large5" {
+                    if model_type == "mistral_large5" || model_type.starts_with("deepseek_") {
                         model.preflight_expert_slab()?;
                     }
                     model.set_kv_cache(cfg_for_thread.kv_cache);
@@ -3523,7 +3983,10 @@ impl Server {
                     Some(n) => Some(n),
                     None => {
                         let mtype = model.text().get("model_type").and_then(Value::as_str).unwrap_or("");
-                        if mtype == "qwen4_moe_text" || mtype == "mistral_large5" {
+                        if mtype == "qwen4_moe_text"
+                            || mtype == "mistral_large5"
+                            || mtype.starts_with("deepseek_")
+                        {
                             let model_max = model
                                 .text()
                                 .get("max_position_embeddings")
@@ -3972,6 +4435,7 @@ impl Server {
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
             TemplateKind::MuseGlimmer => "muse_glimmer",
+            TemplateKind::DeepSeekV41 => "deepseek_v41",
             TemplateKind::Raw => "raw",
         }
     }
@@ -3996,6 +4460,7 @@ impl Server {
                 | TemplateKind::Mistral
                 | TemplateKind::Inkling2
                 | TemplateKind::MuseGlimmer
+                | TemplateKind::DeepSeekV41
         )
     }
 
@@ -4391,6 +4856,7 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
             | TemplateKind::Mistral
             | TemplateKind::Inkling2
             | TemplateKind::MuseGlimmer
+            | TemplateKind::DeepSeekV41
     );
     let mut card = build_model_card_with_vision(
         id,
@@ -4563,6 +5029,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 TemplateKind::Mistral => "mistral",
                 TemplateKind::Inkling2 => "inkling2",
                 TemplateKind::MuseGlimmer => "muse_glimmer",
+                TemplateKind::DeepSeekV41 => "deepseek_v41",
                 TemplateKind::Raw => "raw",
             };
             let mut health = json!({
@@ -4678,6 +5145,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     TemplateKind::Mistral => "mistral",
                     TemplateKind::Inkling2 => "inkling2",
                     TemplateKind::MuseGlimmer => "muse_glimmer",
+                    TemplateKind::DeepSeekV41 => "deepseek_v41",
                     TemplateKind::Raw => "raw",
                 }
                 .to_owned(),

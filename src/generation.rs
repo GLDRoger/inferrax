@@ -239,7 +239,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 }
                 kv_cache = Some(KvCacheMode::parse(next_val(&mut i)?)?);
             }
-            "--max-model-len" if is_batch => {
+            "--max-model-len" if is_batch || cmd == "bench-decode" => {
                 if max_model_len.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
@@ -457,7 +457,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
             .map(|s| s.parse().map_err(|_| format!("invalid token ID: {s:?}")))
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut decoder = model.decoder()?;
+    let mut decoder = model.decoder_with_max_model_len(max_model_len)?;
     let mtp_depth = if model.has_builtin_mtp() && lookahead != Some(0) {
         let d = lookahead.unwrap_or_else(|| model.default_mtp_lookahead());
         if d > 0 {
@@ -1222,7 +1222,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         model.set_shared_cache_bytes(effective_shared);
         model.set_expert_cache_bytes(expert_bytes)?;
         model.set_kv_cache(kv_cache);
-        if model_type == "mistral_large5" {
+        if model_type == "mistral_large5" || model_type.starts_with("deepseek_") {
             model.preflight_expert_slab()?;
         }
         let _ = model.prewarm_experts();
@@ -1254,7 +1254,10 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
 
         let effective_len = match max_model_len {
             Some(n) => Some(n),
-            None if model_type == "qwen4_moe_text" || model_type == "mistral_large5" => {
+            None if model_type == "qwen4_moe_text"
+                || model_type == "mistral_large5"
+                || model_type.starts_with("deepseek_") =>
+            {
                 let model_max = model
                     .text()
                     .get("max_position_embeddings")

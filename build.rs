@@ -20,6 +20,7 @@ fn main() {
     println!("cargo::rerun-if-changed=native/mistral5.inc");
     println!("cargo::rerun-if-changed=native/qwen35.inc");
     println!("cargo::rerun-if-changed=native/ops.inc");
+    println!("cargo::rerun-if-changed=native/deepseek.inc");
     println!("cargo::rerun-if-changed=native/vision.metal");
     ar.arg("rcs").arg(out.join("libemlx_metal.a"));
     for name in ["moe", "linear", "vision"] {

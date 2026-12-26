@@ -409,6 +409,21 @@ impl NativeProjection {
         !self.packed.is_null()
     }
 
+    /// Slice a contiguous row range `[start_row .. start_row + sub_rows)` from a packed dense projection.
+    pub(crate) fn slice_dense_rows(&self, start_row: usize, sub_rows: usize) -> Option<Self> {
+        if self.packed.is_null()
+            || self.layout.bits != 0
+            || self.layout.quant_fmt != 0
+            || start_row.checked_add(sub_rows).is_none_or(|e| e > self.rows)
+        {
+            return None;
+        }
+        let mut out = *self;
+        out.rows = sub_rows;
+        out.packed_offset = self.packed_offset.checked_add(start_row.checked_mul(self.layout.weight_stride)?)?;
+        Some(out)
+    }
+
     /// Raw GPU buffer + byte offset for packed dense BF16 weights (`bits == 0, format == 2` or `QuantFormat::Bf16`).
     pub(crate) fn bf16_dense_raw(&self) -> Option<(*mut c_void, u64, usize, usize)> {
         if !self.packed.is_null()
@@ -575,7 +590,7 @@ impl Linear {
             include_str!("../native/resident_moe.metal"), "\n", include_str!("../native/quant.metal"), "\n",
             include_str!("../native/dflash2.metal"), "\n", include_str!("../native/prefill.metal"), "\n",
             include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\n",
-            include_str!("../native/ops.metal"), "\0");
+            include_str!("../native/ops.metal"), "\n", include_str!("../native/deepseek.metal"), "\0");
         let mut error = [0_u8; 4096];
         // SAFETY: the source is NUL-terminated and the error buffer is writable.
         let handle = unsafe {

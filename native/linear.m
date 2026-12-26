@@ -164,6 +164,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     id m5;
     id q35;
     id ops;
+    id ds;
     id prefill_arena;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *quant_psos;
     uint32_t act_quant; // 0=Off, 1=Auto, 2=Int8, 3=Fp8, 4=MxFp4
@@ -209,6 +210,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     q35 = nil;
     m5 = nil;
     ops = nil;
+    ds = nil;
     mtl4 = nil;
 }
 @end
@@ -2054,3 +2056,4 @@ void emlx_memory_stats(void *handle, uint64_t *phys_cur, uint64_t *phys_peak,
 #include "mistral5.inc"
 #include "qwen35.inc"
 #include "ops.inc"
+#include "deepseek.inc"
