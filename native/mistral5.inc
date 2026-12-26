@@ -494,6 +494,36 @@ static id<MTLBuffer> m5_ensure_state_mtl4(EmlxLinear *linear, EmlxMtl4State *m4,
 }
 #endif
 
+static inline void m5_recycle_new_forward_mems(EmlxLinear *linear,
+                                               const M5LayerDesc *layers,
+                                               size_t start_layer,
+                                               size_t layer_count,
+                                               id<MTLBuffer> __strong *memories,
+                                               id<MTLBuffer> __strong *idx_k_mems,
+                                               id<MTLBuffer> __strong *snap_mems) {
+    for (size_t l = start_layer; l < layer_count; ++l) {
+        id<MTLBuffer> old = (__bridge id<MTLBuffer>)*layers[l].state_buf;
+        if (memories[l] && memories[l] != old) {
+            prefill_pool_recycle(linear, memories[l]);
+            memories[l] = nil;
+        }
+        if (layers[l].has_indexer && layers[l].idx_k_buf) {
+            id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)*layers[l].idx_k_buf;
+            if (idx_k_mems[l] && idx_k_mems[l] != old_ik) {
+                prefill_pool_recycle(linear, idx_k_mems[l]);
+                idx_k_mems[l] = nil;
+            }
+        }
+        if (layers[l].attn_kind == 0 && layers[l].snap_buf) {
+            id<MTLBuffer> old_sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
+            if (snap_mems[l] && snap_mems[l] != old_sn) {
+                prefill_pool_recycle(linear, snap_mems[l]);
+                snap_mems[l] = nil;
+            }
+        }
+    }
+}
+
 // Execute Mistral 5 layers `start_layer..layer_count` (+ optional final readout and GPU greedy lm_head)
 // in ONE single Metal 4 command buffer and ONE wait!
 // On a cold MoE miss at layer L, `layer_status[L] & 1 != 0`, `layer_ids[L]` holds the exact selected IDs
@@ -661,6 +691,7 @@ bool emlx_mistral5_forward(void *handle,
                             id<MTLBuffer> sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
                             if (!sn || rst_off + gdp_bytes > sn.length) {
                                 m5_mtl4_abort_cb(m4);
+                                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                                 report(error, capacity, @"Invalid deferred Mistral 5 GDP snapshot restore bounds");
                                 return false;
                             }
@@ -677,6 +708,7 @@ bool emlx_mistral5_forward(void *handle,
                                 snap_mems[l] = pool_take(linear, snap_need);
                                 if (!snap_mems[l]) {
                                     m5_mtl4_abort_cb(m4);
+                                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                                     report(error, capacity, @"Could not allocate Mistral 5 GDP snapshot buffer");
                                     return false;
                                 }
@@ -690,6 +722,7 @@ bool emlx_mistral5_forward(void *handle,
                             idx_k_mems[l] = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old_ik, idx_k_need, true);
                             if (!idx_k_mems[l]) {
                                 m5_mtl4_abort_cb(m4);
+                                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                                 report(error, capacity, @"Could not allocate Mistral 5 indexer key buffer");
                                 return false;
                             }
@@ -697,6 +730,7 @@ bool emlx_mistral5_forward(void *handle,
                     }
                     if (!memories[l]) {
                         m5_mtl4_abort_cb(m4);
+                        m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                         report(error, capacity, @"Could not allocate Mistral 5 private attention state");
                         return false;
                     }
@@ -722,12 +756,14 @@ bool emlx_mistral5_forward(void *handle,
                         id<MTLBuffer> sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
                         if (!sn || rst_off + gdp_bytes > sn.length) {
                             if (blit) [blit endEncoding];
+                            m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                             report(error, capacity, @"Invalid deferred Mistral 5 GDP snapshot restore bounds");
                             return false;
                         }
                         if (!blit) {
                             blit = [command blitCommandEncoder];
                             if (!blit) {
+                                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                                 report(error, capacity, @"Could not create deferred GDP restore blit encoder");
                                 return false;
                             }
@@ -742,6 +778,7 @@ bool emlx_mistral5_forward(void *handle,
                             snap_mems[l] = pool_take(linear, snap_need);
                             if (!snap_mems[l]) {
                                 if (blit) [blit endEncoding];
+                                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                                 report(error, capacity, @"Could not allocate Mistral 5 GDP snapshot buffer");
                                 return false;
                             }
@@ -754,6 +791,7 @@ bool emlx_mistral5_forward(void *handle,
                         idx_k_mems[l] = m5_ensure_state_mtl3(linear, command, &blit, old_ik, idx_k_need, true);
                         if (!idx_k_mems[l]) {
                             if (blit) [blit endEncoding];
+                            m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                             report(error, capacity, @"Could not allocate Mistral 5 indexer key buffer");
                             return false;
                         }
@@ -761,6 +799,7 @@ bool emlx_mistral5_forward(void *handle,
                 }
                 if (!memories[l]) {
                     if (blit) [blit endEncoding];
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Could not allocate Mistral 5 private attention state");
                     return false;
                 }
@@ -769,6 +808,7 @@ bool emlx_mistral5_forward(void *handle,
             if (!prof.detailed) {
                 encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (!encoder) {
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Could not create Mistral 5 compute encoder");
                     return false;
                 }
@@ -815,6 +855,7 @@ bool emlx_mistral5_forward(void *handle,
                 if (!m5_encode_bf16(linear, p, encoder, &L->moe_gate, off_shortcut, off_moe_logits, off_stop, count) ||
                     !m5_encode_q8(linear, p, encoder, &L->moe_down, off_shortcut, off_moe_latent, off_stop, count, 0.0f)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Mistral 5 MoE router/down projection must be packed");
                     return false;
                 }
@@ -857,24 +898,28 @@ bool emlx_mistral5_forward(void *handle,
             prof_stage(&prof, command, &encoder, ProfAttnInProj);
             if (!m5_encode_q8(linear, p, encoder, &L->attn_in_proj, off_attn_in, off_qkv, off_stop, count, 0.0f)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                 report(error, capacity, @"Mistral 5 attention input projection must be packed");
                 return false;
             }
             if (L->attn_kind == 0) {
                 if (!m5_encode_bf16(linear, p, encoder, &L->attn_beta_proj, off_attn_in, off_params, off_stop, count)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Mistral 5 GDP decay/beta projection must be packed");
                     return false;
                 }
             } else if (L->has_indexer) {
                 if (!m5_encode_bf16(linear, p, encoder, &L->idx_wk, off_attn_in, off_idx_k, off_stop, count)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Mistral 5 indexer.wk must be packed");
                     return false;
                 }
                 if (need_sparse) {
                     if (!m5_encode_bf16(linear, p, encoder, &L->idx_wproj, off_attn_in, off_idx_w, off_stop, count)) {
                         m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                        m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                         report(error, capacity, @"Mistral 5 indexer.weights_proj must be packed");
                         return false;
                     }
@@ -1057,6 +1102,7 @@ bool emlx_mistral5_forward(void *handle,
                     if (layer_sparse) {
                         if (!m5_encode_q8(linear, p, encoder, &L->idx_wq_b, off_idx_qn, off_idx_q, off_stop, count, 0.0f)) {
                             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                            m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                             report(error, capacity, @"Mistral 5 indexer.wq_b must be packed");
                             return false;
                         }
@@ -1166,12 +1212,14 @@ bool emlx_mistral5_forward(void *handle,
             prof_stage(&prof, command, &encoder, ProfAttnOutProj);
             if (!m5_encode_q8(linear, p, encoder, &L->attn_o_proj, off_mixed, off_attn_out, off_stop, count, 0.0f)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                 report(error, capacity, @"Mistral 5 attention o_proj must be packed");
                 return false;
             }
             if (L->ffn_kind == 2) {
                 if (!m5_encode_q8(linear, p, encoder, &L->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Mistral 5 routed_expert_up_proj must be packed");
                     return false;
                 }
@@ -1216,6 +1264,7 @@ bool emlx_mistral5_forward(void *handle,
             prof_stage(&prof, command, &encoder, ProfHcDownMlp);
             if (!m5_encode_q8(linear, p, encoder, &L->ffn_w1, off_ffn_in, off_dense_h, off_stop, count, cfg->clamp_scale)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                 report(error, capacity, @"Mistral 5 FFN w1 must be packed");
                 return false;
             }
@@ -1223,6 +1272,7 @@ bool emlx_mistral5_forward(void *handle,
             prof_stage(&prof, command, &encoder, ProfHcUpMlp);
             if (!m5_encode_q8(linear, p, encoder, &L->ffn_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                 report(error, capacity, @"Mistral 5 FFN w2 must be packed");
                 return false;
             }
@@ -1268,6 +1318,7 @@ bool emlx_mistral5_forward(void *handle,
                     : off_final_h;
                 if (!m5_encode_q8(linear, p, encoder, &cfg->lm_head, head_in_off, off_logits, off_stop, greedy_rows, 0.0f)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Mistral 5 lm_head must be packed");
                     return false;
                 }
@@ -1292,6 +1343,7 @@ bool emlx_mistral5_forward(void *handle,
             if (@available(macOS 26.0, *)) {
                 if (m4->overflow) {
                     [m4->cb[0] endCommandBuffer];
+                    m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
                     report(error, capacity, @"Metal 4 uniform buffer overflow in Mistral 5");
                     return false;
                 }
@@ -1303,7 +1355,10 @@ bool emlx_mistral5_forward(void *handle,
         {
             wait_ok = complete(linear, command, error, capacity);
         }
-        if (!wait_ok) return false;
+        if (!wait_ok) {
+            m5_recycle_new_forward_mems(linear, layers, start_layer, layer_count, memories, idx_k_mems, snap_mems);
+            return false;
+        }
         if (prof_mode && start_layer == 0 && *(const uint32_t *)(storage + off_stop) == 0u) {
             uint64_t t_wall1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             double wall_ms = (double)(t_wall1 - t_wall0) * 1e-6;
@@ -1511,6 +1566,24 @@ typedef struct {
     uint32_t embed_pad;
 } M5MtpDesc;
 
+static inline void m5_recycle_new_mtp_mems(EmlxLinear *linear,
+                                           const M5MtpDesc *m,
+                                           id<MTLBuffer> __strong *kv_mem,
+                                           id<MTLBuffer> __strong *idx_k_mem) {
+    id<MTLBuffer> old_kv = (__bridge id<MTLBuffer>)*m->kv_buf;
+    if (*kv_mem && *kv_mem != old_kv) {
+        prefill_pool_recycle(linear, *kv_mem);
+        *kv_mem = nil;
+    }
+    if (m->has_indexer && m->idx_k_buf) {
+        id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)*m->idx_k_buf;
+        if (*idx_k_mem && *idx_k_mem != old_ik) {
+            prefill_pool_recycle(linear, *idx_k_mem);
+            *idx_k_mem = nil;
+        }
+    }
+}
+
 // Execute 1 batched Mistral 5 built-in MTP pass (count = 1..16) in ONE single Metal 4 CB & wait.
 // Preserves lazy MXFP4 expert loading: on cold miss, *status_out & 1 != 0, ids_out holds exact
 // selected expert IDs, and KV/indexer buffers are completely untouched so caller can load & retry.
@@ -1657,6 +1730,7 @@ bool emlx_mistral5_mtp_step(void *handle,
                     idx_k_mem = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old_ik, idx_k_need, true);
                     if (!idx_k_mem) {
                         m5_mtl4_abort_cb(m4);
+                        m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                         report(error, capacity, @"Could not allocate Mistral 5 MTP indexer buffer");
                         return false;
                     }
@@ -1684,6 +1758,7 @@ bool emlx_mistral5_mtp_step(void *handle,
                 idx_k_mem = m5_ensure_state_mtl3(linear, command, &blit, old_ik, idx_k_need, true);
                 if (!idx_k_mem) {
                     if (blit) [blit endEncoding];
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Could not allocate Mistral 5 MTP indexer buffer");
                     return false;
                 }
@@ -1691,6 +1766,7 @@ bool emlx_mistral5_mtp_step(void *handle,
             if (blit) [blit endEncoding];
             encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             if (!encoder) {
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Could not create Mistral 5 MTP compute encoder");
                 return false;
             }
@@ -1721,6 +1797,7 @@ bool emlx_mistral5_mtp_step(void *handle,
         // 2. eagle_linear(cat) -> x [count, H] (BF16 [3072, 6144])
         if (!m5_encode_bf16(linear, p, encoder, &m->eagle_linear, off_cat, off_x, off_stop, count)) {
             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
             report(error, capacity, @"Mistral 5 MTP eagle_linear must be packed");
             return false;
         }
@@ -1751,6 +1828,7 @@ bool emlx_mistral5_mtp_step(void *handle,
         if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_shortcut, off_moe_logits, off_stop, count) ||
             !m5_encode_q8(linear, p, encoder, &m->moe_down, off_shortcut, off_moe_latent, off_stop, count, 0.0f)) {
             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
             report(error, capacity, @"Mistral 5 MTP MoE gate/down must be packed");
             return false;
         }
@@ -1778,18 +1856,21 @@ bool emlx_mistral5_mtp_step(void *handle,
         // 5. Concurrently run qkv_proj (+ optional indexer) AND indirect MXFP4 w1+act!
         if (!m5_encode_q8(linear, p, encoder, &m->qkv_proj, off_attn_in, off_qkv, off_stop, count, 0.0f)) {
             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
             report(error, capacity, @"Mistral 5 MTP qkv_proj must be packed");
             return false;
         }
         if (has_idx) {
             if (!m5_encode_bf16(linear, p, encoder, &m->idx_wk, off_attn_in, off_idx_k, off_stop, count)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Mistral 5 MTP indexer.wk must be packed");
                 return false;
             }
             if (need_sparse) {
                 if (!m5_encode_bf16(linear, p, encoder, &m->idx_wproj, off_attn_in, off_idx_w, off_stop, count)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Mistral 5 MTP indexer.weights_proj must be packed");
                     return false;
                 }
@@ -1857,6 +1938,7 @@ bool emlx_mistral5_mtp_step(void *handle,
             if (need_sparse) {
                 if (!m5_encode_q8(linear, p, encoder, &m->idx_wq_b, off_idx_qn, off_idx_q, off_stop, count, 0.0f)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Mistral 5 MTP indexer.wq_b must be packed");
                     return false;
                 }
@@ -1933,6 +2015,7 @@ bool emlx_mistral5_mtp_step(void *handle,
         if (!m5_encode_q8(linear, p, encoder, &m->o_proj, off_mixed, off_attn_out, off_stop, count, 0.0f) ||
             !m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
             report(error, capacity, @"Mistral 5 MTP o_proj/moe_up must be packed");
             return false;
         }
@@ -1970,12 +2053,14 @@ bool emlx_mistral5_mtp_step(void *handle,
         }
         if (!m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
             report(error, capacity, @"Mistral 5 MTP shared_experts.w1 must be packed");
             return false;
         }
         staging_barrier(linear, encoder);
         if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
             report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
             return false;
         }
@@ -2015,6 +2100,7 @@ bool emlx_mistral5_mtp_step(void *handle,
                     size_t w8_off = 0, s8_off = 0, b8_off = 0;
                     if (!m5_bind_head_rescore(&m->lm_head, &wb8, &w8_off, &s8_off, &b8_off)) {
                         m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                        m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                         report(error, capacity, @"Mistral 5 MTP lm_head must be packed");
                         return false;
                     }
@@ -2054,6 +2140,7 @@ bool emlx_mistral5_mtp_step(void *handle,
                 } else {
                     if (!m5_encode_q8(linear, p, encoder, &m->lm_head, last_h_off, off_logits, off_stop, 1u, 0.0f)) {
                         m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                        m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                         report(error, capacity, @"Mistral 5 MTP lm_head must be packed");
                         return false;
                     }
@@ -2077,6 +2164,7 @@ bool emlx_mistral5_mtp_step(void *handle,
             if (@available(macOS 26.0, *)) {
                 if (m4->overflow) {
                     [m4->cb[0] endCommandBuffer];
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Metal 4 uniform buffer overflow in Mistral 5 MTP");
                     return false;
                 }
@@ -2088,7 +2176,10 @@ bool emlx_mistral5_mtp_step(void *handle,
         {
             wait_ok = complete(linear, command, error, capacity);
         }
-        if (!wait_ok) return false;
+        if (!wait_ok) {
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
+            return false;
+        }
 
         id<MTLBuffer> old_kv = (__bridge id<MTLBuffer>)*m->kv_buf;
         if (kv_mem != old_kv) {
@@ -2302,6 +2393,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
                     idx_k_mem = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old_ik, idx_k_need, true);
                     if (!idx_k_mem) {
                         m5_mtl4_abort_cb(m4);
+                        m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                         report(error, capacity, @"Could not allocate Mistral 5 MTP indexer buffer");
                         return false;
                     }
@@ -2329,6 +2421,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
                 idx_k_mem = m5_ensure_state_mtl3(linear, command, &blit, old_ik, idx_k_need, true);
                 if (!idx_k_mem) {
                     if (blit) [blit endEncoding];
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Could not allocate Mistral 5 MTP indexer buffer");
                     return false;
                 }
@@ -2336,6 +2429,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             if (blit) [blit endEncoding];
             encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             if (!encoder) {
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Could not create Mistral 5 MTP chain compute encoder");
                 return false;
             }
@@ -2353,6 +2447,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
         size_t w8_off = 0, s8_off = 0, b8_off = 0;
         if (q2_head && !m5_bind_head_rescore(&m->lm_head, &wb8, &w8_off, &s8_off, &b8_off)) {
             m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
             report(error, capacity, @"Mistral 5 MTP lm_head must be packed");
             return false;
         }
@@ -2386,6 +2481,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             // 2. eagle_linear(cat) -> x [count, H]
             if (!m5_encode_bf16(linear, p, encoder, &m->eagle_linear, off_cat, off_x, off_stop, count)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Mistral 5 MTP eagle_linear must be packed");
                 return false;
             }
@@ -2416,6 +2512,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_shortcut, off_moe_logits, off_stop, count) ||
                 !m5_encode_q8(linear, p, encoder, &m->moe_down, off_shortcut, off_moe_latent, off_stop, count, 0.0f)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Mistral 5 MTP MoE gate/down must be packed");
                 return false;
             }
@@ -2443,18 +2540,21 @@ bool emlx_mistral5_mtp_chain(void *handle,
             // 5. Concurrently run qkv_proj (+ optional indexer) AND indirect MXFP4 w1+act
             if (!m5_encode_q8(linear, p, encoder, &m->qkv_proj, off_attn_in, off_qkv, off_stop, count, 0.0f)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Mistral 5 MTP qkv_proj must be packed");
                 return false;
             }
             if (has_idx) {
                 if (!m5_encode_bf16(linear, p, encoder, &m->idx_wk, off_attn_in, off_idx_k, off_stop, count)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Mistral 5 MTP indexer.wk must be packed");
                     return false;
                 }
                 if (step_sparse) {
                     if (!m5_encode_bf16(linear, p, encoder, &m->idx_wproj, off_attn_in, off_idx_w, off_stop, count)) {
                         m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                        m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                         report(error, capacity, @"Mistral 5 MTP indexer.weights_proj must be packed");
                         return false;
                     }
@@ -2522,6 +2622,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
                 if (step_sparse) {
                     if (!m5_encode_q8(linear, p, encoder, &m->idx_wq_b, off_idx_qn, off_idx_q, off_stop, count, 0.0f)) {
                         m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                        m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                         report(error, capacity, @"Mistral 5 MTP indexer.wq_b must be packed");
                         return false;
                     }
@@ -2598,6 +2699,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             if (!m5_encode_q8(linear, p, encoder, &m->o_proj, off_mixed, off_attn_out, off_stop, count, 0.0f) ||
                 !m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Mistral 5 MTP o_proj/moe_up must be packed");
                 return false;
             }
@@ -2635,12 +2737,14 @@ bool emlx_mistral5_mtp_chain(void *handle,
             }
             if (!m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Mistral 5 MTP shared_experts.w1 must be packed");
                 return false;
             }
             staging_barrier(linear, encoder);
             if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
                 m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                 report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
                 return false;
             }
@@ -2710,6 +2814,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             } else {
                 if (!m5_encode_q8(linear, p, encoder, &m->lm_head, last_h_off, off_logits, off_stop, 1u, 0.0f)) {
                     m5_abort_encoder(encoder, use_mtl4, linear->mtl4);
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Mistral 5 MTP lm_head must be packed");
                     return false;
                 }
@@ -2760,6 +2865,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
             if (@available(macOS 26.0, *)) {
                 if (m4->overflow) {
                     [m4->cb[0] endCommandBuffer];
+                    m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
                     report(error, capacity, @"Metal 4 uniform buffer overflow in Mistral 5 MTP chain");
                     return false;
                 }
@@ -2771,7 +2877,10 @@ bool emlx_mistral5_mtp_chain(void *handle,
         {
             wait_ok = complete(linear, command, error, capacity);
         }
-        if (!wait_ok) return false;
+        if (!wait_ok) {
+            m5_recycle_new_mtp_mems(linear, m, &kv_mem, &idx_k_mem);
+            return false;
+        }
 
         id<MTLBuffer> old_kv = (__bridge id<MTLBuffer>)*m->kv_buf;
         if (kv_mem != old_kv) {
@@ -3275,6 +3384,14 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             return false;
         }
         id<MTLBuffer> old_mem = nil, mem = nil, old_ik = nil, ik_mem = nil;
+        id<MTLBlitCommandEncoder> blit = nil;
+        id<MTLComputeCommandEncoder> enc = nil;
+        #define M5_PRE_MOE_CLEANUP() do { \
+            if (blit) { [blit endEncoding]; blit = nil; } \
+            if (enc) { [enc endEncoding]; enc = nil; } \
+            if (mem && mem != old_mem) { prefill_pool_recycle(linear, mem); mem = nil; } \
+            if (ik_mem && ik_mem != old_ik) { prefill_pool_recycle(linear, ik_mem); ik_mem = nil; } \
+        } while (0)
         if (do_attn) {
             size_t gdp_floats = (size_t)cfg->linear_heads * cfg->dv * cfg->dk +
                                 (size_t)cfg->channels * (cfg->kernel_size - 1u);
@@ -3292,11 +3409,11 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                                           M5PrefillSlabMax * max_score_stride * sizeof(float),
                                           MTLResourceStorageModePrivate);
                 if (!a->idx_sc) {
+                    M5_PRE_MOE_CLEANUP();
                     report(error, capacity, @"Could not allocate Mistral 5 prefill indexer score buffer");
                     return false;
                 }
             }
-            id<MTLBlitCommandEncoder> blit = nil;
             old_mem = (__bridge id<MTLBuffer>)*L->state_buf;
             mem = (L->attn_kind == 0)
                 ? m5_ensure_state_mtl3(linear, cmd, &blit, old_mem, gdp_bytes, false)
@@ -3306,15 +3423,16 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             ik_mem = (L->attn_kind == 1 && L->has_indexer && L->idx_k_buf)
                 ? m5_ensure_state_mtl3(linear, cmd, &blit, old_ik, idx_k_need, true) : nil;
             if (!mem || (L->attn_kind == 1 && L->has_indexer && L->idx_k_buf && !ik_mem)) {
-                if (blit) [blit endEncoding];
+                M5_PRE_MOE_CLEANUP();
                 report(error, capacity, @"Could not allocate Mistral 5 prefill attention state");
                 return false;
             }
-            if (blit) [blit endEncoding];
+            if (blit) { [blit endEncoding]; blit = nil; }
         }
 
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        enc = [cmd computeCommandEncoder];
         if (!enc) {
+            M5_PRE_MOE_CLEANUP();
             report(error, capacity, @"Could not create Mistral 5 prefill compute encoder");
             return false;
         }
@@ -3357,7 +3475,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
 
                 m5_pf_cast_f16(enc, a, a->x_f32, 0, a->x_h, 0, (size_t)m * hidden);
                 if (!m5_pf_bf16(enc, a, &L->moe_gate, a->x_h, 0, a->y_f32, 0, m, error, capacity)) {
-                    [enc endEncoding];
+                    M5_PRE_MOE_CLEANUP();
                     return false;
                 }
                 M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
@@ -3373,7 +3491,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 if (!m5_pf_q8(enc, a, &L->moe_down, a->x_h, 0, a->y_f32, 0, m, error, capacity)) {
-                    [enc endEncoding];
+                    M5_PRE_MOE_CLEANUP();
                     return false;
                 }
                 m5_pf_cast_f16(enc, a, a->y_f32, 0, a->moe_latent_h_all,
@@ -3397,7 +3515,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             }
             m5_pf_cast_f16(enc, a, a->x_f32, 0, a->x_h, 0, (size_t)m * hidden);
             if (!m5_pf_q8(enc, a, &L->attn_in_proj, a->x_h, 0, a->qkv, 0, m, error, capacity)) {
-                [enc endEncoding];
+                M5_PRE_MOE_CLEANUP();
                 return false;
             }
             M5_SP(1); // attn_norm + attn_in_proj
@@ -3405,7 +3523,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             // 3. Attention core (GDP or MQA + optional DSA Indexer)
             if (L->attn_kind == 0) {
                 if (!m5_pf_bf16(enc, a, &L->attn_beta_proj, a->x_h, 0, a->params, 0, m, error, capacity)) {
-                    [enc endEncoding];
+                    M5_PRE_MOE_CLEANUP();
                     return false;
                 }
                 M5_SP(2); // beta_proj
@@ -3542,7 +3660,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
 
                 if (L->has_indexer) {
                     if (!m5_pf_bf16(enc, a, &L->idx_wk, a->x_h, 0, a->idx_k, 0, m, error, capacity)) {
-                        [enc endEncoding];
+                        M5_PRE_MOE_CLEANUP();
                         return false;
                     }
                     M5IdxShape is_k = {
@@ -3562,7 +3680,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
 
                     if (slab_sparse) {
                         if (!m5_pf_bf16(enc, a, &L->idx_wproj, a->x_h, 0, a->idx_w, 0, m, error, capacity)) {
-                            [enc endEncoding];
+                            M5_PRE_MOE_CLEANUP();
                             return false;
                         }
                         [enc setComputePipelineState:p->idx_qnorm];
@@ -3576,7 +3694,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
 
                         m5_pf_cast_f16(enc, a, a->idx_qn, 0, a->x_h, 0, (size_t)m * hidden);
                         if (!m5_pf_q8(enc, a, &L->idx_wq_b, a->x_h, 0, a->idx_q, 0, m, error, capacity)) {
-                            [enc endEncoding];
+                            M5_PRE_MOE_CLEANUP();
                             return false;
                         }
                         if (cfg->kv_fp16 && cfg->idx_dim == 128u && a->pso_idx_score_nax) {
@@ -3674,7 +3792,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             size_t mixed_cols = L->attn_o_proj.layout.cols;
             m5_pf_cast_f16(enc, a, a->mixed, 0, a->x_h, 0, (size_t)m * mixed_cols);
             if (!m5_pf_q8(enc, a, &L->attn_o_proj, a->x_h, 0, a->y_f32, 0, m, error, capacity)) {
-                [enc endEncoding];
+                M5_PRE_MOE_CLEANUP();
                 return false;
             }
             M5_SP(6); // o_proj
@@ -3713,12 +3831,12 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             }
             m5_pf_cast_f16(enc, a, a->x_f32, 0, a->x_h, 0, (size_t)m * hidden);
             if (!m5_pf_q8_act(enc, a, &L->ffn_w1, a->x_h, 0, a->ffn_h, 0, m, cfg->clamp_scale, error, capacity)) {
-                [enc endEncoding];
+                M5_PRE_MOE_CLEANUP();
                 return false;
             }
             if (L->ffn_kind == 1) {
                 if (!m5_pf_q8(enc, a, &L->ffn_w2, a->ffn_h, 0, a->y_f32, 0, m, error, capacity)) {
-                    [enc endEncoding];
+                    M5_PRE_MOE_CLEANUP();
                     return false;
                 }
                 M5WriteShape ws = {(uint32_t)hidden, m, L->ffn_write_off, L->ffn_ret_off, 0u, cfg->max_forget};
@@ -3736,7 +3854,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
             } else {
                 if (!m5_pf_q8(enc, a, &L->ffn_w2, a->ffn_h, 0, a->ffn_out_all,
                               off * hidden * sizeof(float), m, error, capacity)) {
-                    [enc endEncoding];
+                    M5_PRE_MOE_CLEANUP();
                     return false;
                 }
             }
@@ -3754,17 +3872,17 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
         }
 
         [enc endEncoding];
+        enc = nil;
         if (!complete(linear, cmd, error, capacity)) {
-            if (mem != old_mem) prefill_pool_recycle(linear, mem);
-            if (ik_mem && ik_mem != old_ik) prefill_pool_recycle(linear, ik_mem);
+            M5_PRE_MOE_CLEANUP();
             return false;
         }
         if (*(const uint32_t *)a->invalid_flag.contents != 0u) {
-            if (mem != old_mem) prefill_pool_recycle(linear, mem);
-            if (ik_mem && ik_mem != old_ik) prefill_pool_recycle(linear, ik_mem);
+            M5_PRE_MOE_CLEANUP();
             report(error, capacity, @"Non-finite value in Mistral 5 prefill pre-MoE layer");
             return false;
         }
+        #undef M5_PRE_MOE_CLEANUP
         if (do_attn) {
             if (mem != old_mem) {
                 if (old_mem) {
@@ -4162,6 +4280,8 @@ bool emlx_m5_prefill_mtp_kv(void *handle, const M5MtpDesc *m,
             ? m5_ensure_state_mtl3(linear, cmd, &blit, old_ik, idx_k_need, true) : nil;
         if (!kv_mem || (has_idx && m->idx_k_buf && !ik_mem)) {
             if (blit) [blit endEncoding];
+            if (kv_mem && kv_mem != old_kv) prefill_pool_recycle(linear, kv_mem);
+            if (ik_mem && ik_mem != old_ik) prefill_pool_recycle(linear, ik_mem);
             report(error, capacity, @"Could not allocate Mistral 5 prefill MTP KV buffer");
             return false;
         }

@@ -3025,7 +3025,9 @@ fn qwen4_mtp_respects_reduced_context_limit_and_multimodal_rope() {
     out_bytes.extend_from_slice(&data);
     fs::write(&st_path, out_bytes).unwrap();
 
-    let ckpt = f.open();
+    let mut ckpt = f.open();
+    ckpt.set_shared_cache_bytes(8 << 20);
+    ckpt.set_expert_cache_bytes(2 << 20).unwrap();
     let prompt = vec![0u32, 2, 2, 2, 2, 1, 0, 1];
     let img_embeds = std::sync::Arc::new(vec![0.15f32; 4 * 256]);
     let mm = std::sync::Arc::new(inferrax::vision::PromptMultimodal::build(
