@@ -138,6 +138,7 @@ fn complete_triples<T>(planes: &mut [[Option<T>; 3]]) -> usize {
     complete
 }
 
+#[derive(Clone, Copy)]
 struct SharedMeta {
     hidden: usize,
     flags: u32,
@@ -159,7 +160,7 @@ struct Routed {
     stacked: bool,
     switch_names: [String; 3],
     shared_names: [String; 3],
-    shared_meta: std::cell::OnceCell<SharedMeta>,
+    shared_meta: std::cell::RefCell<Option<(u64, u64, SharedMeta)>>,
     addrs_cache: std::cell::RefCell<Option<AddrsCache>>,
 }
 
@@ -273,56 +274,61 @@ impl Mlp {
         if experts != routing.experts || experts > 256 || routing.top_k > 8 || width % 256 != 0 {
             return None;
         }
-        let meta = match shared_meta.get() {
-            Some(m) => m,
-            None => {
-                let hidden = c.projection_matrix(&switch_names[0], Some(0)).ok()?.rows;
-                if hidden % 256 != 0 || hidden > 4_194_304 { return None; }
-                let mut addrs = [0u64; 3];
-                let mut handles = [std::ptr::null_mut(); 3];
-                let mut routed_g32 = None;
-                let mut routed_down_q5 = false;
-                let mut shared_q8 = None;
-                for j in 0..3 {
-                    let shared = c.projection_matrix(&shared_names[j], None).ok()?;
-                    let stacked = c.projection_matrix(&switch_names[j], Some(0)).ok()?;
-                    let dims = if j == 2 { (hidden, width) } else { (width, hidden) };
-                    let qsh = shared.affine?;
-                    let qst = stacked.affine?;
-                    if (shared.width, shared.rows) != dims || (stacked.width, stacked.rows) != dims {
-                        return None;
-                    }
-                    let packed = shared.packed?;
-                    if packed.gpu_addr == 0 { return None; }
-                    let is_sh_q8 = match (qsh.bits, qsh.group, qsh.dtype) {
-                        (4, 64, safetensors::Dtype::BF16) => false,
-                        (8, 64, safetensors::Dtype::BF16) => true,
-                        (8, 128, safetensors::Dtype::BF16) if packed.expanded_g64 => true,
-                        _ => return None,
-                    };
-                    let is_st_g32 = match (qst.bits, qst.group, qst.dtype, j) {
-                        (4, 64, safetensors::Dtype::BF16, _) => false,
-                        (4, 32, safetensors::Dtype::BF16, _) => true,
-                        (5, 64, safetensors::Dtype::BF16, 2) => {
-                            routed_down_q5 = true;
-                            false
-                        }
-                        _ => return None,
-                    };
-                    if *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
-                        || *routed_g32.get_or_insert(is_st_g32) != is_st_g32
-                    {
-                        return None;
-                    }
-                    addrs[j] = packed.gpu_addr;
-                    handles[j] = packed.handle.as_ptr();
+        let (sid, sgen) = c.shared_identity();
+        let meta = if let Some(m) = shared_meta
+            .borrow()
+            .as_ref()
+            .and_then(|&(cid, cgen, m)| (cid == sid && cgen == sgen).then_some(m))
+        {
+            m
+        } else {
+            let hidden = c.projection_matrix(&switch_names[0], Some(0)).ok()?.rows;
+            if hidden % 256 != 0 || hidden > 4_194_304 { return None; }
+            let mut addrs = [0u64; 3];
+            let mut handles = [std::ptr::null_mut(); 3];
+            let mut routed_g32 = None;
+            let mut routed_down_q5 = false;
+            let mut shared_q8 = None;
+            for j in 0..3 {
+                let shared = c.projection_matrix(&shared_names[j], None).ok()?;
+                let stacked = c.projection_matrix(&switch_names[j], Some(0)).ok()?;
+                let dims = if j == 2 { (hidden, width) } else { (width, hidden) };
+                let qsh = shared.affine?;
+                let qst = stacked.affine?;
+                if (shared.width, shared.rows) != dims || (stacked.width, stacked.rows) != dims {
+                    return None;
                 }
-                let flags = u32::from(routed_g32.unwrap_or(false))
-                    | (u32::from(shared_q8.unwrap_or(false)) << 1)
-                    | (u32::from(routed_down_q5) << 2);
-                let _ = shared_meta.set(SharedMeta { hidden, flags, addrs, handles });
-                shared_meta.get()?
+                let packed = shared.packed?;
+                if packed.gpu_addr == 0 { return None; }
+                let is_sh_q8 = match (qsh.bits, qsh.group, qsh.dtype) {
+                    (4, 64, safetensors::Dtype::BF16) => false,
+                    (8, 64, safetensors::Dtype::BF16) => true,
+                    (8, 128, safetensors::Dtype::BF16) if packed.expanded_g64 => true,
+                    _ => return None,
+                };
+                let is_st_g32 = match (qst.bits, qst.group, qst.dtype, j) {
+                    (4, 64, safetensors::Dtype::BF16, _) => false,
+                    (4, 32, safetensors::Dtype::BF16, _) => true,
+                    (5, 64, safetensors::Dtype::BF16, 2) => {
+                        routed_down_q5 = true;
+                        false
+                    }
+                    _ => return None,
+                };
+                if *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
+                    || *routed_g32.get_or_insert(is_st_g32) != is_st_g32
+                {
+                    return None;
+                }
+                addrs[j] = packed.gpu_addr;
+                handles[j] = packed.handle.as_ptr();
             }
+            let flags = u32::from(routed_g32.unwrap_or(false))
+                | (u32::from(shared_q8.unwrap_or(false)) << 1)
+                | (u32::from(routed_down_q5) << 2);
+            let m = SharedMeta { hidden, flags, addrs, handles };
+            *shared_meta.borrow_mut() = Some((sid, sgen, m));
+            m
         };
         let hidden = meta.hidden;
         let flags = meta.flags;
@@ -354,7 +360,7 @@ impl Mlp {
                         addrs: std::borrow::Cow::Owned(addrs),
                         table_buf,
                         slot_map,
-                        resources: std::borrow::Cow::Borrowed(&meta.handles[..]),
+                        resources: std::borrow::Cow::Owned(meta.handles.to_vec()),
                         hidden, k: routing.top_k, normalize: routing.normalize, flags,
                         selected_start: 0,
                         selected_end: 0,
@@ -416,7 +422,7 @@ impl Mlp {
                 addrs: std::borrow::Cow::Owned(addrs),
                 table_buf,
                 slot_map,
-                resources: std::borrow::Cow::Borrowed(&meta.handles[..]),
+                resources: std::borrow::Cow::Owned(meta.handles.to_vec()),
                 hidden, k: routing.top_k, normalize: routing.normalize, flags,
                 selected_start: 0,
                 selected_end: 0,
@@ -611,7 +617,7 @@ impl Mlp {
                 stacked: c.has(&format!("{base}.switch_mlp.gate_proj.weight")),
                 switch_names: ["gate", "up", "down"].map(|p| format!("{base}.switch_mlp.{p}_proj")),
                 shared_names: ["gate", "up", "down"].map(|p| format!("{base}.shared_expert.{p}_proj")),
-                shared_meta: std::cell::OnceCell::new(),
+                shared_meta: std::cell::RefCell::new(None),
                 addrs_cache: std::cell::RefCell::new(None),
             })
         } else { None };

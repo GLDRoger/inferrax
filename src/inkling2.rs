@@ -1311,7 +1311,7 @@ impl Inkling2 {
         if capture_layers.is_some() {
             captured.truncate(keep);
         }
-        if self.mtp_active && self.dspark.is_some() {
+        if capture_layers.is_none() && self.mtp_active && self.dspark.is_some() {
             self.pending_mtp_commit = Some(PendingMtpCommit {
                 base_pos: start,
                 verify_count: tokens.len(),
@@ -1445,7 +1445,8 @@ impl Inkling2 {
 
     fn ensure_external_taps(&mut self, gpu: &Linear, n_taps: usize) -> Result<(), String> {
         let need_bytes = n_taps * self.scratch.cap * self.cfg.hidden * 4;
-        if self.taps.is_none() || !self.taps_shared || self.taps_count < n_taps {
+        let cur_bytes = self.taps.as_ref().map_or(0, OpsBuffer::bytes);
+        if self.taps.is_none() || !self.taps_shared || self.taps_count < n_taps || cur_bytes < need_bytes {
             self.taps = Some(OpsBuffer::new(gpu, need_bytes, true)?);
             self.taps_shared = true;
             self.taps_count = n_taps;
@@ -1638,6 +1639,16 @@ impl Inkling2 {
                 need_splits = need_splits.max(self.cfg.sliding_window.div_ceil(128) + 2);
             }
             self.scratch.ensure_part_splits(gpu, &self.cfg, need_splits.max(1))?;
+        }
+        if self.pending_tree_accept.as_ref().is_some_and(|a| a.need_kv_compact)
+            && self.visits.iter().any(|vc| !vc.is_sliding && vc.kv_cap < base_pos + count)
+        {
+            if let Some(acc) = self.pending_tree_accept.take() {
+                self.tape.clear();
+                self.encode_tree_accept(&acc);
+                self.tape.execute(gpu, &[])?;
+                self.tape.clear();
+            }
         }
         for vc in &mut self.visits {
             let old_cap = vc.kv_cap;
@@ -1874,20 +1885,46 @@ impl Inkling2 {
                     let (q_in_buf, k_in_buf, v_in_buf) = if let Some(q_res) = &layer.attn_res_q {
                         if layer.is_sliding {
                             let nw = layer.input_norm.as_ref().unwrap().as_buf();
-                            self.tape.attn_residual_norm(
-                                self.scratch.blocks.as_buf(),
-                                Some(self.scratch.x_cur.as_buf()),
-                                q_res.as_buf(),
-                                &[self.scratch.q_in.as_buf()],
-                                Some(&[nw]),
-                                count,
-                                h,
-                                n_blocks,
-                                self.cfg.attn_res_norm_values,
-                                false,
-                                1e-6,
-                                eps,
-                            );
+                            if n_blocks < 20 {
+                                self.tape.attn_residual_norm(
+                                    self.scratch.blocks.as_buf(),
+                                    Some(self.scratch.x_cur.as_buf()),
+                                    q_res.as_buf(),
+                                    &[self.scratch.q_in.as_buf()],
+                                    Some(&[nw]),
+                                    count,
+                                    h,
+                                    n_blocks,
+                                    self.cfg.attn_res_norm_values,
+                                    false,
+                                    1e-6,
+                                    eps,
+                                );
+                            } else {
+                                self.tape.attn_residual(
+                                    self.scratch.blocks.as_buf(),
+                                    Some(self.scratch.x_cur.as_buf()),
+                                    q_res.as_buf(),
+                                    self.scratch.mixed.as_buf(),
+                                    count,
+                                    h,
+                                    n_blocks,
+                                    1,
+                                    self.cfg.attn_res_norm_values,
+                                    false,
+                                    1e-6,
+                                );
+                                self.tape.rms_norm(
+                                    self.scratch.mixed.as_buf(),
+                                    None,
+                                    Some(nw),
+                                    self.scratch.q_in.as_buf(),
+                                    count,
+                                    h,
+                                    eps,
+                                    0.0,
+                                );
+                            }
                             (self.scratch.q_in.as_buf(), self.scratch.q_in.as_buf(), self.scratch.q_in.as_buf())
                         } else {
                             let outs = [
@@ -1900,20 +1937,48 @@ impl Inkling2 {
                                 layer.k_norm.as_ref().unwrap().as_buf(),
                                 layer.v_norm.as_ref().unwrap().as_buf(),
                             ];
-                            self.tape.attn_residual_norm(
-                                self.scratch.blocks.as_buf(),
-                                Some(self.scratch.x_cur.as_buf()),
-                                q_res.as_buf(),
-                                &outs,
-                                Some(&gammas),
-                                count,
-                                h,
-                                n_blocks,
-                                self.cfg.attn_res_norm_values,
-                                false,
-                                1e-6,
-                                eps,
-                            );
+                            if n_blocks < 20 {
+                                self.tape.attn_residual_norm(
+                                    self.scratch.blocks.as_buf(),
+                                    Some(self.scratch.x_cur.as_buf()),
+                                    q_res.as_buf(),
+                                    &outs,
+                                    Some(&gammas),
+                                    count,
+                                    h,
+                                    n_blocks,
+                                    self.cfg.attn_res_norm_values,
+                                    false,
+                                    1e-6,
+                                    eps,
+                                );
+                            } else {
+                                self.tape.attn_residual(
+                                    self.scratch.blocks.as_buf(),
+                                    Some(self.scratch.x_cur.as_buf()),
+                                    q_res.as_buf(),
+                                    self.scratch.mixed.as_buf(),
+                                    count,
+                                    h,
+                                    n_blocks,
+                                    3,
+                                    self.cfg.attn_res_norm_values,
+                                    false,
+                                    1e-6,
+                                );
+                                for p in 0..3 {
+                                    self.tape.rms_norm(
+                                        self.scratch.mixed.at(p * block_bytes),
+                                        None,
+                                        Some(gammas[p]),
+                                        outs[p],
+                                        count,
+                                        h,
+                                        eps,
+                                        0.0,
+                                    );
+                                }
+                            }
                             (outs[0], outs[1], outs[2])
                         }
                     } else if layer.is_sliding {
@@ -2603,7 +2668,7 @@ impl Inkling2 {
             //    + 9) Router projection
             let mut mlp_x_buf = self.scratch.mlp_in.as_buf();
             let mut mlp_fused_norm: Option<(OpsBuf, OpsBuf, f32)> = None;
-            if decode_small && !has_messages {
+            if decode_small && !has_messages && n_blocks < 20 {
                 self.tape.attn_residual_norm(
                     self.scratch.blocks.as_buf(),
                     Some(self.scratch.resid.as_buf()),
@@ -2976,51 +3041,54 @@ impl Inkling2 {
 
         let n_tiles = (self.cfg.unpadded_vocab + 511) / 512;
         if let Some(taps_buf) = taps_buf_opt {
-            // Capture final post-norm hidden state for ALL `count` tokens into tap `n_visits`
-            let final_ti = tap_ids
-                .iter()
-                .position(|&v| v == n_visits)
-                .unwrap_or(tap_ids.len() - 1);
-            let final_all = taps_buf.at(final_ti * block_bytes);
-            if count <= 16 && (h & 3) == 0 && n_blocks < 20 {
-                self.tape.attn_residual_norm(
-                    self.scratch.blocks.as_buf(),
-                    Some(self.scratch.x_cur.as_buf()),
-                    self.final_res_q.as_buf(),
-                    &[final_all],
-                    Some(&[self.final_norm.as_buf()]),
-                    count,
-                    h,
-                    n_blocks,
-                    self.cfg.attn_res_norm_values,
-                    false,
-                    1e-6,
-                    eps,
-                );
-            } else {
-                self.tape.attn_residual(
-                    self.scratch.blocks.as_buf(),
-                    Some(self.scratch.x_cur.as_buf()),
-                    self.final_res_q.as_buf(),
-                    self.scratch.mlp_in.as_buf(),
-                    count,
-                    h,
-                    n_blocks,
-                    1,
-                    self.cfg.attn_res_norm_values,
-                    false,
-                    1e-6,
-                );
-                self.tape.rms_norm(
-                    self.scratch.mlp_in.as_buf(),
-                    None,
-                    Some(self.final_norm.as_buf()),
-                    final_all,
-                    count,
-                    h,
-                    eps,
-                    0.0,
-                );
+            // Capture final post-norm hidden state into tap `n_visits` ONLY when requested;
+            // otherwise write to scratch so external DFlash2 tap slots are never clobbered.
+            let final_ti_opt = tap_ids.iter().position(|&v| v == n_visits);
+            let final_all = match final_ti_opt {
+                Some(final_ti) => taps_buf.at(final_ti * block_bytes),
+                None => self.scratch.x_norm[0].as_buf(),
+            };
+            if final_ti_opt.is_some() || !matches!(mode, ChunkMode::Advance) {
+                if count <= 16 && (h & 3) == 0 && n_blocks < 20 {
+                    self.tape.attn_residual_norm(
+                        self.scratch.blocks.as_buf(),
+                        Some(self.scratch.x_cur.as_buf()),
+                        self.final_res_q.as_buf(),
+                        &[final_all],
+                        Some(&[self.final_norm.as_buf()]),
+                        count,
+                        h,
+                        n_blocks,
+                        self.cfg.attn_res_norm_values,
+                        false,
+                        1e-6,
+                        eps,
+                    );
+                } else {
+                    self.tape.attn_residual(
+                        self.scratch.blocks.as_buf(),
+                        Some(self.scratch.x_cur.as_buf()),
+                        self.final_res_q.as_buf(),
+                        self.scratch.mlp_in.as_buf(),
+                        count,
+                        h,
+                        n_blocks,
+                        1,
+                        self.cfg.attn_res_norm_values,
+                        false,
+                        1e-6,
+                    );
+                    self.tape.rms_norm(
+                        self.scratch.mlp_in.as_buf(),
+                        None,
+                        Some(self.final_norm.as_buf()),
+                        final_all,
+                        count,
+                        h,
+                        eps,
+                        0.0,
+                    );
+                }
             }
             match mode {
                 ChunkMode::VerifyAll => {
@@ -3162,7 +3230,7 @@ impl Inkling2 {
                 }
                 ChunkMode::EmitLast { need_logits } => {
                     // Final Block AttentionResidual + final RMSNorm (fused on decode!) + lm_head (last token only)
-                    if count == 1 && (h & 3) == 0 {
+                    if count == 1 && (h & 3) == 0 && n_blocks < 20 {
                         self.tape.attn_residual_norm(
                             self.scratch.blocks.as_buf(),
                             Some(self.scratch.x_cur.as_buf()),
@@ -3340,17 +3408,19 @@ impl Inkling2 {
 
     pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &Inkling2PromptSnap) -> bool {
         let Ok(gpu) = c.gpu() else { return false };
-        self.pending_mtp_commit = None;
-        self.pending_tree_accept = None;
         if snap.kv_caps.len() != self.visits.len() {
             return false;
         }
+        for (vc, &cap) in self.visits.iter().zip(&snap.kv_caps) {
+            if vc.is_sliding && vc.kv_cap != cap {
+                return false;
+            }
+        }
+        if snap.dspark_ctx_pos.is_none() && self.dspark.is_some() {
+            return false;
+        }
         for (vc, &cap) in self.visits.iter_mut().zip(&snap.kv_caps) {
-            if vc.is_sliding {
-                if vc.kv_cap != cap {
-                    return false;
-                }
-            } else if vc.kv_cap < cap {
+            if !vc.is_sliding && vc.kv_cap < cap {
                 let old_cap = vc.kv_cap;
                 if vc.ensure_cap(gpu, cap, 0).is_err() || vc.kv_cap < cap {
                     return false;
@@ -3360,7 +3430,7 @@ impl Inkling2 {
                 }
             }
         }
-        if let Some(dpos) = snap.dspark_ctx_pos {
+        if snap.dspark_ctx_pos.is_some() {
             if self.dspark.is_none() && self.enable_mtp(c).is_err() {
                 return false;
             }
@@ -3368,9 +3438,6 @@ impl Inkling2 {
             if !ds.ensure_caps_for_restore(gpu, &snap.dspark_kv_caps) {
                 return false;
             }
-            ds.ctx_pos = dpos;
-        } else if self.dspark.is_some() {
-            return false;
         }
         let mut ptrs = Vec::with_capacity(self.visits.len() * 8 + 16);
         for vc in &self.visits {
@@ -3379,7 +3446,15 @@ impl Inkling2 {
         if let Some(ds) = &self.dspark {
             ds.raw_ptrs(&mut ptrs);
         }
-        gpu.restore_buffers(&snap.bufs, &ptrs)
+        if !gpu.restore_buffers(&snap.bufs, &ptrs) {
+            return false;
+        }
+        if let (Some(dpos), Some(ds)) = (snap.dspark_ctx_pos, &mut self.dspark) {
+            ds.ctx_pos = dpos;
+        }
+        self.pending_mtp_commit = None;
+        self.pending_tree_accept = None;
+        true
     }
 
     pub(crate) fn clone_live(&mut self, c: &Checkpoint, pos: usize) -> Option<Self> {

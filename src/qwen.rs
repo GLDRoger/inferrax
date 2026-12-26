@@ -165,14 +165,33 @@ impl Layer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn attend_span(&mut self, c: &Checkpoint, xs: &[&[f32]], pos: usize, offset: f32)
         -> Result<Vec<Vec<f32>>, String>
     {
+        self.attend_span_with_rope(c, xs, pos, offset, 0, None)
+    }
+
+    pub(crate) fn attend_span_with_rope(
+        &mut self,
+        c: &Checkpoint,
+        xs: &[&[f32]],
+        pos: usize,
+        offset: f32,
+        rope_delta: i32,
+        mrope: Option<(&[u32], [u64; 2])>,
+    ) -> Result<Vec<Vec<f32>>, String> {
         if let Attention::Resident(block) = &mut self.attention {
             return block.steps(c, xs, pos, offset);
         }
-        xs.iter().enumerate().map(|(i, x)| self.attend(c, x, pos + i, offset)
-            .map_err(|e| format!("position {}: {e}", pos + i))).collect()
+        xs.iter().enumerate().map(|(i, x)| {
+            let step_mrope = mrope.and_then(|(flat, bits)| {
+                let off = i * 3;
+                (off + 3 <= flat.len()).then(|| ([flat[off], flat[off + 1], flat[off + 2]], bits))
+            });
+            self.attend_with_rope(c, x, pos + i, offset, rope_delta, step_mrope)
+                .map_err(|e| format!("position {}: {e}", pos + i))
+        }).collect()
     }
 
     pub(crate) fn route_cached<'a>(&'a mut self, c: &'a Checkpoint,
@@ -257,14 +276,27 @@ impl Layer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn attend(&mut self, c: &Checkpoint, x: &[f32], pos: usize, offset: f32) -> Result<Vec<f32>, String> {
+        self.attend_with_rope(c, x, pos, offset, 0, None)
+    }
+
+    pub(crate) fn attend_with_rope(
+        &mut self,
+        c: &Checkpoint,
+        x: &[f32],
+        pos: usize,
+        offset: f32,
+        rope_delta: i32,
+        mrope: Option<([u32; 3], [u64; 2])>,
+    ) -> Result<Vec<f32>, String> {
         let base = &self.base;
         let out = match &mut self.attention {
             Attention::Resident(block) => block.step(c, x, pos, offset)?,
             Attention::Linear { config, state } =>
                 gated_delta(c, config, &format!("{base}.linear_attn"), x, state)?,
             Attention::Full { config, state } =>
-                full_attention(c, config, &format!("{base}.self_attn"), x, pos, state, offset)?,
+                full_attention_with_rope(c, config, &format!("{base}.self_attn"), x, pos, state, offset, rope_delta, mrope)?,
         };
         width(base, &out, x.len())?;
         Ok(out)
@@ -445,10 +477,37 @@ fn gated_delta(
 }
 
 // Text-only mRoPE uses the same position for all three axes.
+#[cfg(test)]
 fn rotate(x: &mut [f32], rotary: usize, theta: f32, pos: usize) {
+    rotate_with_rope(x, rotary, theta, pos, 0, None);
+}
+
+fn mrope_axis_at(axis_bits: [u64; 2], pair: usize) -> usize {
+    if pair < 32 {
+        ((axis_bits[0] >> (2 * pair)) & 3) as usize
+    } else if pair < 64 {
+        ((axis_bits[1] >> (2 * (pair - 32))) & 3) as usize
+    } else {
+        0
+    }
+}
+
+fn rotate_with_rope(
+    x: &mut [f32],
+    rotary: usize,
+    theta: f32,
+    pos: usize,
+    rope_delta: i32,
+    mrope: Option<([u32; 3], [u64; 2])>,
+) {
     let half = rotary / 2;
+    let scalar_time = ((pos as i64) + (rope_delta as i64)).max(0) as f32;
     for i in 0..half {
-        let angle = pos as f32 * theta.powf(-(i as f32) / half as f32);
+        let p = match mrope {
+            Some((coords, bits)) => coords[mrope_axis_at(bits, i).min(2)] as f32,
+            None => scalar_time,
+        };
+        let angle = p * theta.powf(-(i as f32) / half as f32);
         let (s, c) = angle.sin_cos();
         let (a, b) = (x[i], x[half + i]);
         x[i] = a * c - b * s;
@@ -549,9 +608,18 @@ impl FullConfig {
     }
 }
 
+#[cfg(test)]
 fn full_attention(
     c: &Checkpoint, config: &FullConfig, base: &str, x: &[f32], pos: usize,
     state: &mut KvState, offset: f32,
+) -> Result<Vec<f32>, String> {
+    full_attention_with_rope(c, config, base, x, pos, state, offset, 0, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full_attention_with_rope(
+    c: &Checkpoint, config: &FullConfig, base: &str, x: &[f32], pos: usize,
+    state: &mut KvState, offset: f32, rope_delta: i32, mrope: Option<([u32; 3], [u64; 2])>,
 ) -> Result<Vec<f32>, String> {
     let FullConfig { nq, nk, d, stride, q_width, kv_width, eps, theta, rotary, attention_bias, qsa } = *config;
     let bias = |name: &str, mut y: Vec<f32>| -> Result<Vec<f32>, String> {
@@ -579,7 +647,7 @@ fn full_attention(
     }
     for head in k.chunks_exact_mut(d) {
         rms(head, &kw, eps, offset);
-        rotate(head, rotary, theta, pos);
+        rotate_with_rope(head, rotary, theta, pos, rope_delta, mrope);
     }
     state.keys.extend(k);
     state.values.extend(v);
@@ -609,14 +677,14 @@ fn full_attention(
             let inv_r = 1.0 / (qc.compress_ratio as f32);
             for v in &mut pooled { *v *= inv_r; }
             rms(&mut pooled, &knw, eps, offset);
-            rotate(&mut pooled, rotary, theta, b * qc.compress_ratio);
+            rotate_with_rope(&mut pooled, rotary, theta, b * qc.compress_ratio, rope_delta, mrope);
             state.qsa_block_k.extend_from_slice(&pooled);
         }
         if complete_blocks > qc.block_topk {
             let q_idx = &mut qk[..qc.n_heads * qc.head_dim];
             for h in q_idx.chunks_exact_mut(qc.head_dim) {
                 rms(h, &qnw, eps, offset);
-                rotate(h, rotary, theta, pos);
+                rotate_with_rope(h, rotary, theta, pos, rope_delta, mrope);
             }
             let inv_sd = (qc.head_dim as f32).sqrt().recip();
             let mut bscores: Vec<(usize, f32)> = (0..complete_blocks).map(|b| {
@@ -654,7 +722,7 @@ fn full_attention(
         for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
             let (q, gate) = packed.split_at_mut(d);
             rms(q, &qw, eps, offset);
-            rotate(q, rotary, theta, pos);
+            rotate_with_rope(q, rotary, theta, pos, rope_delta, mrope);
             let start = i / (nq / nk) * d;
             for (score, &t) in scores.iter_mut().zip(idxs) {
                 let krow = &state.keys[t * kv_width + start..t * kv_width + start + d];
@@ -673,7 +741,7 @@ fn full_attention(
         for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
             let (q, gate) = packed.split_at_mut(d);
             rms(q, &qw, eps, offset);
-            rotate(q, rotary, theta, pos);
+            rotate_with_rope(q, rotary, theta, pos, rope_delta, mrope);
             let start = i / (nq / nk) * d;
             for (score, keys) in scores.iter_mut().zip(state.keys.chunks_exact(kv_width)) {
                 *score = dot(q, &keys[start..start + d]) * scale;
@@ -1124,6 +1192,28 @@ mod tests {
             assert!((x[2 + i] - ((1 + i) as f32 * s + (3 + i) as f32 * c)).abs() < 1e-6);
         }
         assert_eq!(&x[4..], &[5., 6.]);
+
+        // Negative rope_delta clamping: pos=2, delta=-10 -> clamped to 0 (identity).
+        let orig = [1., 2., 3., 4., 5., 6.];
+        let mut clamped = orig;
+        rotate_with_rope(&mut clamped, 4, 100., 2, -10, None);
+        assert_eq!(clamped, orig);
+
+        // Positive shifted scalar delta: pos=5, delta=-4 == pos=1, delta=0.
+        let mut shifted = orig;
+        rotate_with_rope(&mut shifted, 4, 100., 5, -4, None);
+        assert_eq!(shifted, x);
+
+        // 3D MRoPE per-pair axis selection: pair 0 uses axis 2 (w=3), pair 1 uses axis 1 (h=7).
+        let axis_bits = [(2u64) | (1u64 << 2), 0u64];
+        let mut m = orig;
+        rotate_with_rope(&mut m, 4, 100., 99, -50, Some(([11, 7, 3], axis_bits)));
+        for (i, angle) in [3.0_f32, 7.0 * 0.1].into_iter().enumerate() {
+            let (s, c) = angle.sin_cos();
+            assert!((m[i] - ((1 + i) as f32 * c - (3 + i) as f32 * s)).abs() < 1e-6);
+            assert!((m[2 + i] - ((1 + i) as f32 * s + (3 + i) as f32 * c)).abs() < 1e-6);
+        }
+        assert_eq!(&m[4..], &[5., 6.]);
     }
 
     #[test]

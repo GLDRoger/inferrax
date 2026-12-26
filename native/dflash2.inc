@@ -795,11 +795,19 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
                 }
             }
             size_t scratch_tail = use_big_chunk ? (big_h_bytes + big_n_bytes + big_kv_total) : 0u;
-            uint32_t win_rows = (uint32_t)((linear->staging.length - scratch_tail) / in_row_bytes);
+            size_t avail_in = (linear->staging.length > scratch_tail)
+                ? ((linear->staging.length - scratch_tail) & ~(size_t)255)
+                : 0u;
+            uint32_t win_rows = (uint32_t)(avail_in / in_row_bytes);
             if (use_big_chunk && win_rows > step_chunk) {
                 win_rows = (win_rows / step_chunk) * step_chunk;
             }
-            if (win_rows == 0u) win_rows = 1u;
+            if (win_rows == 0u) {
+                use_big_chunk = false;
+                scratch_tail = 0u;
+                win_rows = (uint32_t)((linear->staging.length & ~(size_t)255) / in_row_bytes);
+                if (win_rows == 0u) win_rows = 1u;
+            }
 
             for (uint32_t w_off = 0; w_off < ctx_count; w_off += win_rows) {
                 uint32_t w_cnt = MIN(ctx_count - w_off, win_rows);

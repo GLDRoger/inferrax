@@ -481,8 +481,8 @@ inline void q8_swiglu_pair(device const half *x,
         float gv0 = simd_sum(ag0[m]), uv0 = simd_sum(au0[m]);
         float gv1 = simd_sum(ag1[m]), uv1 = simd_sum(au1[m]);
         if (lane == 0) {
-            y[ulong(m) * rows + row] = half((gv0 * (1.0f / (1.0f + exp(-gv0)))) * uv0);
-            y[ulong(m) * rows + row + 1] = half((gv1 * (1.0f / (1.0f + exp(-gv1)))) * uv1);
+            y[ulong(m) * rows + row] = half(clamp((gv0 * (1.0f / (1.0f + exp(-gv0)))) * uv0, -65504.0f, 65504.0f));
+            y[ulong(m) * rows + row + 1] = half(clamp((gv1 * (1.0f / (1.0f + exp(-gv1)))) * uv1, -65504.0f, 65504.0f));
         }
     }
 }
@@ -1019,8 +1019,8 @@ inline void q4_swiglu_pair(device const half *x,
         float gv0 = simd_sum(float(ag0[m])), uv0 = simd_sum(float(au0[m]));
         float gv1 = simd_sum(float(ag1[m])), uv1 = simd_sum(float(au1[m]));
         if (lane == 0) {
-            y[ulong(m) * rows + row] = half((gv0 * (1.0f / (1.0f + exp(-gv0)))) * uv0);
-            y[ulong(m) * rows + row + 1] = half((gv1 * (1.0f / (1.0f + exp(-gv1)))) * uv1);
+            y[ulong(m) * rows + row] = half(clamp((gv0 * (1.0f / (1.0f + exp(-gv0)))) * uv0, -65504.0f, 65504.0f));
+            y[ulong(m) * rows + row + 1] = half(clamp((gv1 * (1.0f / (1.0f + exp(-gv1)))) * uv1, -65504.0f, 65504.0f));
         }
     }
 }
@@ -1194,7 +1194,8 @@ kernel void dflash_rms_norm(device const float *x [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float4 res = v * partials[0] * dflash_bf16x4(reinterpret_cast<device const ushort4 *>(w)[tid]);
         if (s.out_f16) {
-            reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(y_raw) + ulong(row) * 2048u)[tid] = half4(res);
+            reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(y_raw) + ulong(row) * 2048u)[tid] =
+                half4(clamp(res, float4(-65504.0f), float4(65504.0f)));
         } else {
             reinterpret_cast<device float4 *>(reinterpret_cast<device float *>(y_raw) + ulong(row) * 2048u)[tid] = res;
         }
@@ -1344,7 +1345,8 @@ kernel void dflash_conv_res_norm(device const float *branch [[buffer(0)]],
         float4 res = val * inv * dflash_bf16x4(nw4[tid]);
         yr4[tid] = res;
         if (s.write_half) {
-            reinterpret_cast<device half4 *>(norm_out_h + dst_row)[tid] = half4(res);
+            reinterpret_cast<device half4 *>(norm_out_h + dst_row)[tid] =
+                half4(clamp(res, float4(-65504.0f), float4(65504.0f)));
         }
         return;
     }

@@ -2888,3 +2888,197 @@ fn qwen4_native_mtp_matches_serial_and_speculates() {
     assert!(sched.is_empty());
     assert_eq!(got2, expected2, "Qwen4 native MTP prefix-cached output diverged");
 }
+
+#[test]
+fn qwen4_batch_caps_routed_groups_over_8_seqs_and_16_rows() {
+    // Regression: Qwen4::forward_batch_capturing previously grouped ready rows by
+    // (start, len, rope_delta) without capping group.len() <= 8 or group.len() * len <= 16,
+    // causing State::routed to reject >8 sequences or >16 total rows under concurrent serving.
+    let f = Fixture::packed(true, false);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(8 << 20);
+    c.set_expert_cache_bytes(2 << 20).unwrap();
+
+    // 1) 10 concurrent 1-token sequences at identical start position (group.len() == 10 > 8).
+    let ref0 = reference(&c, &[0], 4);
+    let ref1 = reference(&c, &[1], 4);
+    let mut s = Scheduler::new(&c, 12, 64).unwrap();
+    for i in 0..10 {
+        let p = if i % 2 == 0 { vec![0] } else { vec![1] };
+        s.submit(&format!("s{i}"), p, 4).unwrap();
+    }
+    let events = drain(&mut s);
+    for i in 0..10 {
+        let expected = if i % 2 == 0 { &ref0 } else { &ref1 };
+        assert_sequence(&events, &format!("s{i}"), expected);
+    }
+
+    // 2) 4 concurrent 6-token sequences at identical start position (4 * 6 = 24 > 16 rows).
+    let p_a = vec![0, 1, 0, 1, 0, 1];
+    let p_b = vec![1, 0, 1, 0, 1, 0];
+    let ref_a = reference(&c, &p_a, 4);
+    let ref_b = reference(&c, &p_b, 4);
+    let mut s2 = Scheduler::new(&c, 8, 64).unwrap();
+    for i in 0..4 {
+        let p = if i % 2 == 0 { p_a.clone() } else { p_b.clone() };
+        s2.submit(&format!("m{i}"), p, 4).unwrap();
+    }
+    let events2 = drain(&mut s2);
+    for i in 0..4 {
+        let expected = if i % 2 == 0 { &ref_a } else { &ref_b };
+        assert_sequence(&events2, &format!("m{i}"), expected);
+    }
+}
+
+#[test]
+fn qwen4_shared_meta_survives_shared_cache_resize() {
+    // Regression: Routed::shared_meta previously cached raw MTLBuffer pointers in a OnceCell
+    // forever without checking Checkpoint::shared_identity(), risking UAF when the shared
+    // cache is resized or cleared between sessions.
+    let f = Fixture::packed(true, false);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(4 << 20);
+    c.set_expert_cache_bytes(2 << 20).unwrap();
+    let expected = c.decoder().unwrap().prefill(&[0, 1, 0, 1]).unwrap();
+
+    // Force a full shared-cache rebuild (new shared_identity generation).
+    c.set_shared_cache_bytes(8 << 20);
+    let got = c.decoder().unwrap().prefill(&[0, 1, 0, 1]).unwrap();
+    assert_eq!(got, expected, "logits diverged after shared cache resize");
+}
+
+#[test]
+fn qwen4_mtp_respects_reduced_context_limit_and_multimodal_rope() {
+    // Regression:
+    // 1. Qwen4Mtp stored `limit` inside Rc<MtpShared>, so set_context_limit never updated
+    //    propose()'s tent_pos check, and clone_live lost limit & rope_delta.
+    // 2. Multimodal prompts with negative rope_delta previously ran MTP pending_tokens from
+    //    committed_pos == 0 with scalar time + rope_delta < 0 instead of 3D MRoPE positions.
+    let f = Fixture::packed(true, false);
+    let cfg_path = f.0.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["text_config"]["partial_rotary_factor"] = json!(1.0);
+    cfg["text_config"]["rope_theta"] = json!(10000.0);
+    cfg["text_config"]["rope_scaling"] = json!({"type": "mrope", "mrope_section": [1, 0, 0]});
+    cfg["text_config"]["mtp"] = json!({
+        "hybrid": true,
+        "layer_types": ["full_attention"],
+        "num_hidden_layers": 1,
+        "rope_theta": 10000.0
+    });
+    cfg["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    cfg["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    // Append native language_model.mtp.* tensors (same layout as qwen4_native_mtp_matches_serial_and_speculates).
+    let st_path = f.0.join("model.safetensors");
+    let orig_bytes = fs::read(&st_path).unwrap();
+    let hdr_len = u64::from_le_bytes(orig_bytes[..8].try_into().unwrap()) as usize;
+    let mut header: serde_json::Map<String, Value> =
+        serde_json::from_slice(&orig_bytes[8..8 + hdr_len]).unwrap();
+    let mut data = orig_bytes[8 + hdr_len..].to_vec();
+    let mut add_f32 = |name: &str, shape: &[usize], vals: &[f32]| {
+        let start = data.len();
+        data.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    add_f32("mtp.pre_fc_norm_embedding.weight", &[256], &[0.0; 256]);
+    add_f32("mtp.pre_fc_norm_hidden.weight", &[1024], &[0.0; 1024]);
+    let mut fc_e = vec![0.0f32; 256 * 256];
+    let mut fc_h = vec![0.0f32; 256 * 256];
+    for i in 0..256 {
+        fc_e[i * 256 + i] = 0.25;
+        fc_h[i * 256 + i] = 0.75;
+    }
+    add_f32("mtp.fc_embedding.weight", &[256, 256], &fc_e);
+    add_f32("mtp.fc_hidden.weight", &[256, 256], &fc_h);
+    let copy_keys: Vec<(String, String)> = header
+        .keys()
+        .filter_map(|k| {
+            if let Some(suf) = k.strip_prefix("language_model.model.layers.0.") {
+                Some((k.clone(), format!("language_model.mtp.layers.0.{suf}")))
+            } else if let Some(suf) = k.strip_prefix("language_model.model.hyper_connection_mixer.") {
+                Some((k.clone(), format!("language_model.mtp.hyper_connection_mixer.{suf}")))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (src_k, dst_k) in copy_keys {
+        let entry = header[&src_k].clone();
+        let offs = entry["data_offsets"].as_array().unwrap();
+        let (s0, s1) = (offs[0].as_u64().unwrap() as usize, offs[1].as_u64().unwrap() as usize);
+        let start = data.len();
+        data.extend_from_within(s0..s1);
+        header.insert(
+            dst_k,
+            json!({"dtype": entry["dtype"], "shape": entry["shape"], "data_offsets": [start, data.len()]}),
+        );
+    }
+    let mut hdr_str = Value::Object(header).to_string();
+    while !hdr_str.len().is_multiple_of(8) { hdr_str.push(' '); }
+    let mut out_bytes = (hdr_str.len() as u64).to_le_bytes().to_vec();
+    out_bytes.extend_from_slice(hdr_str.as_bytes());
+    out_bytes.extend_from_slice(&data);
+    fs::write(&st_path, out_bytes).unwrap();
+
+    let ckpt = f.open();
+    let prompt = vec![0u32, 2, 2, 2, 2, 1, 0, 1];
+    let img_embeds = std::sync::Arc::new(vec![0.15f32; 4 * 256]);
+    let mm = std::sync::Arc::new(inferrax::vision::PromptMultimodal::build(
+        prompt.len(),
+        vec![inferrax::vision::ImageSpan {
+            start: 1,
+            grid_thw: [1, 4, 4],
+            n_tokens: 4,
+            out_hidden: 256,
+            hash: 0xbeef,
+            embeds: img_embeds,
+        }],
+        2,
+        [1, 0, 0],
+        false,
+        1,
+    ));
+    assert!(mm.rope_delta < 0, "expected negative rope_delta, got {}", mm.rope_delta);
+
+    // Serial multimodal reference with reduced max_model_len = 16.
+    let mut ref_dec = ckpt.decoder_with_max_model_len(Some(16)).unwrap();
+    ref_dec.set_multimodal(Some(mm.clone()));
+    let mut logits = ref_dec.prefill(&prompt).unwrap();
+    let mut expected = Vec::new();
+    for _ in 0..8 {
+        let tok = greedy_token(&logits).unwrap();
+        expected.push(tok);
+        if expected.len() < 8 {
+            logits = ref_dec.step(tok).unwrap();
+        }
+    }
+
+    // Speculative multimodal generation with native Qwen4 MTP + reduced max_model_len = 16 + prefix cache!
+    let mut sched = Scheduler::with_options(
+        &ckpt,
+        None,
+        inferrax::scheduler::SchedulerOptions {
+            max_sequences: 2,
+            token_budget: 32,
+            lookahead: 3,
+            max_model_len: Some(16),
+            prefix_cache_entries: 4,
+        },
+    )
+    .unwrap();
+    sched.submit_multimodal("mm-1", prompt.clone(), 8, &[], Some(mm.clone())).unwrap();
+    let events1 = drain(&mut sched);
+    assert_sequence(&events1, "mm-1", &expected);
+    assert!(sched.draft_stats().verified > 0, "expected multimodal MTP drafts");
+
+    // Second request sharing the exact multimodal prefix exercises clone_live / restore with
+    // reduced max_model_len and negative rope_delta!
+    sched.submit_multimodal("mm-2", prompt, 8, &[], Some(mm)).unwrap();
+    let events2 = drain(&mut sched);
+    assert_sequence(&events2, "mm-2", &expected);
+}

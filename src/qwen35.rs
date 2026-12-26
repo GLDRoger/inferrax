@@ -241,6 +241,9 @@ impl GpuQwen35 {
         let Ok(nq) = dim(cfg, "num_attention_heads") else { return Ok(None) };
         let Ok(nk) = dim(cfg, "num_key_value_heads") else { return Ok(None) };
         let head_dim = if cfg["head_dim"].is_null() {
+            if !hidden.is_multiple_of(nq) {
+                return Ok(None);
+            }
             hidden / nq
         } else {
             let Ok(v) = dim(cfg, "head_dim") else { return Ok(None) };
@@ -254,12 +257,15 @@ impl GpuQwen35 {
         let attn_width = nq * head_dim;
         let dim_align = if c.prism().is_some() { 1024 } else { 64 };
         if attn_width != linear_nv * linear_dv
+            || !nq.is_multiple_of(nk)
+            || !linear_nv.is_multiple_of(linear_nk)
             || !hidden.is_multiple_of(dim_align)
             || !inter.is_multiple_of(dim_align)
             || !attn_width.is_multiple_of(dim_align)
             || conv_kernel != 4
             || linear_dk != 128
             || linear_dv != 128
+            || head_dim == 0
             || head_dim > 256
             || nq > 64
             || linear_nv > 64
@@ -283,7 +289,15 @@ impl GpuQwen35 {
                 .unwrap_or(default)
         };
         let rope_theta = rope_param("rope_theta", 100_000.0) as f32;
-        let rotary = (rope_param("partial_rotary_factor", 0.25) * head_dim as f64) as usize;
+        let prf = rope_param("partial_rotary_factor", 0.25);
+        let rotary = (prf * head_dim as f64) as usize;
+        if !rope_theta.is_finite() || rope_theta <= 0.0
+            || !(0.0..=1.0).contains(&prf)
+            || rotary > head_dim
+            || !rotary.is_multiple_of(2)
+        {
+            return Ok(None);
+        }
 
         let embed_base = format!("{model}.embed_tokens");
         let Some(embed_id) = c.entry_id(&format!("{embed_base}.weight")) else { return Ok(None) };
@@ -480,7 +494,7 @@ impl GpuQwen35 {
                 }
             }
             let slab_mrope = mm.and_then(|m| {
-                m.chunk_needs_mrope(slab_start, take)
+                m.chunk_needs_mrope(slab_start, take, self.rope_delta)
                     .then(|| (m.chunk_mrope_flat(slab_start, take), m.axis_bits))
             });
 
@@ -694,7 +708,10 @@ impl Qwen35 {
         for (i, &tok) in tokens.iter().enumerate() {
             let pos = start_pos + i;
             let x_override = mm.and_then(|m| m.embed_at(pos));
-            hidden = self.forward_with_embed(c, tok, pos, x_override)
+            let mrope = mm.and_then(|m| {
+                (!m.is_empty()).then(|| (m.mrope_at(pos), m.axis_bits))
+            });
+            hidden = self.forward_with_embed(c, tok, pos, x_override, mrope)
                 .map_err(|e| format!("position {pos}: {e}"))?;
         }
         if let Some(m) = mm {
@@ -706,15 +723,23 @@ impl Qwen35 {
         Ok((hidden, None))
     }
 
-    fn forward_with_embed(&mut self, c: &Checkpoint, token: u32, pos: usize, x_override: Option<&[f32]>) -> Result<Vec<f32>, String> {
+    fn forward_with_embed(
+        &mut self,
+        c: &Checkpoint,
+        token: u32,
+        pos: usize,
+        x_override: Option<&[f32]>,
+        mrope: Option<([u32; 3], [u64; 2])>,
+    ) -> Result<Vec<f32>, String> {
         let mut x = match x_override {
             Some(v) => v.to_vec(),
             None => c.row(&format!("{}.embed_tokens", self.model), token as usize)?,
         };
         width("embedding", &x, self.width)?;
+        let rope_delta = self.rope_delta;
         for layer in &mut self.layers {
             let h = norm(c, &format!("{}.input_layernorm", layer.base), &x, self.eps, self.offset)?;
-            let attn = layer.attend(c, &h, pos, self.offset)?;
+            let attn = layer.attend_with_rope(c, &h, pos, self.offset, rope_delta, mrope)?;
             for (v, a) in x.iter_mut().zip(attn) { *v += a; }
             let h = norm(c, &format!("{}.post_attention_layernorm", layer.base), &x, self.eps, self.offset)?;
             let ff = layer.mlp.forward(c, &h)?;

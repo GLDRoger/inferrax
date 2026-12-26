@@ -3111,7 +3111,7 @@ kernel void m5_prefill_q8_nax_act(device half *x_h [[buffer(0)]],
         uint c4 = idx & 15u;
         if (c4 < n_rem4) {
             float4 v = reinterpret_cast<threadgroup const float4 *>(tg_c)[r * 16u + c4];
-            y_h4[ulong(m0 + int(r)) * r4 + n0_4 + c4] = half4(v);
+            y_h4[ulong(m0 + int(r)) * r4 + n0_4 + c4] = half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
         }
     }
 }
@@ -3196,7 +3196,7 @@ inline void m5_prefill_moe_w1_nax_impl(device half *x_h,
         uint c4 = idx & 15u;
         if (c4 < n_rem4) {
             float4 v = reinterpret_cast<threadgroup const float4 *>(tg_c)[r * 16u + c4];
-            h_out4[ulong(m0 + int(r)) * h4 + n0_4 + c4] = half4(v);
+            h_out4[ulong(m0 + int(r)) * h4 + n0_4 + c4] = half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
         }
     }
 }
@@ -4949,8 +4949,8 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
 #endif // __METAL_VERSION__ >= 310
 
 struct M5MtpBridgeShape {
-    uint vocab, vocab_tiles, hidden, step_idx, do_embed;
-    uint embed_w_off, embed_s_off, embed_b_off;
+    ulong embed_w_off, embed_s_off, embed_b_off;
+    uint vocab, vocab_tiles, hidden, step_idx, do_embed, pad;
 };
 
 // Single-TG (256 threads) GPU bridge between consecutive fused MTP chain steps:
@@ -5015,9 +5015,9 @@ kernel void m5_mtp_reduce_embed_q8(constant M5MtpBridgeShape &s [[buffer(0)]],
     if (key == 0xffffffffu || tok >= s.vocab) return;
 
     uint groups = s.hidden >> 6;
-    device const uchar *wrow = embed_w + ulong(s.embed_w_off) + ulong(tok) * s.hidden;
-    device const uchar *srow = embed_s + ulong(s.embed_s_off) + ulong(tok) * (groups * 2u);
-    device const uchar *brow = embed_b + ulong(s.embed_b_off) + ulong(tok) * (groups * 2u);
+    device const uchar *wrow = embed_w + s.embed_w_off + ulong(tok) * s.hidden;
+    device const uchar *srow = embed_s + s.embed_s_off + ulong(tok) * (groups * 2u);
+    device const uchar *brow = embed_b + s.embed_b_off + ulong(tok) * (groups * 2u);
     for (uint i = tid; i < s.hidden; i += 256u) {
         uint g2 = (i >> 6) * 2u;
         ushort su = ushort(srow[g2]) | (ushort(srow[g2 + 1u]) << 8u);

@@ -270,7 +270,7 @@ inline void q35_hadamard_impl(constant Q35HadamardShape &s,
     float4 out = v * rsqrt(float(BLOCK));
     if (OUT_HALF) {
         device half4 *dh4 = reinterpret_cast<device half4 *>(dst_h) + ulong(tok) * w4;
-        dh4[off4] = half4(out);
+        dh4[off4] = half4(clamp(out, float4(-65504.0f), float4(65504.0f)));
     } else {
         device float4 *df4 = reinterpret_cast<device float4 *>(dst_f) + ulong(tok) * w4;
         df4[off4] = out;

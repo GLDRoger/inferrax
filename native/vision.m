@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
+#include <os/lock.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -61,6 +62,12 @@ bool emlx_decode_resize_image(const uint8_t *bytes, size_t len,
         }
         size_t tw = (size_t)target_w;
         size_t th = (size_t)target_h;
+        const size_t kMaxDecodePixels = 64u * 1024u * 1024u;
+        if (tw > kMaxDecodePixels || th > kMaxDecodePixels / tw) {
+            CGImageRelease(img);
+            v_report(error, capacity, @"target image dimensions exceed limit");
+            return false;
+        }
         size_t rgba_bytes = tw * th * 4u;
         uint8_t *rgba = (uint8_t *)malloc(rgba_bytes);
         if (!rgba) {
@@ -166,12 +173,19 @@ typedef struct {
 @implementation EmlxVisionEngine
 @end
 
+static os_unfair_lock g_vision_lock = OS_UNFAIR_LOCK_INIT;
 static EmlxVisionEngine *g_vision_engine = nil;
 
 static EmlxVisionEngine *vision_ensure_engine(const char *shader_src, char *error, size_t cap) {
-    if (g_vision_engine) return g_vision_engine;
+    os_unfair_lock_lock(&g_vision_lock);
+    if (g_vision_engine) {
+        EmlxVisionEngine *existing = g_vision_engine;
+        os_unfair_lock_unlock(&g_vision_lock);
+        return existing;
+    }
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) {
+        os_unfair_lock_unlock(&g_vision_lock);
         v_report(error, cap, @"Could not initialize Metal device for vision encoder");
         return nil;
     }
@@ -187,6 +201,7 @@ static EmlxVisionEngine *vision_ensure_engine(const char *shader_src, char *erro
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
     if (!lib) {
+        os_unfair_lock_unlock(&g_vision_lock);
         v_report(error, cap, err.localizedDescription ?: @"vision.metal compilation failed");
         return nil;
     }
@@ -198,10 +213,12 @@ static EmlxVisionEngine *vision_ensure_engine(const char *shader_src, char *erro
     eng->pso_rope = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_rope_qk"] error:&err];
     eng->pso_sdpa = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vision_sdpa"] error:&err];
     if (!eng->pso_norm || !eng->pso_gemm || !eng->pso_rope || !eng->pso_sdpa) {
+        os_unfair_lock_unlock(&g_vision_lock);
         v_report(error, cap, err.localizedDescription ?: @"vision Metal pipeline creation failed");
         return nil;
     }
     g_vision_engine = eng;
+    os_unfair_lock_unlock(&g_vision_lock);
     return eng;
 }
 
@@ -245,7 +262,9 @@ static void v_encode_gemm(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *en
 bool emlx_vision_encode(const char *shader_src, const VisionEncodeDesc *d,
                         float *out_embeddings, char *error, size_t capacity) {
     @autoreleasepool {
-        if (!d || !d->seq_len || !d->hidden || !d->depth || !out_embeddings) {
+        if (!d || !d->seq_len || !d->hidden || !d->depth || !d->heads || !d->head_dim ||
+            d->head_dim > 128u || (d->head_dim & 1u) != 0u ||
+            (size_t)d->heads * (size_t)d->head_dim != (size_t)d->hidden || !out_embeddings) {
             v_report(error, capacity, @"invalid vision encode descriptor");
             return false;
         }

@@ -64,8 +64,8 @@ kernel void prefill_f32_to_half_sum(device float *x [[buffer(0)]],
         }
     }
     (void)x_sum;
-    x_h[base] = half(a);
-    x_h[base + 1u] = half(b);
+    x_h[base] = half(clamp(a, -65504.0f, 65504.0f));
+    x_h[base + 1u] = half(clamp(b, -65504.0f, 65504.0f));
 }
 
 // Broadcast 1-stream FP32 embeddings [P, width] into 4-stream private res_all [P, 4, width].
@@ -90,7 +90,7 @@ kernel void prefill_f32_to_half_bulk(device const float4 *src [[buffer(0)]],
                                      device half4 *dst [[buffer(1)]],
                                      constant uint &n4 [[buffer(2)]],
                                      uint i [[thread_position_in_grid]]) {
-    if (i < n4) dst[i] = half4(src[i]);
+    if (i < n4) dst[i] = half4(clamp(src[i], float4(-65504.0f), float4(65504.0f)));
 }
 
 // Fast INT8 KV -> FP16 KV prefix hydration for prefill when persistent KV is INT8 (s.gate == 3).
@@ -574,7 +574,7 @@ inline void prefill_hc_up_mix_impl(device half *down_h,
             bad |= !isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w);
             ulong off4 = ulong(m0 + int(r)) * w4 + c0_4 + cl4;
             if (p.mode != 0u) out_f4[off4] = v;
-            out_h4[off4] = half4(v);
+            out_h4[off4] = half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
         }
     }
     if (simd_any(bad) && lane == 0u) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
@@ -1345,7 +1345,7 @@ kernel void prefill_hc_norm_2048(constant HcShape &s [[buffer(0)]],
     float4 y = x * inv * (float4(1.0f) + w);
     bool bad = !isfinite(y.x) || !isfinite(y.y) || !isfinite(y.z) || !isfinite(y.w);
     if (!skip_f32) normalized4[start4 + tid] = y;
-    out_h4[start4 + tid] = half4(y);
+    out_h4[start4 + tid] = half4(clamp(y, float4(-65504.0f), float4(65504.0f)));
     if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
 }
 
@@ -1386,8 +1386,8 @@ kernel void prefill_hc_mix(constant uint2 &dims [[buffer(0)]], // (M, width)
     ulong out_off = ulong(row) * width + col0;
     mixed[out_off] = o0;
     mixed[out_off + 1u] = o1;
-    out_h[out_off] = half(o0);
-    out_h[out_off + 1u] = half(o1);
+    out_h[out_off] = half(clamp(o0, -65504.0f, 65504.0f));
+    out_h[out_off + 1u] = half(clamp(o1, -65504.0f, 65504.0f));
     float s = simd_sum(o0 + o1);
     if (lane == 0) out_sum[ulong(row) * G + g] = s;
     if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
@@ -1777,7 +1777,7 @@ kernel void prefill_delta_gate_h(constant AttentionShape &s [[buffer(0)]],
         float gate = s.gate ? logistic(g) : (g * logistic(g));
         float y = v[i] * scale * norm[i] * gate;
         bad |= !isfinite(y);
-        dst[i] = half(y);
+        dst[i] = half(clamp(y, -65504.0f, 65504.0f));
     }
     if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
 }
@@ -1858,19 +1858,19 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
             dst[i] = r0;
             dst[i + pairs] = r1;
         }
-        dst_h[i] = half(r0 * qh_scale);
-        dst_h[i + pairs] = half(r1 * qh_scale);
+        dst_h[i] = half(clamp(r0 * qh_scale, -65504.0f, 65504.0f));
+        dst_h[i + pairs] = half(clamp(r1 * qh_scale, -65504.0f, 65504.0f));
     }
     for (uint i = s.rotary + lane; i < s.dk; i += 32u) {
         float rv = src[i] * (scale * (w[i] + s.offset));
         if (write_f32) dst[i] = rv;
-        dst_h[i] = half(rv * qh_scale);
+        dst_h[i] = half(clamp(rv * qh_scale, -65504.0f, 65504.0f));
     }
     if (!query) {
         for (uint i = lane; i < s.dk; i += 32u) {
             float vv = v[start + i];
             if (write_f32) dst[width + i] = vv;
-            dst_h[width + i] = half(vv);
+            dst_h[width + i] = half(clamp(vv, -65504.0f, 65504.0f));
         }
         if (s.gate == 3u) {
             uint kh = h - s.heads;
@@ -1962,19 +1962,19 @@ kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]]
             dst[i] = r0;
             dst[i + pairs] = r1;
         }
-        dst_h[i] = half(r0 * qh_scale);
-        dst_h[i + pairs] = half(r1 * qh_scale);
+        dst_h[i] = half(clamp(r0 * qh_scale, -65504.0f, 65504.0f));
+        dst_h[i + pairs] = half(clamp(r1 * qh_scale, -65504.0f, 65504.0f));
     }
     for (uint i = s.rotary + lane; i < s.dk; i += 32u) {
         float rv = src[i] * (scale * (w[i] + s.offset));
         if (write_f32) dst[i] = rv;
-        dst_h[i] = half(rv * qh_scale);
+        dst_h[i] = half(clamp(rv * qh_scale, -65504.0f, 65504.0f));
     }
     if (!query) {
         for (uint i = lane; i < s.dk; i += 32u) {
             float vv = v[start + i];
             if (write_f32) dst[width + i] = vv;
-            dst_h[width + i] = half(vv);
+            dst_h[width + i] = half(clamp(vv, -65504.0f, 65504.0f));
         }
         if (s.gate == 3u) {
             uint kh = h - s.heads;
@@ -4079,7 +4079,7 @@ inline void prefill_moe_gate_up_u4_impl(device half *x_h,
     for (uint16_t i = 0; i < acc_g.get_capacity(); ++i) {
         if (acc_g.is_valid_element(i)) {
             float gv = float(acc_g[i]);
-            acc_g[i] = half((gv * logistic(gv)) * float(acc_u[i]));
+            acc_g[i] = half(clamp((gv * logistic(gv)) * float(acc_u[i]), -65504.0f, 65504.0f));
         }
     }
     auto tH = tensor<device half, dextents<int, 2>, tensor_inline>(
@@ -4427,7 +4427,7 @@ inline void prefill_shared_gate_up_impl(device half *x_h,
     for (uint16_t i = 0; i < acc_g.get_capacity(); ++i) {
         if (acc_g.is_valid_element(i)) {
             float gv = float(acc_g[i]);
-            acc_g[i] = half((gv * logistic(gv)) * float(acc_u[i]));
+            acc_g[i] = half(clamp((gv * logistic(gv)) * float(acc_u[i]), -65504.0f, 65504.0f));
         }
     }
     auto tH = tensor<device half, dextents<int, 2>, tensor_inline>(

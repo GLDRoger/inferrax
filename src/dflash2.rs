@@ -639,6 +639,7 @@ pub struct Session {
     seen_max_regular: u32,
     tail_start: u32,
     block_embeds: Vec<f32>,
+    out_hidden: Vec<f32>,
     out_proj: Vec<f32>,
     topk_ids: Vec<u32>,
     topk_vals: Vec<f32>,
@@ -961,6 +962,7 @@ impl DFlash2 {
             .get("sliding_window")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
             .unwrap_or(2048);
         let conv_ks = req_u32(dflash, "conv_kernel_size")?;
         let conv_group = req_u32(dflash, "conv_group_size")?;
@@ -1374,6 +1376,7 @@ impl DFlash2 {
             seen_max_regular: 0,
             tail_start,
             block_embeds: Vec::with_capacity((1 + max_d) * hidden),
+            out_hidden: vec![0.0f32; max_d * hidden],
             out_proj: vec![0.0f32; max_d * rank],
             topk_ids: vec![0u32; max_d * k],
             topk_vals: vec![0.0f32; max_d * k],
@@ -1422,6 +1425,7 @@ impl DFlash2 {
             seen_max_regular: src.seen_max_regular,
             tail_start: src.tail_start,
             block_embeds: Vec::with_capacity(src.block_embeds.capacity()),
+            out_hidden: vec![0.0f32; src.out_hidden.len()],
             out_proj: vec![0.0f32; src.out_proj.len()],
             topk_ids: vec![0u32; src.topk_ids.len()],
             topk_vals: vec![0.0f32; src.topk_vals.len()],
@@ -1554,9 +1558,10 @@ impl DFlash2 {
             let drop_rows = pending_rows - keep_ctx;
             session.pending.drain(..drop_rows * concat_dim);
             session.fed += drop_rows;
+            session.valid_from = session.fed;
         }
         let mut remaining = session.pending.len() / concat_dim;
-        let mut offset_rows = 0usize;
+        let mut bulk_ingested = false;
 
         // If more than 8 context rows are pending (e.g., after prompt prefill),
         // ingest the leading chunks first, leaving the tail (<= 8 rows) fused into the draft step.
@@ -1579,9 +1584,10 @@ impl DFlash2 {
             if !ok {
                 return Err(metal_error(&error));
             }
+            session.pending.drain(..bulk * concat_dim);
             session.fed += bulk;
-            offset_rows = bulk;
             remaining -= bulk;
+            bulk_ingested = true;
             self.ingest_tokens.set(self.ingest_tokens.get() + bulk);
         }
 
@@ -1614,11 +1620,7 @@ impl DFlash2 {
         let native_head = NativeProjection::matrix(&head_m)?;
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let mut out_hidden = if native_head.is_packed() {
-            Vec::new()
-        } else {
-            vec![0.0f32; drafts * hidden]
-        };
+        session.out_hidden.resize(drafts * hidden, 0.0);
         session.out_proj.resize(drafts * rank, 0.0);
         session.topk_ids.resize(drafts * k, 0);
         session.topk_vals.resize(drafts * k, 0.0);
@@ -1626,7 +1628,7 @@ impl DFlash2 {
         let mut error = [0_u8; 4096];
 
         let tail_ptr = if remaining > 0 {
-            unsafe { session.pending.as_ptr().add(offset_rows * concat_dim) }
+            session.pending.as_ptr()
         } else {
             ptr::null()
         };
@@ -1648,7 +1650,6 @@ impl DFlash2 {
         } else {
             (0u32, 0u32)
         };
-        let out_hidden_ptr = if out_hidden.is_empty() { ptr::null_mut() } else { out_hidden.as_mut_ptr() };
         // SAFETY: all input/output buffers are sized and borrowed through synchronous completion.
         let ok = unsafe {
             emlx_dflash2_step(
@@ -1664,7 +1665,7 @@ impl DFlash2 {
                 &native_head,
                 head_prefix,
                 head_tail_start,
-                out_hidden_ptr,
+                session.out_hidden.as_mut_ptr(),
                 session.out_proj.as_mut_ptr(),
                 session.topk_ids.as_mut_ptr(),
                 session.topk_vals.as_mut_ptr(),
@@ -1684,10 +1685,8 @@ impl DFlash2 {
             return Err("non-finite DFlash2 selector projection".into());
         }
         if !used_gpu_head {
-            if out_hidden.is_empty() {
-                return Err("DFlash2 GPU head fallback requires host hidden buffer".into());
-            }
-            if !all_finite(&out_hidden) {
+            let out_hidden = &session.out_hidden[..drafts * hidden];
+            if !all_finite(out_hidden) {
                 return Err("non-finite DFlash2 draft hidden state".into());
             }
             let jobs: Vec<_> = out_hidden
@@ -1724,7 +1723,7 @@ impl DFlash2 {
             )
         };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if offset_rows == 0 {
+        if !bulk_ingested {
             let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
             session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
             session.depth_model.last_draft_ms = clamped;
@@ -1795,9 +1794,10 @@ impl DFlash2 {
             let drop_rows = pending_rows - keep_ctx;
             session.pending.drain(..drop_rows * concat_dim);
             session.fed += drop_rows;
+            session.valid_from = session.fed;
         }
         let mut remaining = session.pending.len() / concat_dim;
-        let mut offset_rows = 0usize;
+        let mut bulk_ingested = false;
 
         if remaining > 8 {
             let bulk = remaining - 8;
@@ -1818,9 +1818,10 @@ impl DFlash2 {
             if !ok {
                 return Err(metal_error(&error));
             }
+            session.pending.drain(..bulk * concat_dim);
             session.fed += bulk;
-            offset_rows = bulk;
             remaining -= bulk;
+            bulk_ingested = true;
             self.ingest_tokens.set(self.ingest_tokens.get() + bulk);
         }
 
@@ -1852,11 +1853,7 @@ impl DFlash2 {
         let native_head = NativeProjection::matrix(&head_m)?;
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let mut out_hidden = if native_head.is_packed() {
-            Vec::new()
-        } else {
-            vec![0.0f32; drafts * hidden]
-        };
+        session.out_hidden.resize(drafts * hidden, 0.0);
         session.out_proj.resize(drafts * rank, 0.0);
         session.topk_ids.resize(drafts * k, 0);
         session.topk_vals.resize(drafts * k, 0.0);
@@ -1864,8 +1861,7 @@ impl DFlash2 {
         let mut error = [0_u8; 4096];
 
         let tail_ptr = if remaining > 0 {
-            // SAFETY: offset_rows * concat_dim <= session.pending.len().
-            unsafe { session.pending.as_ptr().add(offset_rows * concat_dim) }
+            session.pending.as_ptr()
         } else {
             ptr::null()
         };
@@ -1888,7 +1884,6 @@ impl DFlash2 {
         } else {
             (0u32, 0u32)
         };
-        let out_hidden_ptr = if out_hidden.is_empty() { ptr::null_mut() } else { out_hidden.as_mut_ptr() };
         // SAFETY: all buffers live across synchronous GPU completion.
         let ok = unsafe {
             emlx_dflash2_step(
@@ -1904,7 +1899,7 @@ impl DFlash2 {
                 &native_head,
                 head_prefix,
                 head_tail_start,
-                out_hidden_ptr,
+                session.out_hidden.as_mut_ptr(),
                 session.out_proj.as_mut_ptr(),
                 session.topk_ids.as_mut_ptr(),
                 session.topk_vals.as_mut_ptr(),
@@ -1924,10 +1919,8 @@ impl DFlash2 {
             return Err("non-finite DFlash2 selector projection".into());
         }
         if !used_gpu_head {
-            if out_hidden.is_empty() {
-                return Err("DFlash2 GPU head fallback requires host hidden buffer".into());
-            }
-            if !all_finite(&out_hidden) {
+            let out_hidden = &session.out_hidden[..drafts * hidden];
+            if !all_finite(out_hidden) {
                 return Err("non-finite DFlash2 draft hidden state".into());
             }
             let jobs: Vec<_> = out_hidden
@@ -1960,7 +1953,7 @@ impl DFlash2 {
         )?;
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if offset_rows == 0 {
+        if !bulk_ingested {
             let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
             session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
             session.depth_model.last_draft_ms = clamped;
@@ -2204,7 +2197,7 @@ impl DFlash2 {
 
             // 2) Prompt / output suffix continuation (extends past DFlash2's 7-step horizon too!).
             let mut add_suffix_cand = |tok: u32, next_pos: u32, mlen: usize, cond_p: f32, strong: bool| {
-                if is_stop(tok) || cond_p <= 0.0 {
+                if (tok as usize) >= self.vocab_size || is_stop(tok) || cond_p <= 0.0 {
                     return;
                 }
                 // If DFlash2 already proposed this exact child from `u`, boost via noisy-OR
@@ -2628,7 +2621,9 @@ impl Session {
     /// before DFlash2's sliding window during fast long-context prefill.
     pub fn skip_context(&mut self, rows: usize) {
         if rows > 0 {
-            self.fed += rows;
+            let pending_rows = self.pending.len() / self.concat_dim;
+            self.pending.clear();
+            self.fed += pending_rows + rows;
             self.valid_from = self.fed;
         }
     }
@@ -3130,7 +3125,47 @@ mod tests {
         assert_eq!(peer.fed_and_pending(), 1);
         assert_eq!(sess.fed_and_pending(), 22);
 
-        drop((sess, peer, draft, target));
+        // Regression: Session::skip_context must clear stale pending rows and advance
+        // fed == valid_from == fed_and_pending so later contexts are never mis-positioned.
+        let mut skip_sess = draft.session().unwrap();
+        skip_sess.push_context(&[vals(2 * d, 10, 0.4), vals(2 * d, 11, 0.4)]).unwrap();
+        assert_eq!(skip_sess.fed_and_pending(), 2);
+        skip_sess.skip_context(5);
+        assert!(skip_sess.pending.is_empty());
+        assert_eq!(skip_sess.fed, 7);
+        assert_eq!(skip_sess.valid_from, 7);
+        assert_eq!(skip_sess.fed_and_pending(), 7);
+        skip_sess.push_context(&[vals(2 * d, 12, 0.4), vals(2 * d, 13, 0.4)]).unwrap();
+        let after_skip = draft.propose(&mut skip_sess, &target, "language_model.lm_head", 3, 2).unwrap();
+        assert_eq!(after_skip.len(), 2);
+        assert_eq!(skip_sess.fed_and_pending(), 9);
+
+        // Regression: trimming pending_rows > keep_ctx must advance valid_from so
+        // stale pre-trim ring slots are masked out, and out-of-vocab suffix tokens are ignored.
+        let mut trim_sess = draft.session().unwrap();
+        let over_window: Vec<Vec<f32>> = (0..window + 5).map(|j| vals(2 * d, 500 + j, 0.4)).collect();
+        trim_sess.push_context(&over_window).unwrap();
+        trim_sess.observe_tokens(&[1, 2, 3, 1, 2]);
+        let tree_out = draft
+            .propose_tree(&mut trim_sess, &target, "language_model.lm_head", 3, 6, &[])
+            .unwrap();
+        assert!(!tree_out.tokens.is_empty());
+        assert!(trim_sess.valid_from >= 6, "expected valid_from >= 6 after trim, got {}", trim_sess.valid_from);
+
+        // Regression: sliding_window == 0 in config must not divide/modulo by zero.
+        let zero_win_dir = root.join("draft_zero_win");
+        fs::create_dir_all(&zero_win_dir).unwrap();
+        let mut zcfg: Value = serde_json::from_str(&fs::read_to_string(draft_dir.join("config.json")).unwrap()).unwrap();
+        zcfg["sliding_window"] = json!(0);
+        fs::write(zero_win_dir.join("config.json"), zcfg.to_string()).unwrap();
+        fs::copy(draft_dir.join("model.safetensors"), zero_win_dir.join("model.safetensors")).unwrap();
+        let draft_z = unsafe { DFlash2::open(&zero_win_dir, &target) }.unwrap();
+        assert!(draft_z.cfg.window > 0);
+        let mut sess_z = draft_z.session().unwrap();
+        sess_z.push_context(&[vals(2 * d, 700, 0.3)]).unwrap();
+        assert_eq!(draft_z.propose(&mut sess_z, &target, "language_model.lm_head", 3, 2).unwrap().len(), 2);
+
+        drop((sess, peer, skip_sess, trim_sess, sess_z, draft_z, draft, target));
         fs::remove_dir_all(&root).unwrap();
     }
 

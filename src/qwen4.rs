@@ -310,9 +310,16 @@ impl Qwen4 {
         self.mtp.as_ref().is_some_and(|m| m.active)
     }
 
-    pub(crate) fn observe_mtp(&mut self, tokens: &[u32], pre_mixer: &[Vec<f32>], keep: usize) {
+    pub(crate) fn observe_mtp(
+        &mut self,
+        tokens: &[u32],
+        pre_mixer: &[Vec<f32>],
+        keep: usize,
+        start_pos: usize,
+        mm: Option<&PromptMultimodal>,
+    ) {
         if let Some(m) = &mut self.mtp {
-            m.observe(tokens, pre_mixer, keep);
+            m.observe(tokens, pre_mixer, keep, start_pos, mm);
         }
     }
 
@@ -411,7 +418,7 @@ impl Qwen4 {
 
     pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &Qwen4PromptSnap) -> bool {
         let Ok(gpu) = c.gpu() else { return false };
-        if snap.qk_slots.len() != self.layers.len() {
+        if snap.qk_slots.len() != self.layers.len() || self.mtp.is_some() != snap.mtp.is_some() {
             return false;
         }
         if let Some(db) = &snap.delta_bufs {
@@ -440,6 +447,11 @@ impl Qwen4 {
                 return false;
             }
         }
+        if let (Some(m), Some(ms)) = (&mut self.mtp, &snap.mtp) {
+            if !m.restore(c, ms) {
+                return false;
+            }
+        }
         for (l, &qk) in self.layers.iter_mut().zip(&snap.qk_slots) {
             let Some(st) = l.block.resident_state() else { return false };
             st.restore_prompt_meta(snap.pos, qk);
@@ -455,11 +467,6 @@ impl Qwen4 {
                     p.gpu_pos = *gp;
                 }
                 ple_i += 1;
-            }
-        }
-        if let (Some(m), Some(ms)) = (&mut self.mtp, &snap.mtp) {
-            if !m.restore(c, ms) {
-                return false;
             }
         }
         true
@@ -520,10 +527,11 @@ impl Qwen4 {
                 }
             }
         }
-        cloned.rope_delta = self.rope_delta;
         if let Some(m) = &mut self.mtp {
             cloned.mtp = Some(m.clone_live(c)?);
         }
+        cloned.set_context_limit(self.limit);
+        cloned.set_rope_delta(self.rope_delta);
         Some(cloned)
     }
 
@@ -849,7 +857,7 @@ impl Qwen4 {
                     Some(&state.cached_final), greedy_head, final_cap_slot.is_some(), need_pre,
                 ).ok().flatten();
                 let mrope_buf = mm.and_then(|m| {
-                    m.chunk_needs_mrope(*start, 1)
+                    m.chunk_needs_mrope(*start, 1, state.rope_delta)
                         .then(|| (m.chunk_mrope_flat(*start, 1), m.axis_bits))
                 });
                 let qsa_blk_buf = mm.and_then(|m| {
@@ -972,10 +980,13 @@ impl Qwen4 {
                 // grids. No padding, cross-request attention or replay on miss.
                 let ready: Vec<_> = rows.iter().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
                     let len = span.iter().take_while(|x| x.is_ok()).count();
-                    let needs_mrope = mm.is_some_and(|m| m.chunk_needs_mrope(*start, len));
-                    (!handled[r] && len != 0).then_some((r, *start, len, state.rope_delta, needs_mrope))
+                    let needs_mrope = mm.is_some_and(|m| m.chunk_needs_mrope(*start, len, state.rope_delta));
+                    (!handled[r] && len != 0 && len <= Self::BATCH_ROWS)
+                        .then_some((r, *start, len, state.rope_delta, needs_mrope))
                 }).collect();
-                for group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
+                for raw_group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
+                    let max_seqs = (Self::BATCH_ROWS / raw_group[0].2).clamp(1, 8);
+                    for group in raw_group.chunks(max_seqs) {
                     let (r0, start, len, _, needs_mrope) = group[0];
                     let final_ids = rows[0].0.final_ids;
                     let lm_head_id = rows[0].0.lm_head_id;
@@ -1078,6 +1089,7 @@ impl Qwen4 {
                         },
                     }
                     for &(r, _, _, _, _) in group { handled[r] = true; }
+                    }
                 }
                 routed.sort_by_key(|entry| entry.0);
                 // The fallback SwiGLU grids still take at most eight inputs per expert.
@@ -1119,9 +1131,14 @@ impl Qwen4 {
             }
             for span in attention.chunk_by(|a, b| a.0 == b.0) {
                 let r = span[0].0;
-                let (state, _, start, _) = &mut rows[r];
+                let (state, _, start, mm) = &mut rows[r];
                 let xs: Vec<_> = span.iter().map(|(_, _, x, _)| x.as_slice()).collect();
-                match state.layers[i].block.attend_span(c, &xs, *start, 1.) {
+                let mrope_buf = mm.and_then(|m| {
+                    m.chunk_needs_mrope(*start, xs.len(), state.rope_delta)
+                        .then(|| (m.chunk_mrope_flat(*start, xs.len()), m.axis_bits))
+                });
+                let mrope = mrope_buf.as_ref().map(|(pos, bits)| (pos.as_slice(), *bits));
+                match state.layers[i].block.attend_span_with_rope(c, &xs, *start, 1., state.rope_delta, mrope) {
                     Err(error) => {
                         // The failed submission may cover several positions.
                         // Discard the whole span without blaming its first token.
@@ -1469,7 +1486,7 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
     for (j, next_ngrams) in ple_commits {
         if j >= advanced { break; }
         for ((layers, _), (ng, group_rows)) in sequences.iter_mut().zip(next_ngrams.into_iter().zip(rows.chunks(span))) {
-            if group_rows[0].failure.is_some() { continue; }
+            if group_rows.iter().any(|r| r.failure.is_some()) { continue; }
             if let Some(ple) = &mut layers[j].ple {
                 ple.ngrams = ng;
                 ple.gpu_pos += span as u32;
@@ -1714,6 +1731,9 @@ impl Ple {
             let mut ng = if idx == 0 {
                 self.ngrams.clone()
             } else {
+                if par < 0 || (par as usize) >= states.len() {
+                    return Err(format!("invalid PLE tree parent {par} for node {idx}"));
+                }
                 states[par as usize].clone()
             };
             for row in ng.rows(token) {

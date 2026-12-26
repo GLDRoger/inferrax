@@ -1476,3 +1476,190 @@ fn inkling2_branching_tree_verify_conv_kv_bit_exact_parity() {
         );
     }
 }
+
+#[test]
+fn inkling2_tree_verify_across_kv_doubling_boundary_bit_exact() {
+    // Regression: Inkling2 non-sliding KV caches start at cap=128 and double on ensure_cap.
+    // A deferred pending_tree_accept (need_kv_compact == true) MUST flush BEFORE ensure_cap
+    // grows the KV buffer, otherwise kv_compact reads from the wrong/uninitialized cap.
+    let (dir, oracle) = build_fixture(true, 0x1357_2468);
+    let vocab = oracle.unpadded_vocab as u32;
+    let prompt: Vec<u32> = (0..124).map(|i| ((i * 7 + 3) as u32) % vocab).collect();
+    let gen_steps = 16usize;
+
+    for mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(mode);
+
+        let mut dec_ref = ckpt.decoder().unwrap();
+        let mut ref_toks = Vec::with_capacity(gen_steps);
+        let mut cur = dec_ref.greedy(&prompt).unwrap();
+        ref_toks.push(cur);
+        while ref_toks.len() < gen_steps {
+            cur = dec_ref.greedy(&[cur]).unwrap();
+            ref_toks.push(cur);
+        }
+
+        let mut dec_tree = ckpt.decoder().unwrap();
+        let mut got = Vec::with_capacity(gen_steps);
+        let mut anchor = dec_tree.greedy(&prompt).unwrap();
+        got.push(anchor);
+
+        let wrong = |t: u32, delta: u32| (t + delta) % vocab;
+        // At pos=124 (4 tokens below initial kv_cap=128), submit an 8-node branching tree
+        // whose accepted non-trunk branch [0 -> 5 -> 6 -> 7] forces need_kv_compact=true AND
+        // pushes next step past kv_cap=128 (forcing ensure_cap doubling on the very next call!).
+        let r0 = ref_toks[1];
+        let r1 = ref_toks[2];
+        let r2 = ref_toks[3];
+        let toks = vec![
+            anchor,
+            wrong(r0, 1), wrong(r1, 2), wrong(r2, 3), wrong(r2, 4),
+            r0, r1, r2,
+        ];
+        let parents = vec![-1, 0, 1, 2, 1, 0, 5, 6];
+        let em1 = dec_tree.verify_tree_greedy(&toks, &parents).unwrap();
+        assert_eq!(em1.len(), 4, "expected 3 accepted drafts + bonus token");
+        for &t in &em1 {
+            anchor = t;
+            got.push(t);
+        }
+        // Next tree verify crosses 128 -> triggers KV doubling while pending_tree_accept is armed!
+        let p = got.len();
+        let toks2 = vec![
+            anchor,
+            wrong(ref_toks[p], 1), wrong(ref_toks[p + 1], 2),
+            ref_toks[p], ref_toks[p + 1],
+        ];
+        let parents2 = vec![-1, 0, 1, 0, 3];
+        let em2 = dec_tree.verify_tree_greedy(&toks2, &parents2).unwrap();
+        for &t in &em2 {
+            anchor = t;
+            got.push(t);
+        }
+        while got.len() < gen_steps {
+            anchor = dec_tree.greedy(&[anchor]).unwrap();
+            got.push(anchor);
+        }
+        assert_eq!(
+            got, ref_toks,
+            "Tree verify across KV cap=128 doubling diverged (mode={mode:?})"
+        );
+    }
+}
+
+#[test]
+fn inkling2_dflash2_external_capture_grows_taps_without_clobber() {
+    // Regression:
+    // 1. ensure_external_taps must reallocate when scratch.cap grows across chunks.
+    // 2. Final post-norm hidden must NOT clobber the last external tap slot when
+    //    capture_layers does not include n_visits.
+    // 3. verify_greedy_capturing must not arm DSpark pending_mtp_commit when capturing
+    //    external DFlash2 taps.
+    let (dir, oracle) = build_fixture(true, 0x2468_ace0);
+    let h = oracle.hidden;
+    let nq = oracle.nq;
+    let nk = oracle.nk;
+    let hd = oracle.hd;
+    let vocab = oracle.vocab;
+    let inter = 128usize;
+    let rank = 16usize;
+    let top_k = 8usize;
+    let gs = 16usize;
+    let ks = 2usize;
+    let mask_id = (oracle.unpadded_vocab - 1) as u32;
+
+    // Build a minimal 1-layer DFlash2 draft checkpoint targeting ONLY non-final visits [0, 2]
+    // (explicitly excluding n_visits so final hidden write must NOT overwrite tap slot 1).
+    let draft_dir = TempDir(dir.0.join("dflash2_draft"));
+    fs::create_dir_all(&draft_dir.0).unwrap();
+    fs::write(
+        draft_dir.0.join("config.json"),
+        json!({
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "block_size": 4,
+            "sliding_window": 32,
+            "is_causal": true,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10_000.0,
+            "dflash_config": {
+                "block_size": 4,
+                "target_layer_ids": [0, 2],
+                "mask_token_id": mask_id,
+                "conv_kernel_size": ks,
+                "conv_group_size": gs,
+                "selector_rank": rank,
+                "selector_top_k": top_k
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut rng = Rng(0xd00d_cafe);
+    let mut tb = TensorBuilder::new();
+    let mut push = |tb: &mut TensorBuilder, name: &str, shape: &[usize], scale: f32| {
+        let n: usize = shape.iter().product();
+        let v: Vec<f32> = (0..n).map(|_| rng.f32(scale)).collect();
+        tb.push_bf16(name, shape, &v);
+    };
+    push(&mut tb, "fc.weight", &[h, 2 * h], 0.15);
+    push(&mut tb, "hidden_norm.weight", &[h], 0.8);
+    push(&mut tb, "norm.weight", &[h], 0.8);
+    push(&mut tb, "candidate_selector.hidden_projection.weight", &[rank, h], 0.15);
+    push(&mut tb, "candidate_selector.predecessor_codebook", &[vocab, rank], 0.2);
+    push(&mut tb, "candidate_selector.successor_codebook", &[vocab, rank], 0.2);
+    push(&mut tb, "layers.0.input_layernorm.weight", &[h], 0.8);
+    push(&mut tb, "layers.0.post_attention_layernorm.weight", &[h], 0.8);
+    push(&mut tb, "layers.0.attention_conv.base_kernel", &[2, ks, h], 0.1);
+    push(&mut tb, "layers.0.attention_conv.kernel_projection.weight", &[2 * ks * (h / gs), h], 0.1);
+    push(&mut tb, "layers.0.mlp_conv.base_kernel", &[2, ks, h], 0.1);
+    push(&mut tb, "layers.0.mlp_conv.kernel_projection.weight", &[2 * ks * (h / gs), h], 0.1);
+    push(&mut tb, "layers.0.self_attn.q_proj.weight", &[nq * hd, h], 0.15);
+    push(&mut tb, "layers.0.self_attn.k_proj.weight", &[nk * hd, h], 0.15);
+    push(&mut tb, "layers.0.self_attn.v_proj.weight", &[nk * hd, h], 0.15);
+    push(&mut tb, "layers.0.self_attn.o_proj.weight", &[h, nq * hd], 0.15);
+    push(&mut tb, "layers.0.self_attn.q_norm.weight", &[hd], 0.8);
+    push(&mut tb, "layers.0.self_attn.k_norm.weight", &[hd], 0.8);
+    push(&mut tb, "layers.0.mlp.gate_proj.weight", &[inter, h], 0.15);
+    push(&mut tb, "layers.0.mlp.up_proj.weight", &[inter, h], 0.15);
+    push(&mut tb, "layers.0.mlp.down_proj.weight", &[h, inter], 0.15);
+    tb.write_to(&draft_dir.0.join("model.safetensors"));
+
+    let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+    ckpt.set_shared_cache_bytes(64 << 20);
+    let draft = unsafe { inferrax::dflash2::DFlash2::open(&draft_dir.0, &ckpt) }.unwrap();
+
+    let uv = oracle.unpadded_vocab as u32;
+    // Prompt of 20 tokens forces scratch.cap to grow beyond initial cap during external tap capture!
+    let prompt: Vec<u32> = (0..20).map(|i| ((i * 5 + 1) as u32) % uv).collect();
+    let gen_steps = 12usize;
+
+    let mut dec_ref = ckpt.decoder().unwrap();
+    let mut ref_toks = Vec::with_capacity(gen_steps);
+    let mut tok = dec_ref.greedy(&prompt).unwrap();
+    ref_toks.push(tok);
+    while ref_toks.len() < gen_steps {
+        tok = dec_ref.greedy(&[tok]).unwrap();
+        ref_toks.push(tok);
+    }
+
+    let mut sched = inferrax::scheduler::Scheduler::with_dflash2(&ckpt, &draft, 2, 64, 3).unwrap();
+    sched.submit("r0", prompt, gen_steps).unwrap();
+    let mut got = Vec::new();
+    while !sched.is_empty() {
+        for ev in sched.tick().unwrap() {
+            assert!(ev.error.is_none(), "Inkling2+DFlash2 error: {:?}", ev.error);
+            if let Some(t) = ev.token {
+                got.push(t);
+            }
+        }
+    }
+    assert_eq!(got, ref_toks, "Inkling2+DFlash2 speculative output diverged from greedy reference");
+}

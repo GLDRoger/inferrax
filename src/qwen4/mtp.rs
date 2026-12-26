@@ -8,8 +8,9 @@
 use super::math::{STREAMS, inject, inject_scaled};
 use super::{Layer, LayerMeta, build_final_spec, mixer, mixers, routed_span};
 use crate::checkpoint::Checkpoint;
-use crate::linear::attention::{CachedFinalBindings, State};
+use crate::linear::attention::{CachedFinalBindings, MropeChunk, State};
 use crate::qwen;
+use crate::vision::PromptMultimodal;
 use serde_json::{Value, json};
 use std::rc::Rc;
 
@@ -18,9 +19,13 @@ const MAX_AUTOREGRESSIVE_DRAFTS: usize = 3;
 pub(crate) struct Qwen4MtpSnap {
     active: bool,
     committed_pos: usize,
+    rope_delta: i32,
+    mrope_axis_bits: [u64; 2],
     last_target_hc: Option<Vec<f32>>,
+    last_target_mrope: Option<[u32; 3]>,
     pending_tokens: Vec<u32>,
     pending_hcs: Vec<Vec<f32>>,
+    pending_mrope: Vec<Option<[u32; 3]>>,
     delta_bufs: Option<crate::linear::BufferSnapshot>,
     qk_slots: Vec<u32>,
     cpu_snaps: Vec<Option<qwen::CpuAttentionSnap>>,
@@ -50,9 +55,14 @@ pub(crate) struct Qwen4Mtp {
     layers: Vec<Layer>,
     pub(crate) active: bool,
     committed_pos: usize,
+    limit: usize,
+    rope_delta: i32,
+    mrope_axis_bits: [u64; 2],
     last_target_hc: Option<Vec<f32>>,
+    last_target_mrope: Option<[u32; 3]>,
     pending_tokens: Vec<u32>,
     pending_hcs: Vec<Vec<f32>>,
+    pending_mrope: Vec<Option<[u32; 3]>>,
 }
 
 /// Zero-centered global RMSNorm (`1.0 + weight`) matching `Qwen4ExpRMSNorm(group_size=None)`.
@@ -196,9 +206,14 @@ impl Qwen4Mtp {
             layers,
             active: false,
             committed_pos: 0,
+            limit,
+            rope_delta: 0,
+            mrope_axis_bits: [0, 0],
             last_target_hc: None,
+            last_target_mrope: None,
             pending_tokens: Vec::new(),
             pending_hcs: Vec::new(),
+            pending_mrope: Vec::new(),
         }))
     }
 
@@ -218,13 +233,19 @@ impl Qwen4Mtp {
             layers,
             active: false,
             committed_pos: 0,
+            limit: self.shared.limit,
+            rope_delta: 0,
+            mrope_axis_bits: [0, 0],
             last_target_hc: None,
+            last_target_mrope: None,
             pending_tokens: Vec::new(),
             pending_hcs: Vec::new(),
+            pending_mrope: Vec::new(),
         }))
     }
 
     pub(crate) fn set_context_limit(&mut self, limit: usize) {
+        self.limit = limit;
         for l in &mut self.layers {
             if let Some(st) = l.block.resident_state() {
                 st.set_max_pos(limit);
@@ -233,6 +254,7 @@ impl Qwen4Mtp {
     }
 
     pub(crate) fn set_rope_delta(&mut self, delta: i32) {
+        self.rope_delta = delta;
         for l in &mut self.layers {
             if let Some(st) = l.block.resident_state() {
                 st.set_rope_delta(delta);
@@ -244,22 +266,42 @@ impl Qwen4Mtp {
         self.active = true;
     }
 
-    pub(crate) fn observe(&mut self, tokens: &[u32], pre_mixer_hcs: &[Vec<f32>], keep: usize) {
+    pub(crate) fn observe(
+        &mut self,
+        tokens: &[u32],
+        pre_mixer_hcs: &[Vec<f32>],
+        keep: usize,
+        start_pos: usize,
+        mm: Option<&PromptMultimodal>,
+    ) {
         if !self.active || keep == 0 || tokens.len() < keep || pre_mixer_hcs.len() < keep {
             return;
+        }
+        let m_active = mm.filter(|m| !m.is_empty());
+        if let Some(m) = m_active {
+            self.mrope_axis_bits = m.axis_bits;
         }
         if let Some(prev_hc) = self.last_target_hc.take() {
             self.pending_tokens.push(tokens[0]);
             self.pending_hcs.push(prev_hc);
+            self.pending_mrope.push(self.last_target_mrope.take());
         }
         for i in 1..keep {
             self.pending_tokens.push(tokens[i]);
             self.pending_hcs.push(pre_mixer_hcs[i - 1].clone());
+            self.pending_mrope.push(m_active.map(|m| m.mrope_at(start_pos + i - 1)));
         }
         self.last_target_hc = Some(pre_mixer_hcs[keep - 1].clone());
+        self.last_target_mrope = m_active.map(|m| m.mrope_at(start_pos + keep - 1));
     }
 
-    pub(crate) fn observe_slab_flat(&mut self, tokens: &[u32], flat_hcs: &[f32]) {
+    pub(crate) fn observe_slab_flat(
+        &mut self,
+        tokens: &[u32],
+        flat_hcs: &[f32],
+        start_pos: usize,
+        mm: Option<&PromptMultimodal>,
+    ) {
         if !self.active || tokens.is_empty() {
             return;
         }
@@ -267,15 +309,22 @@ impl Qwen4Mtp {
         if flat_hcs.len() != tokens.len() * ch {
             return;
         }
+        let m_active = mm.filter(|m| !m.is_empty());
+        if let Some(m) = m_active {
+            self.mrope_axis_bits = m.axis_bits;
+        }
         if let Some(prev_hc) = self.last_target_hc.take() {
             self.pending_tokens.push(tokens[0]);
             self.pending_hcs.push(prev_hc);
+            self.pending_mrope.push(self.last_target_mrope.take());
         }
         for i in 1..tokens.len() {
             self.pending_tokens.push(tokens[i]);
             self.pending_hcs.push(flat_hcs[(i - 1) * ch..i * ch].to_vec());
+            self.pending_mrope.push(m_active.map(|m| m.mrope_at(start_pos + i - 1)));
         }
         self.last_target_hc = Some(flat_hcs[(tokens.len() - 1) * ch..].to_vec());
+        self.last_target_mrope = m_active.map(|m| m.mrope_at(start_pos + tokens.len() - 1));
     }
 
     pub(crate) fn snapshot(&mut self, c: &Checkpoint) -> Option<Qwen4MtpSnap> {
@@ -310,9 +359,13 @@ impl Qwen4Mtp {
         Some(Qwen4MtpSnap {
             active: self.active,
             committed_pos: self.committed_pos,
+            rope_delta: self.rope_delta,
+            mrope_axis_bits: self.mrope_axis_bits,
             last_target_hc: self.last_target_hc.clone(),
+            last_target_mrope: self.last_target_mrope,
             pending_tokens: self.pending_tokens.clone(),
             pending_hcs: self.pending_hcs.clone(),
+            pending_mrope: self.pending_mrope.clone(),
             delta_bufs,
             qk_slots,
             cpu_snaps,
@@ -339,6 +392,7 @@ impl Qwen4Mtp {
         for ((l, &qk), cpu_snap) in self.layers.iter_mut().zip(&snap.qk_slots).zip(&snap.cpu_snaps) {
             if let Some(st) = l.block.resident_state() {
                 st.restore_prompt_meta(snap.committed_pos, qk);
+                st.set_rope_delta(snap.rope_delta);
             } else if let Some(cs) = cpu_snap {
                 if !l.block.restore_cpu_state(cs) {
                     return false;
@@ -347,19 +401,28 @@ impl Qwen4Mtp {
         }
         self.active = snap.active;
         self.committed_pos = snap.committed_pos;
+        self.rope_delta = snap.rope_delta;
+        self.mrope_axis_bits = snap.mrope_axis_bits;
         self.last_target_hc = snap.last_target_hc.clone();
+        self.last_target_mrope = snap.last_target_mrope;
         self.pending_tokens = snap.pending_tokens.clone();
         self.pending_hcs = snap.pending_hcs.clone();
+        self.pending_mrope = snap.pending_mrope.clone();
         true
     }
 
     pub(crate) fn clone_live(&mut self, c: &Checkpoint) -> Option<Self> {
         if self.committed_pos == 0 {
             let mut cloned = self.clone_fresh(c).ok()??;
+            cloned.set_context_limit(self.limit);
+            cloned.set_rope_delta(self.rope_delta);
             cloned.active = self.active;
+            cloned.mrope_axis_bits = self.mrope_axis_bits;
             cloned.last_target_hc = self.last_target_hc.clone();
+            cloned.last_target_mrope = self.last_target_mrope;
             cloned.pending_tokens = self.pending_tokens.clone();
             cloned.pending_hcs = self.pending_hcs.clone();
+            cloned.pending_mrope = self.pending_mrope.clone();
             return Some(cloned);
         }
         let gpu = c.gpu().ok()?;
@@ -394,11 +457,16 @@ impl Qwen4Mtp {
             let dst_st = dst_l.block.resident_state()?;
             dst_st.adopt_cloned_state(gpu, src_st, mem, qraw, qblk);
         }
+        cloned.set_context_limit(self.limit);
+        cloned.set_rope_delta(self.rope_delta);
         cloned.active = self.active;
         cloned.committed_pos = self.committed_pos;
+        cloned.mrope_axis_bits = self.mrope_axis_bits;
         cloned.last_target_hc = self.last_target_hc.clone();
+        cloned.last_target_mrope = self.last_target_mrope;
         cloned.pending_tokens = self.pending_tokens.clone();
         cloned.pending_hcs = self.pending_hcs.clone();
+        cloned.pending_mrope = self.pending_mrope.clone();
         Some(cloned)
     }
 
@@ -467,20 +535,57 @@ impl Qwen4Mtp {
         vocab: usize,
         tokens: &[u32],
         hcs: &[Vec<f32>],
+        mrope_pos: &[Option<[u32; 3]>],
         start_pos: usize,
         need_next_tok: bool,
     ) -> Result<(Option<u32>, Vec<f32>), String> {
         let n = tokens.len();
-        debug_assert!(n > 0 && n == hcs.len());
+        debug_assert!(n > 0 && n == hcs.len() && n == mrope_pos.len());
         let mut streams = self.fuse_inputs(c, tokens, hcs)?;
         let s = self.shared.clone();
         let count = self.layers.len();
+        let has_mrope = mrope_pos.iter().any(Option::is_some);
+        let mrope_flat: Option<Vec<u32>> = has_mrope.then(|| {
+            let mut v = Vec::with_capacity(n * 3);
+            for (j, mp) in mrope_pos.iter().enumerate() {
+                let p3 = mp.unwrap_or_else(|| {
+                    let p = ((start_pos + j) as i64 + self.rope_delta as i64).max(0) as u32;
+                    [p, p, p]
+                });
+                v.extend_from_slice(&p3);
+            }
+            v
+        });
 
         // Fast GPU-resident routed path when MTP layers are routed & Metal-resident.
         let can_routed = c.supports_resident_projections()
             && self.layers.iter().all(|l| l.block.mlp.is_routed())
             && self.layers.iter_mut().all(|l| l.block.resident_state().is_some());
         if can_routed {
+            let qsa_blk_buf = mrope_flat.as_ref().and_then(|flat| {
+                let r = self.layers.iter_mut().find_map(|l| {
+                    l.block
+                        .resident_state()
+                        .filter(|st| st.qsa_val().block_topk > 0)
+                        .map(|st| st.qsa_val().compress_ratio as usize)
+                })?;
+                let b0 = start_pos / r;
+                let b1 = (start_pos + n) / r;
+                (b1 > b0).then(|| {
+                    let mut v = Vec::with_capacity((b1 - b0) * 3);
+                    for b in b0..b1 {
+                        let tok_p = b * r;
+                        if tok_p >= start_pos && tok_p < start_pos + n {
+                            let off = (tok_p - start_pos) * 3;
+                            v.extend_from_slice(&flat[off..off + 3]);
+                        } else {
+                            let p = (tok_p as i64 + self.rope_delta as i64).max(0) as u32;
+                            v.extend_from_slice(&[p, p, p]);
+                        }
+                    }
+                    v
+                })
+            });
             let mut i = 0usize;
             while i < count {
                 let end = count.min(i + State::MAX_DEPTH);
@@ -498,6 +603,11 @@ impl Qwen4Mtp {
                 } else {
                     None
                 };
+                let mrope = mrope_flat.as_ref().map(|pos| MropeChunk {
+                    pos,
+                    qsa_blk_pos: qsa_blk_buf.as_deref(),
+                    axis_bits: self.mrope_axis_bits,
+                });
                 let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
                 let mut seq = [(&mut self.layers[i..end], tokens)];
                 let (advanced, batch, _, final_out) = routed_span(
@@ -509,12 +619,21 @@ impl Qwen4Mtp {
                     i,
                     &[],
                     final_spec,
-                    None,
+                    mrope,
                     None,
                 )?;
                 if advanced == 0 {
                     // Fall through to standard per-layer path from layer `i`.
-                    return self.step_batch_generic(c, head, vocab, streams, start_pos, i, need_next_tok);
+                    return self.step_batch_generic(
+                        c,
+                        head,
+                        vocab,
+                        streams,
+                        mrope_flat.as_deref(),
+                        start_pos,
+                        i,
+                        need_next_tok,
+                    );
                 }
                 if let Some(err) = batch.iter().find_map(|r| r.failure) {
                     return Err(format!("Qwen4 MTP at positions {start_pos}..{}: {err}", start_pos + n));
@@ -563,20 +682,24 @@ impl Qwen4Mtp {
             return self.finish_mtp_head(c, head, vocab, streams, need_next_tok);
         }
 
-        self.step_batch_generic(c, head, vocab, streams, start_pos, 0, need_next_tok)
+        self.step_batch_generic(c, head, vocab, streams, mrope_flat.as_deref(), start_pos, 0, need_next_tok)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_batch_generic(
         &mut self,
         c: &Checkpoint,
         head: &str,
         vocab: usize,
         mut streams: Vec<Vec<f32>>,
+        mrope_flat: Option<&[u32]>,
         start_pos: usize,
         first_layer: usize,
         need_next_tok: bool,
     ) -> Result<(Option<u32>, Vec<f32>), String> {
         let eps = self.shared.eps;
+        let rope_delta = self.rope_delta;
+        let mrope = mrope_flat.map(|flat| (flat, self.mrope_axis_bits));
         for layer in &mut self.layers[first_layer..] {
             let base = layer.block.base.clone();
             let attn_mix = format!("{base}.attn_hyper_connection");
@@ -584,7 +707,7 @@ impl Qwen4Mtp {
             let xs_refs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
             let attn_mixed = mixers(c, &attn_mix, &xs_refs, eps, true)?;
             let attn_in: Vec<&[f32]> = attn_mixed.iter().map(|(x, _)| x.as_slice()).collect();
-            let attn_out = layer.block.attend_span(c, &attn_in, start_pos, 1.0)?;
+            let attn_out = layer.block.attend_span_with_rope(c, &attn_in, start_pos, 1.0, rope_delta, mrope)?;
             for ((res, (_, logits)), y) in streams.iter_mut().zip(&attn_mixed).zip(attn_out) {
                 let logits = logits.as_deref().ok_or("missing MTP attn injection")?;
                 inject(res, &y, logits)?;
@@ -634,12 +757,14 @@ impl Qwen4Mtp {
         let n_flush = self.pending_tokens.len() - keep_tail;
         let toks: Vec<u32> = self.pending_tokens.drain(..n_flush).collect();
         let hcs: Vec<Vec<f32>> = self.pending_hcs.drain(..n_flush).collect();
-        for (tc, hc) in toks
+        let mrs: Vec<Option<[u32; 3]>> = self.pending_mrope.drain(..n_flush).collect();
+        for ((tc, hc), mr) in toks
             .chunks(super::Qwen4::BATCH_TOKENS)
             .zip(hcs.chunks(super::Qwen4::BATCH_TOKENS))
+            .zip(mrs.chunks(super::Qwen4::BATCH_TOKENS))
         {
             let pos = self.committed_pos;
-            let _ = self.step_batch(c, head, vocab, tc, hc, pos, false)?;
+            let _ = self.step_batch(c, head, vocab, tc, hc, mr, pos, false)?;
             self.committed_pos += tc.len();
         }
         Ok(())
@@ -659,17 +784,20 @@ impl Qwen4Mtp {
         let Some(prev_hc) = self.last_target_hc.take() else {
             return Ok(Vec::new());
         };
+        let prev_mrope = self.last_target_mrope.take();
         let cap = max_drafts.min(MAX_AUTOREGRESSIVE_DRAFTS);
         self.pending_tokens.push(anchor_token);
         self.pending_hcs.push(prev_hc);
+        self.pending_mrope.push(prev_mrope);
         let max_tile = super::Qwen4::BATCH_TOKENS;
         if self.pending_tokens.len() > max_tile {
             self.flush_pending(c, head, vocab, max_tile)?;
         }
         let toks = std::mem::take(&mut self.pending_tokens);
         let hcs = std::mem::take(&mut self.pending_hcs);
+        let mrs = std::mem::take(&mut self.pending_mrope);
         let base_pos = self.committed_pos;
-        let (d1_opt, mut cur_hc) = self.step_batch(c, head, vocab, &toks, &hcs, base_pos, true)?;
+        let (d1_opt, mut cur_hc) = self.step_batch(c, head, vocab, &toks, &hcs, &mrs, base_pos, true)?;
         self.committed_pos += toks.len();
         let d1 = d1_opt.ok_or("missing Qwen4 MTP draft token")?;
         let mut drafts = Vec::with_capacity(cap);
@@ -706,10 +834,10 @@ impl Qwen4Mtp {
         let mut cur_tok = d1;
         let mut tent_pos = saved_pos;
         for _step in 1..cap {
-            if tent_pos >= self.shared.limit {
+            if tent_pos >= self.limit {
                 break;
             }
-            match self.step_batch(c, head, vocab, &[cur_tok], &[cur_hc], tent_pos, true) {
+            match self.step_batch(c, head, vocab, &[cur_tok], &[cur_hc], &[None], tent_pos, true) {
                 Ok((Some(dn), next_hc)) => {
                     drafts.push(dn);
                     cur_tok = dn;

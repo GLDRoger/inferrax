@@ -560,9 +560,10 @@ impl Decoder<'_> {
                 decoder.advance(&tokens[..keep])?;
                 return Ok((ids, submitted, keep, captured));
             }
+            let mm = decoder.multimodal.as_deref();
             let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
             state.accept(c, snapshot, &tokens[..keep])?;
-            state.observe_mtp(tokens, &pre_mixer, keep);
+            state.observe_mtp(tokens, &pre_mixer, keep, start, mm);
             decoder.finish_advance(start + keep);
             Ok((ids, submitted, 0, captured))
         }).collect()
@@ -757,10 +758,10 @@ impl Decoder<'_> {
             if active.is_empty() { break; }
             let greedy_head = all_final_emit.then_some((head.as_str(), true));
             let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, capture_layers, greedy_head);
-            for (((state, _, _, _), span), (result, output)) in active.into_iter().zip(active_tokens).zip(destinations.into_iter().zip(outputs)) {
+            for (((state, _, span_start, mm), span), (result, output)) in active.into_iter().zip(active_tokens).zip(destinations.into_iter().zip(outputs)) {
                 match output {
                     Ok(mut out) => if let Ok((_, slot, cap_slot, tok_slot)) = result {
-                        state.observe_mtp(span, &out.pre_mixer, span.len());
+                        state.observe_mtp(span, &out.pre_mixer, span.len(), span_start, mm);
                         if let Some(mut toks) = out.greedy {
                             *tok_slot = toks.pop();
                         }
