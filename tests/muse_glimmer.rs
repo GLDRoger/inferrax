@@ -541,11 +541,26 @@ fn build_synthetic_target_dims(
     max_pos: usize,
     seed: u64,
 ) -> MuseOracle {
-    let hidden = 256usize;
-    let inter = 512usize;
+    build_synthetic_target_full(dir, layout, num_layers, 256, 512, nq, nk, hd, 64, sliding_window, max_pos, seed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_target_full(
+    dir: &Path,
+    layout: TargetQuantLayout,
+    num_layers: usize,
+    hidden: usize,
+    inter: usize,
+    nq: usize,
+    nk: usize,
+    hd: usize,
+    vocab: usize,
+    sliding_window: usize,
+    max_pos: usize,
+    seed: u64,
+) -> MuseOracle {
     let q_dim = nq * hd;
     let kv_dim = nk * hd;
-    let vocab = 64usize;
     let rms_norm_eps = 1e-5f32;
     let post_norm_eps = 1e-8f32;
     let qk_scale_factor = 3.87f32;
@@ -764,16 +779,25 @@ enum DraftLayout {
 }
 
 fn build_synthetic_draft(dir: &Path, layout: DraftLayout, seed: u64) {
-    let hidden = 256usize;
-    let inter = 512usize;
-    let num_layers = 2usize;
-    let nq = 4usize;
-    let nk = 2usize;
-    let hd = 128usize;
+    build_synthetic_draft_dims(dir, layout, 256, 512, 2, 4, 2, 128, 64, &[1, 3], seed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_draft_dims(
+    dir: &Path,
+    layout: DraftLayout,
+    hidden: usize,
+    inter: usize,
+    num_layers: usize,
+    nq: usize,
+    nk: usize,
+    hd: usize,
+    vocab: usize,
+    target_layers: &[usize],
+    seed: u64,
+) {
     let q_dim = nq * hd;
     let kv_dim = nk * hd;
-    let vocab = 64usize;
-    let target_layers = [1usize, 3usize];
     let concat_dim = target_layers.len() * hidden;
     let conv_ks = 2usize;
     let conv_group = 16usize;
@@ -1602,4 +1626,242 @@ fn muse_glimmer_checkpoint_linear_and_rax_roundtrip() {
     s_df.submit("d", prompt, 12).unwrap();
     let df_out = run_scheduler_to_completion(&mut s_df).remove("d").unwrap();
     assert_eq!(df_out, ref_out, ".rax-packed v1.0 muse_glimmer_assistant diverged from serial");
+}
+
+/// 9. Production-scale Metal 4.1 & Metal 3.2 regression test:
+///    - `hidden = 4352 > 4096`, `inter = 4608 > 4096`, `gqa = 16 (nq=16, nk=1, hd=128)`, `sliding = 256`
+///      across BOTH `MlxAffine4F16` (F16 scales) and `FractionalQ4` (BF16 scales), exercising:
+///      `ops_post_pre_norm_xh`, `ops_qk_rope_kv_write`, `ops_attn_flash_nax_hd128_bm64_{fp16,int8}`,
+///      `ops_attn_split_nax_norel_{fp16,int8}` (sliding + global L2 grid), `ops_affine4_swiglu_hyb_16x32`,
+///      `ops_prefill_u4_nax_swiglu_*`, `ops_prefill_u4_nax*_f16`, and Metal 3.2 `ops_affine4_multi_batch_n1`!
+///    - DFlash-2 `block_size = 16` (`drafts = 15`), `hidden = 2304`, `gqa = 8`, `vocab = 1024`, `eff_ctx >= 64`
+///      exercising 3D-grid `dflash_attn_128_nax_split` / `dflash_attn_128_blk_split`, vectorized
+///      `dflash_rms_norm` / `dflash_conv_res_norm`, and `u4_nax_half_128_xsum` / `dflash_u4_nax_half_128_xsum_f16`!
+#[test]
+fn muse_glimmer_wide_hidden_gt4096_f16_bf16_bm64_split_nax_and_dflash2_blk16() {
+    // Part A: hidden = 4352 (> 4096), inter = 4608 (> 4096), gqa = 16, sliding = 256, vocab = 1024!
+    for (tag, layout, seed) in [
+        ("wide_f16", TargetQuantLayout::MlxAffine4F16, 81001u64),
+        ("wide_bf16", TargetQuantLayout::FractionalQ4, 82002u64),
+    ] {
+        let dir = TempDir::new(tag);
+        let oracle = build_synthetic_target_full(
+            &dir.0, layout, 2, 4352, 4608, 16, 1, 128, 1024, 256, 4096, seed,
+        );
+        // Fast CPU oracle parity check on 4-token prompt + 2 decode steps (verifies wide >4096
+        // F16/BF16 GEMMs, fused norms, QK-RoPE-KV, and Split-K attention against exact FP32 CPU).
+        let short_prompt: Vec<u32> = vec![7, 36, 65, 94];
+        let dec_toks = [13u32, 42];
+        let full_short: Vec<u32> = short_prompt.iter().chain(&dec_toks).copied().collect();
+        let cpu_lg = cpu_muse_glimmer_forward(&oracle, &full_short);
+
+        for (kv_mode, tol) in [(KvCacheMode::Fp16, 6.0e-2f32), (KvCacheMode::Int8, 3.5e-1f32)] {
+            let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+            ckpt.set_kv_cache(kv_mode);
+            let mut dec = ckpt.decoder().unwrap();
+            let pre = dec.prefill(&short_prompt).unwrap();
+            let d_pre = max_abs_diff(&pre, &cpu_lg[short_prompt.len() - 1]);
+            assert!(d_pre <= tol, "{tag} ({kv_mode:?}) wide prefill diff={d_pre} > {tol}");
+            for (i, &t) in dec_toks.iter().enumerate() {
+                let lg = dec.step(t).unwrap();
+                let d = max_abs_diff(&lg, &cpu_lg[short_prompt.len() + i]);
+                assert!(d <= tol, "{tag} ({kv_mode:?}) wide decode step {i} diff={d} > {tol}");
+            }
+
+            // 18-token bm64 + fused NAX SwiGLU prefill vs step-by-step GPU decode parity!
+            let med_prompt: Vec<u32> = (0..18).map(|i| ((i * 29 + 7) % 1000) as u32).collect();
+            let mut dec_bm64 = ckpt.decoder().unwrap();
+            let lg_bm64 = dec_bm64.prefill(&med_prompt).unwrap();
+            let mut dec_step = ckpt.decoder().unwrap();
+            let mut lg_step = dec_step.prefill(&med_prompt[..1]).unwrap();
+            for &t in &med_prompt[1..] {
+                lg_step = dec_step.step(t).unwrap();
+            }
+            let d_bm64 = max_abs_diff(&lg_bm64, &lg_step);
+            assert!(
+                d_bm64 <= 0.15,
+                "{tag} ({kv_mode:?}) bm64/NAX-SwiGLU 18-tok prefill vs serial GPU diff={d_bm64}"
+            );
+            assert_eq!(
+                greedy_token(&lg_bm64).unwrap(),
+                greedy_token(&lg_step).unwrap(),
+                "{tag} ({kv_mode:?}) bm64/NAX-SwiGLU greedy token mismatch vs serial GPU"
+            );
+
+            // Long prompt (264 tokens -> crosses BOTH sliding_window=256 AND kv_cap=256!):
+            // 100% bit-exact parity across serial decode, 16-token linear verify, and 16-node tree verify!
+            let long_prompt: Vec<u32> = (0..264).map(|i| ((i * 37 + 11) % 1000) as u32).collect();
+            let serial = serial_generate(&ckpt, &long_prompt, 24);
+            assert!(serial.len() >= 18, "{tag} ({kv_mode:?}) serial too short: {}", serial.len());
+
+            // 16-token linear verify!
+            let mut dec_lin = ckpt.decoder().unwrap();
+            let first = greedy_token(&dec_lin.prefill(&long_prompt).unwrap()).unwrap();
+            assert_eq!(first, serial[0]);
+            let drafts: Vec<u32> = serial[1..16].to_vec();
+            let em_lin = dec_lin.verify_greedy(first, &drafts).unwrap();
+            assert_eq!(em_lin.len(), 16, "{tag} ({kv_mode:?}) linear 16-tok accept len");
+            assert_eq!(&em_lin[..], &serial[1..17], "{tag} ({kv_mode:?}) linear 16-tok verify mismatch");
+
+            // 16-node non-sequential branching tree verify!
+            let mut dec_tree = ckpt.decoder().unwrap();
+            let t0 = greedy_token(&dec_tree.prefill(&long_prompt).unwrap()).unwrap();
+            assert_eq!(t0, serial[0]);
+            let bad = |x: u32, off: u32| (x + off) % 1000;
+            let tree_toks = vec![
+                t0,                 // 0: root
+                bad(serial[1], 1),  // 1
+                bad(serial[1], 2),  // 2
+                serial[1],          // 3: match depth 1
+                bad(serial[2], 1),  // 4
+                bad(serial[2], 2),  // 5
+                bad(serial[2], 3),  // 6
+                serial[2],          // 7: match depth 2
+                bad(serial[3], 1),  // 8
+                bad(serial[3], 2),  // 9
+                serial[3],          // 10: match depth 3
+                bad(serial[4], 1),  // 11
+                bad(serial[4], 2),  // 12
+                serial[4],          // 13: match depth 4
+                bad(serial[5], 1),  // 14
+                serial[5],          // 15: match depth 5
+            ];
+            let tree_pars: Vec<i8> = vec![-1, 0, 0, 0, 1, 2, 3, 3, 7, 7, 7, 10, 10, 10, 13, 13];
+            let em_tree = dec_tree.verify_tree_greedy(&tree_toks, &tree_pars).unwrap();
+            assert_eq!(em_tree.len(), 6, "{tag} ({kv_mode:?}) tree accept len");
+            assert_eq!(&em_tree[..], &serial[1..7], "{tag} ({kv_mode:?}) tree verify mismatch");
+            let mut post_tok = *em_tree.last().unwrap();
+            for (step, &expected) in serial[7..12].iter().enumerate() {
+                let got = greedy_token(&dec_tree.step(post_tok).unwrap()).unwrap();
+                assert_eq!(got, expected, "{tag} ({kv_mode:?}) post-tree step {step} mismatch");
+                post_tok = got;
+            }
+        }
+    }
+
+    // Part B: DFlash-2 block_size=16 (drafts=15), hidden=2304 (>=2048, %256==0), gqa=8 (nq=8, nk=1),
+    // vocab=1024, prompt=80 (>=64) exercising 3D-grid dflash_attn_128_nax_split / blk_split,
+    // vectorized dflash_rms_norm / conv_res_norm, and u4_nax_half_128_xsum / f16_xsum!
+    for (tag, layout, seed) in [
+        ("df16_f16", TargetQuantLayout::MlxAffine4F16, 83003u64),
+        ("df16_bf16", TargetQuantLayout::FractionalQ4, 84004u64),
+    ] {
+        let tdir = TempDir::new(&format!("{tag}_tgt"));
+        let ddir = TempDir::new(&format!("{tag}_dft"));
+        let _ = build_synthetic_target_full(
+            &tdir.0, layout, 2, 2304, 2560, 8, 1, 128, 1024, 256, 2048, seed,
+        );
+        build_synthetic_draft_dims(
+            &ddir.0, DraftLayout::Bf16DFlash2, 2304, 2560, 1, 8, 1, 128, 1024, &[1], seed + 17,
+        );
+        let ckpt = unsafe { Checkpoint::open(&tdir.0) }.unwrap();
+        let draft = unsafe { DFlash2::open_with_format(&ddir.0, &ckpt, QuantFormat::MxFp4) }.unwrap();
+        let prompt: Vec<u32> = (0..80).map(|i| ((i * 19 + 3) % 1000) as u32).collect();
+
+        let mut s_ref = Scheduler::new(&ckpt, 1, 256).unwrap();
+        s_ref.submit("r", prompt.clone(), 16).unwrap();
+        let ref_out = run_scheduler_to_completion(&mut s_ref).remove("r").unwrap();
+
+        let mut s_df = Scheduler::with_dflash2(&ckpt, &draft, 1, 256, 15).unwrap();
+        s_df.submit("d", prompt, 16).unwrap();
+        let df_out = run_scheduler_to_completion(&mut s_df).remove("d").unwrap();
+        assert_eq!(df_out, ref_out, "{tag}: DFlash2 block_size=16 gqa=8 diverged from serial");
+    }
+}
+
+#[test]
+#[ignore]
+fn muse_glimmer_30b_prefill_kld_check() {
+    let model_env = std::env::var("MUSE_GLIMMER_30B_DIR")
+        .expect("set MUSE_GLIMMER_30B_DIR to a Muse-Glimmer-1.5-30B checkpoint directory");
+    let ref_env = std::env::var("MUSE_GLIMMER_REF_LOGITS")
+        .expect("set MUSE_GLIMMER_REF_LOGITS to an mlx_ref_logits.bin file");
+    let model_dir = Path::new(&model_env);
+    let ref_path = Path::new(&ref_env);
+    let eval_text = "\
+Sparse Mixture-of-Experts transformers decouple parameter capacity from per-token FLOPs by \
+routing each hidden state to a small top-k subset of feed-forward experts. On unified-memory \
+Apple Silicon hardware, full-checkpoint residency quickly exhausts the GPU wired memory ceiling \
+once parameter counts approach 100B, forcing macOS to page weights through compressed memory and \
+SSD swap. Bounded segmented-LRU expert pools exploit the empirical skew of routing distributions \
+during interactive coding and analytical sessions.\n\n\
+```rust\n\
+pub fn binary_search_first_ge(xs: &[u64], target: u64) -> usize {\n\
+    let mut lo = 0usize;\n\
+    let mut hi = xs.len();\n\
+    while lo < hi {\n\
+        let mid = lo + (hi - lo) / 2;\n\
+        if xs[mid] < target {\n\
+            lo = mid + 1;\n\
+        } else {\n\
+            hi = mid;\n\
+        }\n\
+    }\n\
+    lo\n\
+}\n\
+```\n\n\
+To prove termination, observe that whenever lo < hi, mid satisfies lo <= mid < hi, so either \
+lo strictly increases to mid + 1 or hi strictly decreases to mid. Consequently the interval \
+width hi - lo shrinks monotonically and reaches zero in O(log n) iterations without integer \
+overflow on 64-bit platforms.";
+
+    let tok_path = model_dir.join("tokenizer.json");
+    let tok = tokenizers::Tokenizer::from_file(&tok_path).unwrap();
+    let enc = tok.encode(eval_text, true).unwrap();
+    let mut ids: Vec<u32> = enc.get_ids().to_vec();
+    ids.truncate(65);
+    let n_eval = ids.len() - 1; // 64
+
+    let ref_bytes = fs::read(ref_path).unwrap();
+    let vocab = ref_bytes.len() / (n_eval * 4);
+    let mut ref_last = vec![0.0f32; vocab];
+    let last_off = (n_eval - 1) * vocab * 4;
+    for (dst, ch) in ref_last.iter_mut().zip(ref_bytes[last_off..last_off + vocab * 4].chunks_exact(4)) {
+        *dst = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+    }
+
+    let kld = |p_lg: &[f32], q_lg: &[f32]| -> (f64, usize, usize, f32) {
+        let lsm = |v: &[f32]| -> (Vec<f64>, Vec<f64>, usize) {
+            let mut mx = f64::NEG_INFINITY;
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate() {
+                if (x as f64) > mx { mx = x as f64; best = i; }
+            }
+            let z: f64 = v.iter().map(|&x| ((x as f64) - mx).exp()).sum();
+            let lz = mx + z.ln();
+            let lp: Vec<f64> = v.iter().map(|&x| (x as f64) - lz).collect();
+            let p: Vec<f64> = lp.iter().map(|&x| x.exp()).collect();
+            (p, lp, best)
+        };
+        let (p, lp, t1_p) = lsm(p_lg);
+        let (_, lq, t1_q) = lsm(q_lg);
+        let kl: f64 = p.iter().zip(lp.iter().zip(lq.iter())).map(|(&pi, (&lpi, &lqi))| if pi > 0.0 { pi * (lpi - lqi) } else { 0.0 }).sum();
+        let md = p_lg.iter().zip(q_lg.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        (kl, t1_p, t1_q, md)
+    };
+
+    let mut ckpt = unsafe { Checkpoint::open(model_dir) }.unwrap();
+    ckpt.set_shared_cache_bytes(20usize << 30);
+    let mut dec = ckpt.decoder().unwrap();
+    // 64-tok prefill matches mlx_ref_logits step 63!
+    let pre64 = dec.prefill(&ids[..64]).unwrap();
+    let (kl64, t1_ref, t1_pre, md64) = kld(&ref_last, &pre64[..vocab]);
+    eprintln!(
+        "[30B prefill64 vs mlx_ref] KLD={kl64:.6} max_abs_diff={md64:.5} top1_ref={t1_ref} top1_got={t1_pre} eq={}",
+        t1_ref == t1_pre
+    );
+    // Also test 256-tok prefill + 16 decode steps!
+    let mut dec2 = ckpt.decoder().unwrap();
+    let mut ids256 = Vec::new();
+    while ids256.len() < 256 {
+        ids256.extend_from_slice(&ids);
+    }
+    ids256.truncate(256);
+    let pre256 = dec2.prefill(&ids256).unwrap();
+    let mut gen_toks = vec![greedy_token(&pre256).unwrap()];
+    for _ in 0..15 {
+        let lg = dec2.step(*gen_toks.last().unwrap()).unwrap();
+        gen_toks.push(greedy_token(&lg).unwrap());
+    }
+    eprintln!("[30B prefill256 greedy 16 toks] {:?}", gen_toks);
 }

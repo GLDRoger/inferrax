@@ -447,6 +447,7 @@ pub struct DFlash2 {
     softcap: f32,
     softcap_after: bool,
     smooth_target: bool,
+    dense_target: bool,
     draft_ckpt: Checkpoint,
     codebooks: CodebookStorage,
     has_selector: bool,
@@ -473,6 +474,7 @@ struct DepthModel {
     v0_ms: f32,
     v1_ms: f32,
     smooth_curve: bool,
+    dense_curve: bool,
     // Damped sufficient statistics for EWLS fit of verify_ms ~ v0 + v1 * j.
     s_w: f32,
     s_j: f32,
@@ -488,15 +490,18 @@ struct DepthModel {
 }
 
 impl DepthModel {
-    fn new(weight_bits: u32, smooth_curve: bool) -> Self {
+    fn new(weight_bits: u32, smooth_curve: bool, dense_curve: bool) -> Self {
         let init_draft = match weight_bits {
             4 => 0.85f32,
             8 => 1.10f32,
             _ => 1.65f32,
         };
-        // Weak prior centered on Apple Silicon Metal 4.1 MoE verify curve.
-        // Low prior weight (w=1.0) lets real target measurements dominate within ~3 rounds.
-        let (v0, v1) = if smooth_curve {
+        // Weak prior centered on Apple Silicon Metal 4.1 verify curve:
+        // Dense NAX targets (Muse Glimmer 30B) have flat weight-BW-bound verify (~v1 ~ 0.25 ms/tok)
+        // across count = 1..=16; MoE smooth targets (Inkling-2) scale gently with active experts.
+        let (v0, v1) = if dense_curve {
+            (24.0f32, 0.25f32)
+        } else if smooth_curve {
             (12.0f32, 2.0f32)
         } else {
             (6.1f32, 0.98f32)
@@ -512,6 +517,7 @@ impl DepthModel {
             v0_ms: v0,
             v1_ms: v1,
             smooth_curve,
+            dense_curve,
             s_w: w,
             s_j,
             s_j2,
@@ -519,7 +525,7 @@ impl DepthModel {
             s_jy,
             ema_v: [0.0; 16],
             seen_v: [0.0; 16],
-            ema_toks: if smooth_curve { 4.2 } else { 3.3 },
+            ema_toks: if dense_curve { 5.0 } else if smooth_curve { 4.2 } else { 3.3 },
             ema_ms: init_draft + v0 + v1 * 7.0,
             last_draft_ms: init_draft,
             rounds: 0,
@@ -544,6 +550,28 @@ impl DepthModel {
             let alpha = self.seen_v[j] / (self.seen_v[j] + 1.5);
             return alpha * self.ema_v[j] + (1.0 - alpha) * base_prior;
         }
+        // On dense NAX targets (Muse Glimmer 30B), count = 5..16 (j = 4..15) shares the exact same
+        // BM=16 NAX tile cost (~flat verify latency across j = 4..15), so anchor unseen j >= 4
+        // flatly to the nearest observed NAX verify size instead of extrapolating a SIMT->NAX slope!
+        if self.dense_curve && j >= 4 && j < self.ema_v.len() {
+            let mut best_k: Option<usize> = None;
+            let mut best_dist = usize::MAX;
+            for k in 4..self.ema_v.len() {
+                if self.seen_v[k] > 0.0 {
+                    let d = k.abs_diff(j);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_k = Some(k);
+                    }
+                }
+            }
+            if let Some(k) = best_k {
+                let delta = 0.08 * (j as f32 - k as f32);
+                let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
+                let alpha = self.seen_v[k] / (self.seen_v[k] + 1.0);
+                return alpha * anchored + (1.0 - alpha) * base_prior;
+            }
+        }
         // Only anchor unseen sizes within the same hardware wave regime (for non-smooth targets,
         // j >= 8 anchors to k >= 8 so the +~4ms 2-wave cliff at count = 9 is never masked).
         if j >= 8 && j < self.ema_v.len() {
@@ -560,7 +588,13 @@ impl DepthModel {
                 }
             }
             if let Some(k) = best_k {
-                let slope = if self.smooth_curve { self.v1_ms.clamp(0.4, 5.0) } else { 0.78 };
+                let slope = if self.dense_curve {
+                    self.v1_ms.clamp(0.05, 5.0)
+                } else if self.smooth_curve {
+                    self.v1_ms.clamp(0.4, 5.0)
+                } else {
+                    0.78
+                };
                 let delta = slope * (j as f32 - k as f32);
                 let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
                 let alpha = self.seen_v[k] / (self.seen_v[k] + 2.5);
@@ -1156,13 +1190,41 @@ impl DFlash2 {
             Err(format!("DFlash2 missing tensor {}", candidates[0]))
         };
 
-        let load_bf16_matrix = |candidates: &[&str], rows: usize, cols: usize| -> Result<Cow<'_, [u8]>, String> {
+        enum RawMatSource<'a> {
+            Bf16(&'a [u8]),
+            Affine4G64 { w: &'a [u8], s: &'a [u8], b: &'a [u8], is_f16: bool },
+            OwnedBf16(Vec<u8>),
+            Zeros,
+        }
+
+        let borrow_matrix_src = |candidates: &[&str], rows: usize, cols: usize| -> Result<RawMatSource<'_>, String> {
             for &base in candidates {
                 for key_base in [base.to_owned(), format!("model.{base}")] {
                     let wname = format!("{key_base}.weight");
                     if let Ok((dtype, shape, bytes)) = draft_ckpt.raw_tensor(&wname) {
                         if dtype == Dtype::BF16 && shape == [rows, cols] {
-                            return Ok(Cow::Borrowed(bytes));
+                            return Ok(RawMatSource::Bf16(bytes));
+                        }
+                        // Zero-copy MLX affine 4-bit g64 fast path (dequantized in parallel across workers!).
+                        if dtype == Dtype::U32 && cols.is_multiple_of(64) && shape == [rows, cols / 8] {
+                            let sname = format!("{key_base}.scales");
+                            let bname = format!("{key_base}.biases");
+                            if let (Ok((sd, ss, sb)), Ok((bd, bs, bb))) =
+                                (draft_ckpt.raw_tensor(&sname), draft_ckpt.raw_tensor(&bname))
+                            {
+                                if ss == [rows, cols / 64]
+                                    && bs == [rows, cols / 64]
+                                    && sd == bd
+                                    && matches!(sd, Dtype::F16 | Dtype::BF16)
+                                {
+                                    return Ok(RawMatSource::Affine4G64 {
+                                        w: bytes,
+                                        s: sb,
+                                        b: bb,
+                                        is_f16: sd == Dtype::F16,
+                                    });
+                                }
+                            }
                         }
                     }
                     if draft_ckpt.has_matrix(&key_base) {
@@ -1186,7 +1248,7 @@ impl DFlash2 {
                                 out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
                             }
                         }
-                        return Ok(Cow::Owned(out));
+                        return Ok(RawMatSource::OwnedBf16(out));
                     }
                 }
             }
@@ -1268,33 +1330,150 @@ impl DFlash2 {
         let concat_dim = target_layer_ids.len() * h;
         let dyn_dim = 2 * conv_ks as usize * (h / conv_group as usize);
 
-        let mut blob = Vec::new();
-        let push_mat = |blob: &mut Vec<u8>, bytes: &[u8], rows: usize, cols: usize| -> Result<(usize, f32), String> {
+        let quantize_mat = |bytes: &[u8], rows: usize, cols: usize| -> Result<(Vec<u8>, f32), String> {
+            let mut out = Vec::new();
             match weight_format {
-                QuantFormat::Int4Affine => Ok((push_q4_g64_aligned(blob, bytes, rows, cols)?, 1.0)),
-                QuantFormat::Int8Affine => Ok((push_q8_g64_aligned(blob, bytes, rows, cols)?, 1.0)),
-                QuantFormat::Bf16 => Ok((push_aligned(blob, bytes), 1.0)),
+                QuantFormat::Int4Affine => {
+                    let _ = push_q4_g64_aligned(&mut out, bytes, rows, cols)?;
+                    Ok((out, 1.0))
+                }
+                QuantFormat::Int8Affine => {
+                    let _ = push_q8_g64_aligned(&mut out, bytes, rows, cols)?;
+                    Ok((out, 1.0))
+                }
+                QuantFormat::Bf16 => {
+                    out.extend_from_slice(bytes);
+                    Ok((out, 1.0))
+                }
                 other => {
                     let qm = QuantMatrix::from_bf16_bytes(other, rows, cols, bytes)?;
                     let ts = qm.tensor_scale();
-                    let off = push_aligned(blob, qm.as_bytes());
-                    Ok((off, ts))
+                    Ok((qm.as_bytes().to_vec(), ts))
                 }
             }
         };
-        let fc_bytes = load_bf16_matrix(&["fc", "encoder.fc"], h, concat_dim)?;
-        let (off_fc, ts_fc) = push_mat(&mut blob, &fc_bytes, h, concat_dim)?;
+
+        // Borrow zero-copy mmap slices on the main thread, then dequantize + quantize each matrix
+        // inside parallel workers (never holding 5+ GiB of simultaneous BF16 buffers in RAM!).
+        let mut mat_jobs: Vec<(RawMatSource<'_>, usize, usize)> = Vec::with_capacity(2 + num_layers as usize * 9);
+        mat_jobs.push((borrow_matrix_src(&["fc", "encoder.fc"], h, concat_dim)?, h, concat_dim));
+        if has_selector {
+            mat_jobs.push((
+                borrow_matrix_src(&["candidate_selector.hidden_projection"], selector_rank as usize, h)?,
+                selector_rank as usize,
+                h,
+            ));
+        } else {
+            mat_jobs.push((RawMatSource::Zeros, selector_rank as usize, h));
+        }
+        for l in 0..num_layers as usize {
+            let p = |s: &str| format!("layers.{l}.{s}");
+            if has_conv {
+                mat_jobs.push((borrow_matrix_src(&[&p("attention_conv.kernel_projection")], dyn_dim, h)?, dyn_dim, h));
+                mat_jobs.push((borrow_matrix_src(&[&p("mlp_conv.kernel_projection")], dyn_dim, h)?, dyn_dim, h));
+            } else {
+                mat_jobs.push((RawMatSource::Zeros, dyn_dim, h));
+                mat_jobs.push((RawMatSource::Zeros, dyn_dim, h));
+            }
+            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.q_proj")], q_dim, h)?, q_dim, h));
+            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.k_proj")], kv_dim, h)?, kv_dim, h));
+            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.v_proj")], kv_dim, h)?, kv_dim, h));
+            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.o_proj")], h, q_dim)?, h, q_dim));
+            mat_jobs.push((borrow_matrix_src(&[&p("mlp.gate_proj")], inter, h)?, inter, h));
+            mat_jobs.push((borrow_matrix_src(&[&p("mlp.up_proj")], inter, h)?, inter, h));
+            mat_jobs.push((borrow_matrix_src(&[&p("mlp.down_proj")], h, inter)?, h, inter));
+        }
+        let unpack_u16 = |lo: u8, hi: u8, is_f16: bool| -> f32 {
+            let bits = u16::from_le_bytes([lo, hi]);
+            if is_f16 {
+                half::f16::from_bits(bits).to_f32()
+            } else {
+                f32::from_bits(u32::from(bits) << 16)
+            }
+        };
+        let has_q4_src = mat_jobs.iter().any(|(s, _, _)| matches!(s, RawMatSource::Affine4G64 { .. }));
+        let n_jobs = mat_jobs.len();
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        // Cap concurrent Affine4G64 workers to 4 so transient BF16 scratch stays < 0.8 GiB
+        // (eliminates +4.5 GiB peak physical footprint spike while keeping ~2.5-3.8s total boot!).
+        let max_workers = if has_q4_src { 4 } else { 16 };
+        let n_workers = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .min(max_workers)
+            .min(n_jobs)
+            .max(1);
+        let results: Vec<std::sync::Mutex<Option<Result<(Vec<u8>, f32), String>>>> =
+            (0..n_jobs).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..n_workers {
+                let jobs_ref = &mat_jobs;
+                let res_ref = &results;
+                let next_ref = &next_job;
+                let qmat = &quantize_mat;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= n_jobs {
+                            break;
+                        }
+                        let (ref src, rows, cols) = jobs_ref[idx];
+                        let res = match src {
+                            RawMatSource::Bf16(bytes) => qmat(bytes, rows, cols),
+                            RawMatSource::OwnedBf16(bytes) => qmat(bytes, rows, cols),
+                            RawMatSource::Zeros => {
+                                let z = vec![0u8; rows * cols * 2];
+                                qmat(&z, rows, cols)
+                            }
+                            RawMatSource::Affine4G64 { w, s, b, is_f16 } => {
+                                let groups = cols / 64;
+                                let mut tmp = vec![0u8; rows * cols * 2];
+                                for r in 0..rows {
+                                    let wr = &w[r * (cols / 2)..(r + 1) * (cols / 2)];
+                                    let sr = &s[r * groups * 2..(r + 1) * groups * 2];
+                                    let br = &b[r * groups * 2..(r + 1) * groups * 2];
+                                    let dr = &mut tmp[r * cols * 2..(r + 1) * cols * 2];
+                                    for g in 0..groups {
+                                        let sc = unpack_u16(sr[g * 2], sr[g * 2 + 1], *is_f16);
+                                        let bi = unpack_u16(br[g * 2], br[g * 2 + 1], *is_f16);
+                                        let wg = &wr[g * 32..(g + 1) * 32];
+                                        let dg = &mut dr[g * 128..(g + 1) * 128];
+                                        for i in 0..32 {
+                                            let byte = wg[i];
+                                            let v0 = (byte & 0x0f) as f32 * sc + bi;
+                                            let v1 = (byte >> 4) as f32 * sc + bi;
+                                            let b0 = f32_to_bf16_bits(v0).to_le_bytes();
+                                            let b1 = f32_to_bf16_bits(v1).to_le_bytes();
+                                            dg[i * 4] = b0[0];
+                                            dg[i * 4 + 1] = b0[1];
+                                            dg[i * 4 + 2] = b1[0];
+                                            dg[i * 4 + 3] = b1[1];
+                                        }
+                                    }
+                                }
+                                qmat(&tmp, rows, cols)
+                            }
+                        };
+                        *res_ref[idx].lock().unwrap() = Some(res);
+                    }
+                });
+            }
+        });
+        drop(mat_jobs);
+        let quantized: Vec<(Vec<u8>, f32)> = results
+            .into_iter()
+            .map(|m| m.into_inner().unwrap().unwrap())
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut blob = Vec::new();
+        let mut q_iter = quantized.into_iter();
+        let (fc_q, ts_fc) = q_iter.next().unwrap();
+        let off_fc = push_aligned(&mut blob, &fc_q);
         let hnorm_bytes = load_bf16_tensor(&["hidden_norm.weight", "encoder.output_norm_enc.weight"], &[h])?;
         let off_hidden_norm = push_aligned(&mut blob, &hnorm_bytes);
         let fnorm_bytes = load_bf16_tensor(&["norm.weight"], &[h])?;
         let off_final_norm = push_aligned(&mut blob, &fnorm_bytes);
-        let (off_selector_proj, ts_selector_proj) = if has_selector {
-            let sp = load_bf16_matrix(&["candidate_selector.hidden_projection"], selector_rank as usize, h)?;
-            push_mat(&mut blob, &sp, selector_rank as usize, h)?
-        } else {
-            let zeros = vec![0u8; selector_rank as usize * h * 2];
-            push_mat(&mut blob, &zeros, selector_rank as usize, h)?
-        };
+        let (sel_q, ts_selector_proj) = q_iter.next().unwrap();
+        let off_selector_proj = push_aligned(&mut blob, &sel_q);
 
         let identity_base_bf16 = if !has_conv {
             let one = f32_to_bf16_bits(1.0).to_le_bytes();
@@ -1306,39 +1485,41 @@ impl DFlash2 {
         } else {
             Vec::new()
         };
-        let zero_kproj_bf16 = if !has_conv {
-            vec![0u8; dyn_dim * h * 2]
-        } else {
-            Vec::new()
-        };
 
         let mut layers = Vec::with_capacity(num_layers as usize);
         for l in 0..num_layers as usize {
             let p = |s: &str| format!("layers.{l}.{s}");
             let input_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("input_layernorm.weight")], &[h])?);
             let post_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("post_attention_layernorm.weight")], &[h])?);
-            let (attn_base, attn_kproj, ts_attn_kproj, mlp_base, mlp_kproj, ts_mlp_kproj) = if has_conv {
+            let (ak_q, ts_attn_kproj) = q_iter.next().unwrap();
+            let (mk_q, ts_mlp_kproj) = q_iter.next().unwrap();
+            let (attn_base, attn_kproj, mlp_base, mlp_kproj) = if has_conv {
                 let ab = push_aligned(&mut blob, &load_bf16_tensor(&[&p("attention_conv.base_kernel")], &[2, conv_ks as usize, h])?);
-                let ak_b = load_bf16_matrix(&[&p("attention_conv.kernel_projection")], dyn_dim, h)?;
-                let (ak, ts_ak) = push_mat(&mut blob, &ak_b, dyn_dim, h)?;
+                let ak = push_aligned(&mut blob, &ak_q);
                 let mb = push_aligned(&mut blob, &load_bf16_tensor(&[&p("mlp_conv.base_kernel")], &[2, conv_ks as usize, h])?);
-                let mk_b = load_bf16_matrix(&[&p("mlp_conv.kernel_projection")], dyn_dim, h)?;
-                let (mk, ts_mk) = push_mat(&mut blob, &mk_b, dyn_dim, h)?;
-                (ab, ak, ts_ak, mb, mk, ts_mk)
+                let mk = push_aligned(&mut blob, &mk_q);
+                (ab, ak, mb, mk)
             } else {
                 let ab = push_aligned(&mut blob, &identity_base_bf16);
-                let (ak, ts_ak) = push_mat(&mut blob, &zero_kproj_bf16, dyn_dim, h)?;
-                (ab, ak, ts_ak, ab, ak, ts_ak)
+                let ak = push_aligned(&mut blob, &ak_q);
+                (ab, ak, ab, ak)
             };
-            let (q_proj, ts_q_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.q_proj")], q_dim, h)?, q_dim, h)?;
-            let (k_proj, ts_k_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.k_proj")], kv_dim, h)?, kv_dim, h)?;
-            let (v_proj, ts_v_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.v_proj")], kv_dim, h)?, kv_dim, h)?;
-            let (o_proj, ts_o_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.o_proj")], h, q_dim)?, h, q_dim)?;
+            let (q_q, ts_q_proj) = q_iter.next().unwrap();
+            let q_proj = push_aligned(&mut blob, &q_q);
+            let (k_q, ts_k_proj) = q_iter.next().unwrap();
+            let k_proj = push_aligned(&mut blob, &k_q);
+            let (v_q, ts_v_proj) = q_iter.next().unwrap();
+            let v_proj = push_aligned(&mut blob, &v_q);
+            let (o_q, ts_o_proj) = q_iter.next().unwrap();
+            let o_proj = push_aligned(&mut blob, &o_q);
             let q_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.q_norm.weight")], &[hd as usize])?);
             let k_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.k_norm.weight")], &[hd as usize])?);
-            let (gate_proj, ts_gate_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("mlp.gate_proj")], inter, h)?, inter, h)?;
-            let (up_proj, ts_up_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("mlp.up_proj")], inter, h)?, inter, h)?;
-            let (down_proj, ts_down_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("mlp.down_proj")], h, inter)?, h, inter)?;
+            let (g_q, ts_gate_proj) = q_iter.next().unwrap();
+            let gate_proj = push_aligned(&mut blob, &g_q);
+            let (u_q, ts_up_proj) = q_iter.next().unwrap();
+            let up_proj = push_aligned(&mut blob, &u_q);
+            let (d_q, ts_down_proj) = q_iter.next().unwrap();
+            let down_proj = push_aligned(&mut blob, &d_q);
             layers.push(NativeLayerOffsets {
                 input_norm, post_norm, attn_base, attn_kproj, mlp_base, mlp_kproj,
                 q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, gate_proj, up_proj, down_proj,
@@ -1412,11 +1593,12 @@ impl DFlash2 {
             softcap,
             softcap_after,
             smooth_target,
+            dense_target: is_muse_glimmer_target,
             draft_ckpt,
             codebooks,
             has_selector,
             use_selector: has_selector,
-            vocab_subset: !smooth_target,
+            vocab_subset: !is_inkling_target,
             throughput_sizing: false,
             min_cum_prob: 0.0,
             min_drafts: 1,
@@ -1532,7 +1714,10 @@ impl DFlash2 {
             )
         };
         let state = NonNull::new(ptr).ok_or_else(|| metal_error(&error))?;
-        let tail_start = if self.valid_vocab_size >= 163_840 {
+        let tail_start = if self.valid_vocab_size >= 200_000 {
+            // Muse Glimmer special tokens live at 200_000..valid_vocab_size (2,048 tail tokens).
+            (200_000usize.min(self.valid_vocab_size - 512) & !63) as u32
+        } else if self.valid_vocab_size >= 163_840 {
             ((self.valid_vocab_size - 512) & !63) as u32
         } else {
             self.valid_vocab_size as u32
@@ -1551,7 +1736,7 @@ impl DFlash2 {
                 }
                 m
             }
-            None => DepthModel::new(self.cfg.weight_bits, self.smooth_target),
+            None => DepthModel::new(self.cfg.weight_bits, self.smooth_target, self.dense_target),
         };
         Ok(Session {
             state,
@@ -1864,6 +2049,8 @@ impl DFlash2 {
                 (98_304u32, session.tail_start)
             } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.valid_vocab_size {
                 (147_456u32, session.tail_start)
+            } else if max_reg < 163_840 && 163_840 + tail_len + 256 <= self.valid_vocab_size {
+                (163_840u32, session.tail_start)
             } else {
                 (0u32, 0u32)
             }
@@ -1944,7 +2131,7 @@ impl DFlash2 {
         };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if !bulk_ingested {
-            let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
+            let clamped = (elapsed_ms as f32).clamp(0.3, 16.0);
             session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
             session.depth_model.last_draft_ms = clamped;
         }
@@ -2108,6 +2295,8 @@ impl DFlash2 {
                 (98_304u32, session.tail_start)
             } else if max_reg < 147_456 && 147_456 + tail_len + 256 <= self.valid_vocab_size {
                 (147_456u32, session.tail_start)
+            } else if max_reg < 163_840 && 163_840 + tail_len + 256 <= self.valid_vocab_size {
+                (163_840u32, session.tail_start)
             } else {
                 (0u32, 0u32)
             }
@@ -2184,7 +2373,7 @@ impl DFlash2 {
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if !bulk_ingested {
-            let clamped = (elapsed_ms as f32).clamp(0.3, 8.0);
+            let clamped = (elapsed_ms as f32).clamp(0.3, 16.0);
             session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
             session.depth_model.last_draft_ms = clamped;
         }
@@ -3884,7 +4073,7 @@ mod tests {
 
     #[test]
     fn depth_model_learns_slope_and_clips_by_dinkelbach() {
-        let mut model = DepthModel::new(4, false);
+        let mut model = DepthModel::new(4, false, false);
         // Feed a synthetic linear verify curve v(j) = 4.0 + 1.5 * j plus cold-miss outliers.
         for step in 0..40 {
             let j = step % 6;

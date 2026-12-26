@@ -359,6 +359,40 @@ pub(crate) struct OpsTreeKvParams {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsQkRopeKvParams {
+    pub count: u32,
+    pub nq: u32,
+    pub nk: u32,
+    pub head_dim: u32,
+    pub base_pos: u32,
+    pub kv_cap: u32,
+    pub sliding: u32,
+    pub kv_int8: u32,
+    pub q_norm_mode: u32,
+    pub k_norm_mode: u32,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub q_scale: f32,
+    pub k_scale: f32,
+    pub k_clip_thresh: f32,
+    pub v_norm_eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsPostPreNormXhParams {
+    pub count: u32,
+    pub dim: u32,
+    pub flags: u32,
+    pub tap_stride: u32,
+    pub tap_offset: u32,
+    pub post_eps: f32,
+    pub pre_eps: f32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) union OpsParamsUnion {
     pub norm: OpsNormParams,
@@ -376,6 +410,8 @@ pub(crate) union OpsParamsUnion {
     pub batch_head: OpsBatchHeadParams,
     pub dspark: OpsDsparkStepParams,
     pub tree_kv: OpsTreeKvParams,
+    pub qk_rope_kv: OpsQkRopeKvParams,
+    pub post_pre: OpsPostPreNormXhParams,
 }
 
 #[repr(C)]
@@ -424,11 +460,16 @@ const OP_DSPARK_STEP: u32 = 29;
 const OP_TREE_ACCEPT_KV: u32 = 30;
 const OP_CONV_HIST_RESTORE_BATCH: u32 = 31;
 const OP_TREE_ACCEPT_KV_BATCH: u32 = 32;
+const OP_QK_ROPE_KV_WRITE: u32 = 33;
+const OP_POST_PRE_NORM_XH: u32 = 34;
+const OP_SWIGLU_TO_XH: u32 = 35;
+const OP_AFFINE4_SWIGLU: u32 = 36;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
     fn emlx_ops_buf_contents(buf: *mut c_void) -> *mut c_void;
     fn emlx_ops_buf_gpu_address(buf: *mut c_void) -> u64;
+    fn emlx_ops_has_native_nax(handle: *mut c_void) -> bool;
     fn emlx_ops_buf_zero(handle: *mut c_void, buf: *mut c_void, bytes: usize);
     fn emlx_ops_buf_zero_many(
         handle: *mut c_void,
@@ -469,6 +510,10 @@ impl OpsTape {
 
     pub fn is_empty(&self) -> bool {
         self.cmds.is_empty()
+    }
+
+    pub fn has_native_nax(gpu: &Linear) -> bool {
+        unsafe { emlx_ops_has_native_nax(gpu.handle_ptr()) }
     }
 
     fn blank(op: u32) -> OpsCmd {
@@ -1001,17 +1046,31 @@ impl OpsTape {
         count: usize,
         use_nax: bool,
     ) {
+        self.project_multi_prepped(items, x_f32, x_h, x_sum, count, use_nax, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_multi_prepped(
+        &mut self,
+        items: &[(NativeProjection, OpsBuf)],
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        count: usize,
+        use_nax: bool,
+        xh_prepped: bool,
+    ) {
         if items.is_empty() {
             return;
         }
         if items.len() == 1 {
-            self.project(items[0].0, x_f32, x_h, x_sum, items[0].1, count, use_nax);
+            self.project_with_prepped_xh(items[0].0, x_f32, x_h, x_sum, items[0].1, count, use_nax, xh_prepped);
             return;
         }
         for chunk in items.chunks(6) {
             let start = self.extra_projs.len();
             let mut c = Self::blank(OP_PROJECT_MULTI);
-            c.flags = u32::from(use_nax);
+            c.flags = u32::from(use_nax) | (u32::from(xh_prepped) << 5);
             c.count = count as u32;
             c.aux_u32 = ((start as u32) << 8) | (chunk.len() as u32);
             c.b[0] = x_f32;
@@ -1422,6 +1481,32 @@ impl OpsTape {
         tree_meta: Option<OpsBuf>,
         params: OpsAttnParams,
     ) {
+        self.attn_flash_tree_with_xh_xsum(
+            q_buf, k_cache, v_cache, k_scales, v_scales, rel_q, rel_proj, sinks, gate,
+            out, out_h, None, part_ml, part_o, tree_meta, params,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_flash_tree_with_xh_xsum(
+        &mut self,
+        q_buf: OpsBuf,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        k_scales: Option<OpsBuf>,
+        v_scales: Option<OpsBuf>,
+        rel_q: Option<OpsBuf>,
+        rel_proj: Option<OpsBuf>,
+        sinks: Option<OpsBuf>,
+        gate: Option<OpsBuf>,
+        out: OpsBuf,
+        out_h: Option<OpsBuf>,
+        out_xsum: Option<OpsBuf>,
+        part_ml: Option<OpsBuf>,
+        part_o: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        params: OpsAttnParams,
+    ) {
         let mut c = Self::blank(OP_ATTN_FLASH);
         c.b[0] = q_buf;
         c.b[1] = k_cache;
@@ -1435,7 +1520,7 @@ impl OpsTape {
         c.b[9] = out;
         c.b[10] = part_ml.unwrap_or(OpsBuf::NULL);
         c.b[11] = part_o.unwrap_or(OpsBuf::NULL);
-        if tree_meta.is_some() || out_h.is_some() {
+        if tree_meta.is_some() || out_h.is_some() || out_xsum.is_some() {
             c.bytes = self.extra_bufs.len() as u64;
             if tree_meta.is_some() {
                 c.flags |= 1;
@@ -1443,8 +1528,12 @@ impl OpsTape {
             if out_h.is_some() {
                 c.flags |= 2;
             }
+            if out_xsum.is_some() {
+                c.flags |= 4;
+            }
             self.extra_bufs.push(tree_meta.unwrap_or(OpsBuf::NULL));
             self.extra_bufs.push(out_h.unwrap_or(OpsBuf::NULL));
+            self.extra_bufs.push(out_xsum.unwrap_or(OpsBuf::NULL));
         }
         c.p = OpsParamsUnion { attn: params };
         self.cmds.push(c);
@@ -1631,12 +1720,36 @@ impl OpsTape {
         unpadded_vocab: usize,
         softcap: f32,
     ) {
+        self.lm_head_greedy_prepped(
+            proj, x_f32, None, None, win_ids, win_vals, logits_fallback, vocab, unpadded_vocab, softcap,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_greedy_prepped(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        x_h: Option<OpsBuf>,
+        x_sum: Option<OpsBuf>,
+        win_ids: OpsBuf,
+        win_vals: OpsBuf,
+        logits_fallback: OpsBuf,
+        vocab: usize,
+        unpadded_vocab: usize,
+        softcap: f32,
+    ) {
         let mut c = Self::blank(OP_LM_HEAD_GREEDY);
         c.proj = proj;
         c.b[0] = x_f32;
         c.b[1] = win_ids;
         c.b[2] = win_vals;
         c.b[3] = logits_fallback;
+        if let (Some(xh), Some(xs)) = (x_h, x_sum) {
+            c.flags = 1;
+            c.b[4] = xh;
+            c.b[5] = xs;
+        }
         c.p = OpsParamsUnion {
             logit: OpsLogitParams {
                 vocab: vocab as u32,
@@ -1894,7 +2007,34 @@ impl OpsTape {
         softcap: f32,
         n_tiles_stride: usize,
     ) {
+        self.lm_head_batch_prepped(
+            proj, x_f32, x_h, x_sum, false, win_ids, win_vals, logits_f16, logits_fallback,
+            count, cols, vocab, unpadded_vocab, write_f16, softcap, n_tiles_stride,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_batch_prepped(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        xh_prepped: bool,
+        win_ids: Option<OpsBuf>,
+        win_vals: Option<OpsBuf>,
+        logits_f16: Option<OpsBuf>,
+        logits_fallback: OpsBuf,
+        count: usize,
+        cols: usize,
+        vocab: usize,
+        unpadded_vocab: usize,
+        write_f16: bool,
+        softcap: f32,
+        n_tiles_stride: usize,
+    ) {
         let mut c = Self::blank(OP_LM_HEAD_BATCH);
+        c.flags = u32::from(xh_prepped);
         c.proj = proj;
         c.b[0] = x_f32;
         c.b[1] = x_h;
@@ -1915,6 +2055,125 @@ impl OpsTape {
                 pad0: 0,
             },
         };
+        self.cmds.push(c);
+    }
+
+    /// Single-launch fused Q-norm+RoPE + K-norm+RoPE + FP16/INT8 KV write (tree-depth-aware).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_rope_kv_write(
+        &mut self,
+        q_buf: OpsBuf,
+        k_in: OpsBuf,
+        v_in: OpsBuf,
+        q_gamma: Option<OpsBuf>,
+        k_gamma: Option<OpsBuf>,
+        k_cache: OpsBuf,
+        v_cache: OpsBuf,
+        k_scales: Option<OpsBuf>,
+        v_scales: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        params: OpsQkRopeKvParams,
+    ) {
+        let mut c = Self::blank(OP_QK_ROPE_KV_WRITE);
+        c.b[0] = q_buf;
+        c.b[1] = k_in;
+        c.b[2] = v_in;
+        c.b[3] = q_gamma.unwrap_or(OpsBuf::NULL);
+        c.b[4] = k_gamma.unwrap_or(OpsBuf::NULL);
+        c.b[5] = k_cache;
+        c.b[6] = v_cache;
+        c.b[7] = k_scales.unwrap_or(OpsBuf::NULL);
+        c.b[8] = v_scales.unwrap_or(OpsBuf::NULL);
+        c.b[9] = tree_meta.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion { qk_rope_kv: params };
+        self.cmds.push(c);
+    }
+
+    /// Single-launch fused boundary: optional post-RMSNorm -> optional residual add ->
+    /// optional interleaved tap capture -> optional pre-RMSNorm -> direct `x_h` + `x_sum` + optional `x_norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_pre_norm_xh(
+        &mut self,
+        sub_in: Option<OpsBuf>,
+        x_cur: OpsBuf,
+        post_gamma: Option<OpsBuf>,
+        pre_gamma: Option<OpsBuf>,
+        x_h: Option<OpsBuf>,
+        x_sum: Option<OpsBuf>,
+        x_norm: Option<OpsBuf>,
+        tap_dst: Option<OpsBuf>,
+        params: OpsPostPreNormXhParams,
+    ) {
+        let mut c = Self::blank(OP_POST_PRE_NORM_XH);
+        c.b[0] = sub_in.unwrap_or(OpsBuf::NULL);
+        c.b[1] = x_cur;
+        c.b[2] = post_gamma.unwrap_or(OpsBuf::NULL);
+        c.b[3] = pre_gamma.unwrap_or(OpsBuf::NULL);
+        c.b[4] = x_h.unwrap_or(OpsBuf::NULL);
+        c.b[5] = x_sum.unwrap_or(OpsBuf::NULL);
+        c.b[6] = x_norm.unwrap_or(OpsBuf::NULL);
+        c.b[7] = tap_dst.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion { post_pre: params };
+        self.cmds.push(c);
+    }
+
+    /// Fused `silu(gate) * up` -> direct `out_h` + optional `out_xsum` + optional `out_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_to_xh(
+        &mut self,
+        gate: OpsBuf,
+        up: OpsBuf,
+        out_h: OpsBuf,
+        out_xsum: Option<OpsBuf>,
+        out_f32: Option<OpsBuf>,
+        count: usize,
+        dim: usize,
+    ) {
+        let mut c = Self::blank(OP_SWIGLU_TO_XH);
+        c.count = count as u32;
+        c.aux_u32 = dim as u32;
+        c.flags = u32::from(out_f32.is_some()) | (u32::from(out_xsum.is_some()) << 1);
+        c.b[0] = gate;
+        c.b[1] = up;
+        c.b[2] = out_h;
+        c.b[3] = out_xsum.unwrap_or(OpsBuf::NULL);
+        c.b[4] = out_f32.unwrap_or(OpsBuf::NULL);
+        self.cmds.push(c);
+    }
+
+    /// Fused Gate + Up + SwiGLU -> direct `out_h` (1 NAX launch on Metal 4.1 4-bit, automatic
+    /// seamless fallback on Metal 3.2 or non-4-bit checkpoints!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn affine4_swiglu(
+        &mut self,
+        gate_proj: NativeProjection,
+        up_proj: NativeProjection,
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        out_h: OpsBuf,
+        out_f32: Option<OpsBuf>,
+        gate_tmp: Option<OpsBuf>,
+        up_tmp: Option<OpsBuf>,
+        out_xsum: Option<OpsBuf>,
+        count: usize,
+        use_nax: bool,
+    ) {
+        let start = self.extra_projs.len();
+        self.extra_projs.push(gate_proj);
+        self.extra_projs.push(up_proj);
+        let mut c = Self::blank(OP_AFFINE4_SWIGLU);
+        c.count = count as u32;
+        c.aux_u32 = start as u32;
+        c.flags = u32::from(use_nax) | (u32::from(out_f32.is_some()) << 2);
+        c.b[0] = x_f32;
+        c.b[1] = x_h;
+        c.b[2] = x_sum;
+        c.b[3] = out_h;
+        c.b[4] = out_f32.unwrap_or(OpsBuf::NULL);
+        c.b[5] = gate_tmp.unwrap_or(OpsBuf::NULL);
+        c.b[6] = up_tmp.unwrap_or(OpsBuf::NULL);
+        c.b[7] = out_xsum.unwrap_or(OpsBuf::NULL);
         self.cmds.push(c);
     }
 
