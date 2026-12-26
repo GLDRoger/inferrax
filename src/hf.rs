@@ -35,6 +35,7 @@ const USER_AGENT: &str = concat!("inferrax/", env!("CARGO_PKG_VERSION"));
 const IO_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const MAX_RETRIES: usize = 3;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const LFS_FALLBACK_THRESHOLD: u64 = 10 * 1024 * 1024;
 
 // ============================================================================
@@ -1067,10 +1068,16 @@ fn download_repo_file(
     }
     let (mut file, mut downloaded, total_size) = match resp.status {
         206 => {
-            if let Some((Some(start), _)) = parse_content_range(resp.header("content-range")) {
-                if start != existing {
+            match parse_content_range(resp.header("content-range")) {
+                Some((Some(start), _)) if start == existing => {}
+                Some((Some(start), _)) => {
                     return Err(format!(
                         "server returned unexpected Content-Range start {start} (expected {existing}) for {rfilename}"
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "server returned 206 Partial Content with missing or invalid Content-Range header for {rfilename}"
                     ));
                 }
             }
@@ -2411,33 +2418,9 @@ impl HttpClient {
         token: Option<&str>,
         extra_headers: &[(String, String)],
     ) -> Result<StreamResponse, String> {
-        let mut cur = ParsedUrl::parse(raw_url)?;
-        let mut send_auth = token.is_some();
-        for _ in 0..=MAX_REDIRECTS {
-            let mut headers: Vec<(String, String)> = extra_headers
-                .iter()
-                .filter(|(k, _)| send_auth || !k.eq_ignore_ascii_case("authorization"))
-                .cloned()
-                .collect();
-            if send_auth {
-                if let Some(t) = token {
-                    headers.push(("Authorization".into(), format!("Bearer {t}")));
-                }
-            }
-            let resp = self.send_once("GET", &cur, &headers, None)?;
-            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
-                if let Some(loc) = resp.header("location") {
-                    let next = cur.resolve_location(loc)?;
-                    if !cur.same_origin(&next) {
-                        send_auth = false;
-                    }
-                    cur = next;
-                    continue;
-                }
-            }
-            return Ok(resp);
-        }
-        Err(format!("too many redirects fetching {raw_url}"))
+        follow_get_redirects(raw_url, token, extra_headers, |url, headers| {
+            self.send_once("GET", url, headers, None)
+        })
     }
 
     fn get_json(&self, raw_url: &str, token: Option<&str>) -> Result<Value, String> {
@@ -2515,7 +2498,7 @@ impl HttpClient {
                 .filter(|(k, _)| send_auth || !k.eq_ignore_ascii_case("authorization"))
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
-            if send_auth {
+            if send_auth && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
                 if let Some(t) = token {
                     headers.push(("Authorization".into(), format!("Bearer {t}")));
                 }
@@ -2666,8 +2649,47 @@ impl HttpClient {
     }
 }
 
+fn follow_get_redirects<F>(
+    raw_url: &str,
+    token: Option<&str>,
+    extra_headers: &[(String, String)],
+    mut send: F,
+) -> Result<StreamResponse, String>
+where
+    F: FnMut(&ParsedUrl, &[(String, String)]) -> Result<StreamResponse, String>,
+{
+    let mut cur = ParsedUrl::parse(raw_url)?;
+    let mut send_auth = true;
+    for _ in 0..=MAX_REDIRECTS {
+        let mut headers: Vec<(String, String)> = extra_headers
+            .iter()
+            .filter(|(k, _)| send_auth || !k.eq_ignore_ascii_case("authorization"))
+            .cloned()
+            .collect();
+        if send_auth && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+            if let Some(t) = token {
+                headers.push(("Authorization".into(), format!("Bearer {t}")));
+            }
+        }
+        let resp = send(&cur, &headers)?;
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp.header("location") {
+                let next = cur.resolve_location(loc)?;
+                if !cur.same_origin(&next) {
+                    send_auth = false;
+                }
+                cur = next;
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err(format!("too many redirects fetching {raw_url}"))
+}
+
 fn read_response_head(stream: HttpStream, no_body: bool) -> Result<StreamResponse, String> {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
+    let mut interim_count = 0usize;
     let (status, headers) = loop {
         let mut status_line = String::new();
         let n = reader
@@ -2699,8 +2721,14 @@ fn read_response_head(stream: HttpStream, no_body: bool) -> Result<StreamRespons
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
             }
         }
-        // RFC 9110 §15.2: skip 1xx interim responses (e.g. `100 Continue`, `103 Early Hints`).
+        // RFC 9110 §15.2: skip bounded 1xx interim responses (e.g. `100 Continue`, `103 Early Hints`).
         if (100..200).contains(&status) && status != 101 {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(format!(
+                    "too many 1xx interim HTTP responses (exceeded {MAX_INTERIM_RESPONSES})"
+                ));
+            }
             continue;
         }
         break (status, headers);
@@ -2991,5 +3019,44 @@ mod tests {
         assert!(validate_rel_subpath("/abs/path").is_err());
         assert!(validate_rel_subpath("dir/").is_err());
         assert!(validate_rel_subpath("draft/config.json").is_ok());
+    }
+
+    #[test]
+    fn get_redirects_preserve_extra_auth_initially_and_strip_cross_origin() {
+        let mut seen: Vec<(String, Option<String>)> = Vec::new();
+        let extra = vec![("Authorization".to_owned(), "Bearer custom".to_owned())];
+        let resp = follow_get_redirects("https://hub.example/a", None, &extra, |url, hdrs| {
+            let auth = hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.clone());
+            seen.push((url.host.clone(), auth));
+            if url.host == "hub.example" {
+                let mut h = BTreeMap::new();
+                h.insert("location".into(), "https://cdn.other/b".into());
+                Ok(StreamResponse {
+                    status: 302,
+                    headers: h,
+                    content_length: None,
+                    body: BodyReader::Empty,
+                })
+            } else {
+                Ok(StreamResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    content_length: Some(0),
+                    body: BodyReader::Empty,
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            seen,
+            vec![
+                ("hub.example".into(), Some("Bearer custom".into())),
+                ("cdn.other".into(), None),
+            ]
+        );
     }
 }

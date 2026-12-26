@@ -2157,6 +2157,8 @@ fn hf_retries_429_skips_100_continue_validates_resume_range_and_multipart_comple
     struct EdgeState {
         api_hits: usize,
         bad_range_mode: bool,
+        missing_range_206_mode: bool,
+        excessive_1xx_mode: bool,
         truncated_mp_mode: bool,
         completion_auth: Option<String>,
         put_received_100: bool,
@@ -2261,8 +2263,24 @@ fn hf_retries_429_skips_100_continue_validates_resume_range_and_multipart_comple
                             &[],
                         );
                     } else if method == "GET" && path == "/blob" {
-                        let bad_range = st_c.lock().unwrap().bad_range_mode;
+                        let (bad_range, missing_range_206, excessive_1xx) = {
+                            let st = st_c.lock().unwrap();
+                            (st.bad_range_mode, st.missing_range_206_mode, st.excessive_1xx_mode)
+                        };
+                        if excessive_1xx {
+                            for _ in 0..10 {
+                                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                            }
+                            let _ = stream.flush();
+                            send(&mut stream, 200, "OK", &[], &payload_c);
+                            continue;
+                        }
                         if let Some(range) = hdrs.get("range") {
+                            if missing_range_206 {
+                                // Misbehaving server sends 206 with no Content-Range header!
+                                send(&mut stream, 206, "Partial Content", &[], &payload_c);
+                                continue;
+                            }
                             if bad_range {
                                 // Misbehaving server ignores requested start and sends bytes 0-..
                                 send(
@@ -2394,6 +2412,49 @@ fn hf_retries_429_skips_100_continue_validates_resume_range_and_multipart_comple
     };
     let bad_err = resolve_model_spec("org/bad-range", &opts2).unwrap_err();
     assert!(bad_err.contains("Content-Range start"), "err={bad_err}");
+
+    // 3b2. 206 Partial Content with missing Content-Range header must fail, not corrupt `.incomplete`.
+    {
+        let mut st = state.lock().unwrap();
+        st.bad_range_mode = false;
+        st.missing_range_206_mode = true;
+    }
+    let dl_cache_missing = tmp.path().join("dl-cache-missing-cr");
+    let blobs_missing = repo_cache_dir(&dl_cache_missing, "org/missing-cr").join("blobs");
+    fs::create_dir_all(&blobs_missing).unwrap();
+    fs::write(blobs_missing.join(format!("{payload_sha}.incomplete")), &payload[..10]).unwrap();
+    let opts_missing = HfOptions {
+        endpoint: Some(format!("http://{addr}")),
+        cache_dir: Some(dl_cache_missing),
+        token: Some("tok".into()),
+        offline: false,
+        preferred_quant: None,
+        show_progress: false,
+    };
+    let missing_err = resolve_model_spec("org/missing-cr", &opts_missing).unwrap_err();
+    assert!(
+        missing_err.contains("missing or invalid Content-Range"),
+        "err={missing_err}"
+    );
+
+    // 3b3. Excessive 1xx interim responses (> 8) must fail cleanly rather than hanging forever.
+    {
+        let mut st = state.lock().unwrap();
+        st.missing_range_206_mode = false;
+        st.excessive_1xx_mode = true;
+    }
+    let dl_cache_1xx = tmp.path().join("dl-cache-1xx");
+    let opts_1xx = HfOptions {
+        endpoint: Some(format!("http://{addr}")),
+        cache_dir: Some(dl_cache_1xx),
+        token: Some("tok".into()),
+        offline: false,
+        preferred_quant: None,
+        show_progress: false,
+    };
+    let err_1xx = resolve_model_spec("org/too-many-1xx", &opts_1xx).unwrap_err();
+    assert!(err_1xx.contains("too many 1xx interim"), "err={err_1xx}");
+    state.lock().unwrap().excessive_1xx_mode = false;
 
     // 3c. Truncated multipart part list must fail cleanly instead of completing partial upload!
     let up_dir = tmp.path().join("up-mp");
