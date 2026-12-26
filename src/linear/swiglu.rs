@@ -83,7 +83,7 @@ mod tests {
     use safetensors::Dtype;
 
     fn dense(n: usize, bytes: &[u8]) -> Matrix<'_> {
-        Matrix { width: n, rows: n, dtype: Dtype::F32, packed: None, data: bytes, affine: None, quant: None, native_quant: None }
+        Matrix { width: n, rows: n, dtype: Dtype::F32, packed: None, data: bytes, affine: None, quant: None, native_quant: None, fractional_q4: None }
     }
 
     #[test]
@@ -92,7 +92,7 @@ mod tests {
         let scales = 0.25f32.to_le_bytes().repeat(8);
         let biases = (-0.5f32).to_le_bytes().repeat(8);
         let affine = Some(Affine { bits: 4, group: 8, dtype: Dtype::F32, scales: &scales, biases: &biases });
-        let m = Matrix { width: 8, rows: 8, dtype: Dtype::U32, packed: None, data: &[0x33; 32], affine, quant: None, native_quant: None };
+        let m = Matrix { width: 8, rows: 8, dtype: Dtype::U32, packed: None, data: &[0x33; 32], affine, quant: None, native_quant: None, fractional_q4: None };
         let packed = gpu.pack(m.width, m.data, affine, 4096).unwrap();
         let direct = Matrix { packed: Some(&packed), ..m };
         let xs: &[&[f32]] = &[&[1.; 8], &[-1.; 8], &[0.25; 8]];
@@ -119,7 +119,7 @@ mod tests {
         let buffers: Vec<_> = codes.iter().map(|w| gpu.pack(width, w, affine, n).unwrap()).collect();
         let matrix = |i: usize, down| Matrix {
             width: if down { hidden } else { width }, rows: if down { width } else { hidden },
-            dtype: Dtype::U32, packed: Some(&buffers[i]), data: &codes[i], affine, quant: None, native_quant: None,
+            dtype: Dtype::U32, packed: Some(&buffers[i]), data: &codes[i], affine, quant: None, native_quant: None, fractional_q4: None,
         };
         let inputs: Vec<Vec<_>> = (0..8).map(|i| (0..width)
             .map(|j| ((j * 33 + i * 7) as f32 * 0.013).sin()).collect()).collect();
@@ -170,7 +170,7 @@ mod tests {
             let start = (i * width + i) * 4;
             bytes[start..start + 4].copy_from_slice(&0.75f32.to_le_bytes());
         }
-        let gate = Matrix { width, rows: hidden, dtype: Dtype::F32, packed: None, data: &bytes, affine: None, quant: None, native_quant: None };
+        let gate = Matrix { width, rows: hidden, dtype: Dtype::F32, packed: None, data: &bytes, affine: None, quant: None, native_quant: None, fractional_q4: None };
         let down = Matrix { width: hidden, rows: width, ..gate };
         let weights = [gate, gate, down];
         let rows: Vec<_> = (0..8).map(|p| vec![(p as f32 - 3.5) * 0.41; width]).collect();

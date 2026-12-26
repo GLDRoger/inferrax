@@ -186,7 +186,7 @@ typedef struct {
     uint32_t vocab, tiles, k, prefix, tail_start;
 } DFlashTopKShape;
 
-enum { DFlashChunk = 8, DFlashTopKTiles = 256 };
+enum { DFlashChunk = 16, DFlashTopKTiles = 256 };
 
 static inline bool dflash_uses_quant_engine(DFlash2Config c) {
     return c.weight_format != QuantFmtBf16 &&
@@ -424,6 +424,18 @@ static void encode_dflash_gemm_ex(EmlxLinear *linear, EmlxDFlash2 *df, id<MTLCom
                             allow_work ? df->work_priv : nil,
                             0,
                             allow_work ? df->work_bytes : 0, 0u);
+        return;
+    }
+    if (inputs > 8u) {
+        size_t x_el = x_f16 ? sizeof(_Float16) : sizeof(float);
+        for (uint32_t done = 0u; done < inputs; done += 8u) {
+            uint32_t chunk = MIN(8u, inputs - done);
+            encode_dflash_gemm_ex(linear, df, encoder, x_f16,
+                                  x_buf, x_off + (size_t)done * cols * x_el,
+                                  w_buf, w_off, tensor_scale,
+                                  y_buf, y_off + (size_t)done * rows * sizeof(float),
+                                  cols, rows, chunk, allow_work);
+        }
         return;
     }
     uint32_t weight_bits = c.weight_bits;
@@ -669,6 +681,20 @@ static void encode_dflash_swiglu(EmlxLinear *linear, EmlxDFlash2 *df, id<MTLComp
         [encoder setBuffer:df->scratch offset:df->s_invalid atIndex:3];
         [encoder dispatchThreads:MTLSizeMake(total, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, total), 1, 1)];
+        return;
+    }
+    if (inputs > 8u) {
+        uint32_t weight_bits = c.weight_bits;
+        size_t x_el = (weight_bits == 4u || weight_bits == 8u) ? sizeof(_Float16) : sizeof(float);
+        size_t y_el = (weight_bits == 4u || weight_bits == 8u) ? sizeof(_Float16) : sizeof(float);
+        for (uint32_t done = 0u; done < inputs; done += 8u) {
+            uint32_t chunk = MIN(8u, inputs - done);
+            encode_dflash_swiglu(linear, df, encoder,
+                                 x_buf, x_off + (size_t)done * cols * x_el,
+                                 w_buf, wg_off, ts_g, wu_off, ts_u,
+                                 y_buf, y_off + (size_t)done * rows * y_el,
+                                 cols, rows, chunk);
+        }
         return;
     }
     uint32_t weight_bits = c.weight_bits;

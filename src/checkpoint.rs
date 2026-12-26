@@ -32,9 +32,18 @@ struct Entry {
     rax_quant: Option<crate::rax::RaxQuantMeta>,
     affine: OnceCell<Box<AffineLayout>>,
     native_quant: OnceCell<Box<NativeQuantLayout>>,
+    fractional_q4: OnceCell<Box<FractionalQ4Layout>>,
     packed: OnceCell<Packed>,
     quant_meta: OnceCell<(QuantFormat, f32)>,
     decoded: OnceCell<Box<[f32]>>,
+}
+
+struct FractionalQ4Layout {
+    cols: usize,
+    group: usize,
+    dtype: Dtype,
+    scales: (usize, Range<usize>),
+    offsets: (usize, Range<usize>),
 }
 
 struct NativeQuantLayout {
@@ -151,11 +160,20 @@ pub(crate) struct NativeQuant<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct FractionalQ4<'a> {
+    pub group: usize,
+    pub dtype: Dtype,
+    pub scales: &'a [u8],
+    pub offsets: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Matrix<'a> {
     pub rows: usize,
     pub packed: Option<&'a Packed>,
     pub quant: Option<(QuantFormat, f32)>,
     pub native_quant: Option<NativeQuant<'a>>,
+    pub fractional_q4: Option<FractionalQ4<'a>>,
     pub width: usize,
     pub dtype: Dtype,
     pub data: &'a [u8],
@@ -255,6 +273,7 @@ impl Checkpoint {
                     dtype: tensor.dtype(), shape: tensor.shape().to_vec(), rax_quant: None,
                     packed: OnceCell::new(),
                     quant_meta: OnceCell::new(), native_quant: OnceCell::new(),
+                    fractional_q4: OnceCell::new(),
                     affine: OnceCell::new(), decoded: OnceCell::new(),
                 };
                 let idx = entries.len();
@@ -341,6 +360,7 @@ impl Checkpoint {
                 rax_quant: e.rax_quant,
                 affine: OnceCell::new(),
                 native_quant: OnceCell::new(),
+                fractional_q4: OnceCell::new(),
                 packed: OnceCell::new(),
                 quant_meta: OnceCell::new(),
                 decoded: OnceCell::new(),
@@ -671,6 +691,10 @@ impl Checkpoint {
         self.entry_index.contains_key(name)
     }
 
+    pub(crate) fn has_matrix(&self, base: &str) -> bool {
+        self.has(&format!("{base}.weight")) || self.has(&format!("{base}.weight_packed"))
+    }
+
     pub(crate) fn prism(&self) -> Option<&Prism> {
         self.prism.as_ref()
     }
@@ -681,6 +705,11 @@ impl Checkpoint {
 
     pub(crate) fn entry_id(&self, name: &str) -> Option<usize> {
         self.entry_index.get(name).copied()
+    }
+
+    pub(crate) fn matrix_entry_id(&self, base: &str) -> Option<usize> {
+        self.entry_id(&format!("{base}.weight"))
+            .or_else(|| self.entry_id(&format!("{base}.weight_packed")))
     }
 
     fn entry(&self, name: &str) -> Result<&Entry, String> {
@@ -878,6 +907,7 @@ impl Checkpoint {
             packed: None,
             quant: None,
             native_quant: None,
+            fractional_q4: None,
         };
         if let Some(rq) = t.rax_quant {
             matrix.rows = rq.rows;
@@ -888,8 +918,21 @@ impl Checkpoint {
         if matches!(t.dtype, Dtype::F16 | Dtype::BF16 | Dtype::F32) {
             return Ok(matrix);
         }
+        if t.dtype == Dtype::U8 {
+            // Meta fractional_q4 packed INT4 (`weight_packed` U8 + `weight_scale` + `weight_offset`).
+            if let Some(fq) = self.try_fractional_q4_layout(base, t, cols)? {
+                matrix.width = fq.cols;
+                matrix.fractional_q4 = Some(FractionalQ4 {
+                    group: fq.group,
+                    dtype: fq.dtype,
+                    scales: part(fq.scales.0, &fq.scales.1),
+                    offsets: part(fq.offsets.0, &fq.offsets.1),
+                });
+                return Ok(matrix);
+            }
+        }
         if matches!(t.dtype, Dtype::U32 | Dtype::U8) {
-            // Check for native on-disk NVFP4 / MXFP4 / MXFP8 SafeTensors checkpoints first.
+            // Check for native on-disk NVFP4 (MLX or NVIDIA ModelOpt) / MXFP4 / MXFP8 checkpoints.
             if let Some(nq) = self.try_native_quant_layout(base, t, cols)? {
                 matrix.width = nq.cols;
                 let scale = expert
@@ -944,6 +987,57 @@ impl Checkpoint {
         (defaults, spec)
     }
 
+    fn try_fractional_q4_layout<'a>(
+        &'a self,
+        base: &str,
+        t: &'a Entry,
+        raw_cols: usize,
+    ) -> Result<Option<&'a FractionalQ4Layout>, String> {
+        if let Some(existing) = t.fractional_q4.get() {
+            return Ok(Some(existing));
+        }
+        if t.dtype != Dtype::U8 {
+            return Ok(None);
+        }
+        let sname = format!("{base}.weight_scale");
+        let oname = format!("{base}.weight_offset");
+        let (Some(&sid), Some(&oid)) = (self.entry_index.get(&sname), self.entry_index.get(&oname)) else {
+            return Ok(None);
+        };
+        let scales = &self.entries[sid];
+        let offsets = &self.entries[oid];
+        let cols = raw_cols.checked_mul(2).ok_or_else(|| format!("{base}: fractional_q4 cols overflow"))?;
+        if scales.shape != offsets.shape
+            || scales.shape.len() != t.shape.len()
+            || scales.shape[..scales.shape.len() - 1] != t.shape[..t.shape.len() - 1]
+            || scales.dtype != offsets.dtype
+            || !matches!(scales.dtype, Dtype::F16 | Dtype::BF16 | Dtype::F32)
+        {
+            return Err(format!(
+                "invalid fractional_q4 scales/offsets for {base}: {:?} ({:?}) vs {:?} ({:?})",
+                scales.shape, scales.dtype, offsets.shape, offsets.dtype
+            ));
+        }
+        let n_groups = *scales.shape.last().unwrap_or(&0);
+        if n_groups == 0 || !cols.is_multiple_of(n_groups) {
+            return Err(format!(
+                "invalid fractional_q4 group count {n_groups} for {base} with cols={cols}"
+            ));
+        }
+        let group = cols / n_groups;
+        if group == 0 || !group.is_multiple_of(2) {
+            return Err(format!("invalid fractional_q4 group size {group} for {base}"));
+        }
+        let layout = FractionalQ4Layout {
+            cols,
+            group,
+            dtype: scales.dtype,
+            scales: (scales.shard, scales.range.clone()),
+            offsets: (offsets.shard, offsets.range.clone()),
+        };
+        Ok(Some(t.fractional_q4.get_or_init(|| Box::new(layout))))
+    }
+
     fn try_native_quant_layout<'a>(
         &'a self,
         base: &str,
@@ -954,14 +1048,23 @@ impl Checkpoint {
             return Ok(Some(existing));
         }
         let (defaults, spec) = self.quant_spec(base);
-        let Some(mode) = spec.get("mode").or_else(|| defaults.get("mode")).and_then(Value::as_str) else {
+        let mode_opt = spec.get("mode").or_else(|| defaults.get("mode")).and_then(Value::as_str);
+        let is_modelopt_nvfp4 = mode_opt.is_none()
+            && t.dtype == Dtype::U8
+            && self.entry_index.contains_key(&format!("{base}.weight_scale"))
+            && self.entry_index.contains_key(&format!("{base}.weight_scale_2"));
+        let (mode, fmt) = if let Some(m) = mode_opt {
+            let f = match m {
+                "nvfp4" => QuantFormat::NvFp4,
+                "mxfp4" => QuantFormat::MxFp4,
+                "mxfp8" => QuantFormat::MxFp8,
+                _ => return Ok(None),
+            };
+            (m, f)
+        } else if is_modelopt_nvfp4 {
+            ("nvfp4", QuantFormat::NvFp4)
+        } else {
             return Ok(None);
-        };
-        let fmt = match mode {
-            "nvfp4" => QuantFormat::NvFp4,
-            "mxfp4" => QuantFormat::MxFp4,
-            "mxfp8" => QuantFormat::MxFp8,
-            _ => return Ok(None),
         };
         let bytes_per_elem_num = match t.dtype {
             Dtype::U32 => 4usize,
@@ -973,7 +1076,12 @@ impl Checkpoint {
             QuantFormat::MxFp8 => raw_cols * bytes_per_elem_num,
             _ => return Ok(None),
         };
-        let scales = self.entry(&format!("{base}.scales"))?;
+        let scales = if is_modelopt_nvfp4 {
+            self.entry(&format!("{base}.weight_scale"))?
+        } else {
+            self.entry(&format!("{base}.scales"))
+                .or_else(|_| self.entry(&format!("{base}.weight_scale")))?
+        };
         let group = if fmt == QuantFormat::NvFp4 { 16 } else { 32 };
         if cols == 0 || !cols.is_multiple_of(group) {
             return Err(format!(
@@ -982,9 +1090,11 @@ impl Checkpoint {
         }
         let mut expected = t.shape.clone();
         *expected.last_mut().unwrap() = cols / group;
-        if scales.shape != expected || scales.dtype != Dtype::U8 {
+        let scale_dtype_ok = scales.dtype == Dtype::U8
+            || (fmt == QuantFormat::NvFp4 && scales.dtype == Dtype::F8_E4M3);
+        if scales.shape != expected || !scale_dtype_ok {
             return Err(format!(
-                "invalid {mode} scales for {base}: expected {expected:?} U8, found {:?} {:?}",
+                "invalid {mode} scales for {base}: expected {expected:?} U8/F8_E4M3, found {:?} {:?}",
                 scales.shape, scales.dtype
             ));
         }
@@ -1023,7 +1133,9 @@ impl Checkpoint {
     }
 
     fn matrix(&self, base: &str, expert: Option<usize>) -> Result<(&Entry, Matrix<'_>), String> {
-        let t = self.entry(&format!("{base}.weight"))?;
+        let t = self
+            .entry(&format!("{base}.weight"))
+            .or_else(|_| self.entry(&format!("{base}.weight_packed")))?;
         Ok((t, self.matrix_entry(t, base, expert)?))
     }
 
@@ -1078,7 +1190,21 @@ impl Checkpoint {
             return Ok(slice.len());
         }
         let bytes = row_bytes(m.data, m.rows, row);
-        if let Some(nq) = m.native_quant {
+        if let Some(fq) = m.fractional_q4 {
+            let scales = floats(fq.dtype, row_bytes(fq.scales, m.rows, row))?;
+            let offsets = floats(fq.dtype, row_bytes(fq.offsets, m.rows, row))?;
+            dst.resize(start + m.width, 0.0);
+            let out = &mut dst[start..];
+            for (g, gout) in out.chunks_exact_mut(fq.group).enumerate() {
+                let s = scales[g];
+                let b = offsets[g] * s;
+                let chunk = &bytes[g * (fq.group / 2)..(g + 1) * (fq.group / 2)];
+                for (pair, &pk) in gout.chunks_exact_mut(2).zip(chunk) {
+                    pair[0] = (pk & 15) as f32 * s + b;
+                    pair[1] = (pk >> 4) as f32 * s + b;
+                }
+            }
+        } else if let Some(nq) = m.native_quant {
             let s_bytes = row_bytes(nq.scales, m.rows, row);
             dst.resize(start + m.width, 0.0);
             let out = &mut dst[start..];
@@ -1299,6 +1425,188 @@ impl Checkpoint {
         self.project_many(&[(base, None, x)]).map(|mut v| v.remove(0))
     }
 
+    fn pack_matrix_to_gpu(
+        &self,
+        matrix: Matrix<'_>,
+        base: &str,
+        budget: usize,
+    ) -> Result<Option<(Packed, Option<(QuantFormat, f32)>)>, String> {
+        // 1) Native on-disk NVFP4 / MXFP4 / MXFP8 weights (zero re-quantization!)
+        if let Some(nq) = matrix.native_quant {
+            let qm = QuantMatrix::from_raw_planes(
+                nq.format,
+                matrix.rows,
+                matrix.width,
+                matrix.data,
+                nq.scales,
+                nq.tensor_scale,
+            )?;
+            if qm.as_bytes().len() <= budget {
+                if let Some(buffer) =
+                    self.gpu()?.upload_quant_packed(qm.as_bytes(), nq.format, qm.tensor_scale())
+                {
+                    return Ok(Some((buffer, Some((nq.format, qm.tensor_scale())))));
+                }
+            }
+            return Ok(None);
+        }
+        // 1b) Meta fractional_q4 (`weight_packed` U8 + `weight_scale` + `weight_offset`, e.g. gs=256):
+        //     supports `--quant` override OR zero-loss expansion to fast 4-bit g64 BF16 affine layout.
+        if let Some(fq) = matrix.fractional_q4 {
+            let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
+            let eff_fmt = self.target_quant.filter(|&fmt| {
+                let is_4bit = matches!(
+                    fmt,
+                    QuantFormat::Int4Affine
+                        | QuantFormat::MxInt4
+                        | QuantFormat::MxFp4
+                        | QuantFormat::NvFp4
+                        | QuantFormat::Int4Row
+                );
+                !(is_lm_head && is_4bit && !self.quant_lm_head)
+                    && matrix.rows >= 64
+                    && matrix.width >= 256
+                    && matrix.width.is_multiple_of(fmt.cols_alignment())
+            });
+            if let Some(fmt) = eff_fmt {
+                let mut deq = Vec::with_capacity(matrix.rows * matrix.width);
+                for r in 0..matrix.rows {
+                    self.row_matrix_into(matrix, base, r, &mut deq)?;
+                }
+                let qm = QuantMatrix::from_f32(fmt, matrix.rows, matrix.width, &deq)?;
+                if qm.as_bytes().len() <= budget {
+                    if let Some(buffer) =
+                        self.gpu()?.upload_quant_packed(qm.as_bytes(), fmt, qm.tensor_scale())
+                    {
+                        return Ok(Some((buffer, Some((fmt, qm.tensor_scale())))));
+                    }
+                }
+                return Ok(None);
+            }
+            let out_group = if fq.group >= 64 && fq.group.is_multiple_of(64) {
+                64
+            } else {
+                fq.group
+            };
+            let rep = fq.group / out_group;
+            let n_g_src = matrix.width / fq.group;
+            let n_g_out = matrix.width / out_group;
+            let param_bytes = matrix.rows * n_g_out * 2;
+            if matrix.data.len() + 2 * param_bytes <= budget {
+                let mut sc_bf16 = Vec::with_capacity(param_bytes);
+                let mut bi_bf16 = Vec::with_capacity(param_bytes);
+                for r in 0..matrix.rows {
+                    let sc_f = floats(fq.dtype, row_bytes(fq.scales, matrix.rows, r))?;
+                    let of_f = floats(fq.dtype, row_bytes(fq.offsets, matrix.rows, r))?;
+                    for g in 0..n_g_src {
+                        let s = sc_f[g];
+                        let b = of_f[g] * s;
+                        let sb = bf16::from_f32(s).to_le_bytes();
+                        let bb = bf16::from_f32(b).to_le_bytes();
+                        for _ in 0..rep {
+                            sc_bf16.extend_from_slice(&sb);
+                            bi_bf16.extend_from_slice(&bb);
+                        }
+                    }
+                }
+                let aff = Affine {
+                    bits: 4,
+                    group: out_group,
+                    dtype: Dtype::BF16,
+                    scales: &sc_bf16,
+                    biases: &bi_bf16,
+                };
+                if let Some(buffer) = self.gpu()?.pack(matrix.width, matrix.data, Some(aff), budget) {
+                    return Ok(Some((buffer, None)));
+                }
+            }
+            return Ok(None);
+        }
+        // 2) Runtime target quantization (`--quant <fmt>` or `--act-quant int8` on 8-bit shared weights).
+        let eff_fmt = match self.target_quant {
+            Some(fmt) => Some(fmt),
+            None if self.act_quant == ActQuantMode::Int8
+                && matrix.affine.is_some_and(|a| a.bits == 8) =>
+            {
+                Some(QuantFormat::Int8Row)
+            }
+            None => None,
+        };
+        let is_tiny_router_or_gate = base.starts_with("mtp.")
+            || base.contains(".mtp.")
+            || base.ends_with(".eagle_linear")
+            || base.ends_with(".gate")
+            || base.ends_with(".shared_expert_gate")
+            || base.contains(".w_decay_beta")
+            || base.ends_with(".in_proj_a")
+            || base.ends_with(".in_proj_b")
+            || base.contains(".indexer.")
+            || base.ends_with(".wk")
+            || base.ends_with(".weights_proj")
+            || base.contains(".ple.")
+            || base.contains("hyper_connection")
+            || base.contains("mix_weight")
+            || base.contains(".block_inject_weight");
+        let is_qwen4_resident_shared = base.contains(".shared_expert.");
+        let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
+        let eligible = eff_fmt.is_some_and(|fmt| {
+            let is_4bit = matches!(
+                fmt,
+                QuantFormat::Int4Affine
+                    | QuantFormat::MxInt4
+                    | QuantFormat::MxFp4
+                    | QuantFormat::NvFp4
+                    | QuantFormat::Int4Row
+            );
+            !is_tiny_router_or_gate
+                && !is_qwen4_resident_shared
+                && !(is_lm_head && is_4bit && !self.quant_lm_head)
+                && !base.contains(".switch_mlp.")
+                && matrix.rows >= 64
+                && matrix.width >= 256
+                && matrix.width.is_multiple_of(fmt.cols_alignment())
+        });
+        if let (Some(fmt), true) = (eff_fmt, eligible) {
+            let qm = QuantMatrix::from_checkpoint_matrix(
+                fmt,
+                matrix.rows,
+                matrix.width,
+                matrix.dtype,
+                matrix.data,
+                matrix.affine,
+            )?;
+            if qm.as_bytes().len() <= budget {
+                if let Some(buffer) = self.gpu()?.upload_quant_packed(qm.as_bytes(), fmt, qm.tensor_scale()) {
+                    return Ok(Some((buffer, Some((fmt, qm.tensor_scale())))));
+                }
+            }
+            return Ok(None);
+        }
+        // 3) Fast native dense FP16/BF16 path -> `QuantFormat::{Fp16,Bf16}`.
+        if matrix.affine.is_none()
+            && !is_tiny_router_or_gate
+            && !is_qwen4_resident_shared
+            && !base.contains(".switch_mlp.")
+            && matrix.rows >= 64
+            && matrix.width >= 256
+            && matrix.width.is_multiple_of(16)
+            && matches!(matrix.dtype, Dtype::F16 | Dtype::BF16)
+            && matrix.data.len() <= budget
+        {
+            let fmt = if matrix.dtype == Dtype::F16 { QuantFormat::Fp16 } else { QuantFormat::Bf16 };
+            if let Some(buffer) = self.gpu()?.upload_quant_packed(matrix.data, fmt, 1.0) {
+                return Ok(Some((buffer, Some((fmt, 1.0)))));
+            }
+        }
+        // 4) Default native affine / dense packing.
+        if matrix.data.len() <= budget {
+            if let Some(buffer) = self.gpu()?.pack(matrix.width, matrix.data, matrix.affine, budget) {
+                return Ok(Some((buffer, None)));
+            }
+        }
+        Ok(None)
+    }
+
     fn projection_matrix_entry<'a>(&'a self, entry: &'a Entry, mut matrix: Matrix<'a>, base: &str, expert: Option<usize>)
         -> Result<Matrix<'a>, String>
     {
@@ -1362,131 +1670,44 @@ impl Checkpoint {
         let used = self.shared_used.get();
         let remaining = self.shared_budget.saturating_sub(used);
         if entry.packed.get().is_none() {
-            // 1) Native on-disk NVFP4 / MXFP4 / MXFP8 weights (zero re-quantization!)
-            if let Some(nq) = matrix.native_quant {
-                let qm = QuantMatrix::from_raw_planes(
-                    nq.format,
-                    matrix.rows,
-                    matrix.width,
-                    matrix.data,
-                    nq.scales,
-                    nq.tensor_scale,
-                )?;
-                if qm.as_bytes().len() <= remaining {
-                    if let Some(buffer) = self.gpu()?.upload_quant_packed(qm.as_bytes(), nq.format, qm.tensor_scale()) {
-                        let bytes = buffer.bytes;
-                        entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
-                        let _ = entry.quant_meta.set((nq.format, qm.tensor_scale()));
-                        self.shared_used.set(used + bytes);
-                    }
+            if let Some((buffer, qmeta)) = self.pack_matrix_to_gpu(matrix, base, remaining)? {
+                let bytes = buffer.bytes;
+                entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
+                if let Some(qm) = qmeta {
+                    let _ = entry.quant_meta.set(qm);
                 }
-                matrix.packed = entry.packed.get();
-                matrix.quant = entry.quant_meta.get().copied();
-                return Ok(matrix);
-            }
-            // 2) Runtime target quantization (`--quant <fmt>` or `--act-quant int8` on 8-bit shared weights).
-            let eff_fmt = match self.target_quant {
-                Some(fmt) => Some(fmt),
-                None if self.act_quant == ActQuantMode::Int8
-                    && matrix.affine.is_some_and(|a| a.bits == 8) =>
-                {
-                    Some(QuantFormat::Int8Row)
-                }
-                None => None,
-            };
-            let is_tiny_router_or_gate = base.starts_with("mtp.")
-                || base.contains(".mtp.")
-                || base.ends_with(".eagle_linear")
-                || base.ends_with(".gate")
-                || base.ends_with(".shared_expert_gate")
-                || base.contains(".w_decay_beta")
-                || base.ends_with(".in_proj_a")
-                || base.ends_with(".in_proj_b")
-                || base.contains(".indexer.")
-                || base.ends_with(".wk")
-                || base.ends_with(".weights_proj")
-                || base.contains(".ple.")
-                || base.contains("hyper_connection")
-                || base.contains("mix_weight")
-                || base.contains(".block_inject_weight");
-            // Qwen4's singular `.shared_expert.` runs through resident_moe's affine indirect table.
-            let is_qwen4_resident_shared = base.contains(".shared_expert.");
-            let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
-            let eligible = eff_fmt.is_some_and(|fmt| {
-                let is_4bit = matches!(
-                    fmt,
-                    QuantFormat::Int4Affine
-                        | QuantFormat::MxInt4
-                        | QuantFormat::MxFp4
-                        | QuantFormat::NvFp4
-                        | QuantFormat::Int4Row
-                );
-                !is_tiny_router_or_gate
-                    && !is_qwen4_resident_shared
-                    && !(is_lm_head && is_4bit && !self.quant_lm_head)
-                    && !base.contains(".switch_mlp.")
-                    && matrix.rows >= 64
-                    && matrix.width >= 256
-                    && matrix.width.is_multiple_of(fmt.cols_alignment())
-            });
-            if let (Some(fmt), true) = (eff_fmt, eligible) {
-                let qm = QuantMatrix::from_checkpoint_matrix(
-                    fmt,
-                    matrix.rows,
-                    matrix.width,
-                    matrix.dtype,
-                    matrix.data,
-                    matrix.affine,
-                )?;
-                if qm.as_bytes().len() <= remaining {
-                    if let Some(buffer) = self.gpu()?.upload_quant_packed(qm.as_bytes(), fmt, qm.tensor_scale()) {
-                        let bytes = buffer.bytes;
-                        entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
-                        let _ = entry.quant_meta.set((fmt, qm.tensor_scale()));
-                        self.shared_used.set(used + bytes);
-                    }
-                }
-                matrix.packed = entry.packed.get();
-                matrix.quant = entry.quant_meta.get().copied();
-                return Ok(matrix);
-            }
-            // 3) Fast native dense FP16/BF16 path: upload raw 16-bit weights directly
-            //    as `QuantFormat::{Fp16,Bf16}` (zero repacking, zero extra bytes) so
-            //    dense BF16 checkpoints and native BF16 `lm_head` run on 4-row SIMD
-            //    `quant_simt_q512` and Metal 4.1 NAX kernels (and unlock single-CB GpuQwen35).
-            if matrix.affine.is_none()
-                && !is_tiny_router_or_gate
-                && !is_qwen4_resident_shared
-                && !base.contains(".switch_mlp.")
-                && matrix.rows >= 64
-                && matrix.width >= 256
-                && matrix.width.is_multiple_of(16)
-                && matches!(matrix.dtype, Dtype::F16 | Dtype::BF16)
-                && matrix.data.len() <= remaining
-            {
-                let fmt = if matrix.dtype == Dtype::F16 { QuantFormat::Fp16 } else { QuantFormat::Bf16 };
-                if let Some(buffer) = self.gpu()?.upload_quant_packed(matrix.data, fmt, 1.0) {
-                    let bytes = buffer.bytes;
-                    entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
-                    let _ = entry.quant_meta.set((fmt, 1.0));
-                    self.shared_used.set(used + bytes);
-                    matrix.packed = entry.packed.get();
-                    matrix.quant = entry.quant_meta.get().copied();
-                    return Ok(matrix);
-                }
-            }
-            // 4) Default native affine / dense packing.
-            if matrix.data.len() <= remaining {
-                if let Some(buffer) = self.gpu()?.pack(matrix.width, matrix.data, matrix.affine, remaining) {
-                    let bytes = buffer.bytes;
-                    entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
-                    self.shared_used.set(used + bytes);
-                }
+                self.shared_used.set(used + bytes);
             }
         }
         matrix.packed = entry.packed.get();
         matrix.quant = entry.quant_meta.get().copied();
         Ok(matrix)
+    }
+
+    /// Pack a single projection into a transient owned Metal buffer (for bounded-residency
+    /// layer streaming when `shared_budget` cannot fit all layers simultaneously).
+    pub(crate) fn pack_transient_projection(
+        &self,
+        base: &str,
+    ) -> Result<(Packed, crate::linear::NativeProjection), String> {
+        let (entry, mut matrix) = self.matrix(base, None)?;
+        if let Some(rq) = entry.rax_quant {
+            let packed = self
+                .gpu()?
+                .upload_quant_packed(matrix.data, rq.format, rq.tensor_scale)
+                .ok_or_else(|| format!("{base}: failed to upload transient .rax Metal projection"))?;
+            matrix.packed = Some(&packed);
+            matrix.quant = Some((rq.format, rq.tensor_scale));
+            let native = crate::linear::NativeProjection::matrix(&matrix)?;
+            return Ok((packed, native));
+        }
+        let (packed, qmeta) = self
+            .pack_matrix_to_gpu(matrix, base, usize::MAX)?
+            .ok_or_else(|| format!("{base}: failed to pack transient Metal projection"))?;
+        matrix.packed = Some(&packed);
+        matrix.quant = qmeta;
+        let native = crate::linear::NativeProjection::matrix(&matrix)?;
+        Ok((packed, native))
     }
 
     // Only whole shared projections are candidates. Embedding row reads,
@@ -2489,7 +2710,10 @@ impl Checkpoint {
             }
             return false;
         }
-        if !path.is_dir() || !path.join("model.safetensors").is_file() {
+        if !path.is_dir()
+            || (!path.join("model.safetensors").is_file()
+                && !path.join("model.safetensors.index.json").is_file())
+        {
             return false;
         }
         let cfg_path = path.join("config.json");
@@ -2500,6 +2724,7 @@ impl Checkpoint {
             return false;
         };
         val.get("dflash_config").is_some_and(Value::is_object)
+            || val.get("model_type").and_then(Value::as_str) == Some("muse_glimmer_assistant")
     }
 
     pub(crate) fn linears<const N: usize>(

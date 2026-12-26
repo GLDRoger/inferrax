@@ -1366,7 +1366,8 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             break;
         case OpsOpQkNormRope:
             HZ_IN(0); HZ_OUT(0);
-            if (c->p.qk_rope.has_norm) HZ_IN(1);
+            if (c->p.qk_rope.has_norm == 1u) HZ_IN(1);
+            if (c->b[2].buf) HZ_IN(2);
             break;
         case OpsOpSwigluMul:
             HZ_IN(0); HZ_IN(1); HZ_OUT(2);
@@ -2417,7 +2418,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         ops_det_kv_splits(ap.base_pos, ap.count, ap.sliding, &det_base_blk, &det_splits);
                         size_t need_ml = (size_t)ap.count * ap.nq * det_splits * 8u;
                         size_t need_o  = (size_t)ap.count * ap.nq * det_splits * ap.head_dim * 4u;
-                        can_split_batch = (det_base_blk <= 0xFFFu && det_splits >= 1u && det_splits <= 128u &&
+                        can_split_batch = (det_base_blk <= 0xFFFFFFu && det_splits >= 1u && det_splits <= 128u &&
                                            c->b[10].off + need_ml <= pml.length &&
                                            c->b[11].off + need_o <= po.length);
                     }
@@ -2439,7 +2440,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         OpsAttnParams ap_b = ap;
                         if (use_split_nax) {
                             uint32_t q_tiles = (total_q + 31u) / 32u;
-                            ap_b.splits = (det_splits & 0xFFFFu) | ((det_base_blk & 0xFFFu) << 16);
+                            ap_b.splits = (det_splits & 0xFFu) | (det_base_blk << 8);
                             if (det_splits == 1u && out_h != nil) ap_b.has_gate |= 2u;
                             id<MTLComputePipelineState> sn_pso = (ap.kv_int8 == 0u)
                                 ? st->attn_split_nax_fp16 : st->attn_split_nax;
@@ -2491,7 +2492,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             }
                             if (nsg == 0u) nsg = 1u;
                             uint32_t q_tiles = (total_q + nsg * q_per_simd - 1u) / (nsg * q_per_simd);
-                            ap_b.splits = (det_splits & 0xFFFFu) | ((det_base_blk & 0xFFFu) << 16) | (q_per_simd << 28);
+                            ap_b.splits = (det_splits & 0xFFu) | (det_base_blk << 8);
                             if (det_splits == 1u && out_h != nil) ap_b.has_gate |= 2u;
                             [enc setComputePipelineState:sb_pso];
                             [enc setBuffer:qb offset:c->b[0].off atIndex:0];
@@ -3258,10 +3259,13 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                 case OpsOpQkNormRope: {
                     id<MTLBuffer> xb = ops_buf(c->b[0]);
                     id<MTLBuffer> gb = ops_buf(c->b[1]) ?: xb;
+                    id<MTLBuffer> tm = ops_buf(c->b[2]);
                     [enc setComputePipelineState:st->qk_norm_rope];
                     [enc setBuffer:xb offset:c->b[0].off atIndex:0];
                     [enc setBuffer:gb offset:c->b[1].buf ? c->b[1].off : 0 atIndex:1];
                     [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:2];
+                    if (tm) [enc setBuffer:tm offset:c->b[2].off atIndex:3];
+                    else    [enc setBytes:&kOpsZeroTreeMeta length:sizeof(kOpsZeroTreeMeta) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     break;
@@ -3374,34 +3378,45 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         if (!lfb) {
                             OPS_FAIL(@"OpsLmHeadBatch fallback requires logits buffer");
                         }
+                        size_t row_bytes = (size_t)bp.vocab * 4u;
+                        if (row_bytes == 0u || lfb.length < c->b[6].off + row_bytes) {
+                            OPS_FAIL(@"OpsLmHeadBatch fallback logits buffer too small");
+                        }
+                        uint32_t max_batch = (uint32_t)MIN((size_t)bp.count, (lfb.length - c->b[6].off) / row_bytes);
+                        if (max_batch == 0u) max_batch = 1u;
                         uint32_t tiles = (bp.unpadded_vocab + 511u) / 512u;
-                        for (uint32_t t = 0u; t < bp.count; ++t) {
+                        for (uint32_t t0 = 0u; t0 < bp.count; t0 += max_batch) {
+                            uint32_t bn = MIN(max_batch, bp.count - t0);
                             if (!ops_encode_proj(linear, st, enc, &c->proj,
-                                                 xf, c->b[0].off + (size_t)t * bp.cols * 4u,
+                                                 xf, c->b[0].off + (size_t)t0 * bp.cols * 4u,
                                                  nil, 0, nil, 0,
-                                                 lfb, c->b[6].off, 1u, false, false)) {
+                                                 lfb, c->b[6].off, bn, false, false)) {
                                 OPS_FAIL(@"OpsLmHeadBatch fallback projection failed");
                             }
                             if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                            if (bp.write_f16 != 0u) {
-                                uint32_t nv = bp.unpadded_vocab;
-                                [enc setComputePipelineState:st->f32_to_f16];
-                                [enc setBuffer:lfb offset:c->b[6].off atIndex:0];
-                                [enc setBuffer:lf16 offset:c->b[5].off + (size_t)t * nv * 2u atIndex:1];
-                                [enc setBytes:&nv length:sizeof(nv) atIndex:2];
-                                [enc dispatchThreads:MTLSizeMake(nv, 1, 1)
-                               threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, (size_t)nv), 1, 1)];
-                            } else {
-                                OpsLogitParams lp = {bp.vocab, bp.unpadded_vocab, bp.softcap};
-                                [enc setComputePipelineState:st->logit_softcap_greedy];
-                                [enc setBuffer:lfb offset:c->b[6].off atIndex:0];
-                                [enc setBuffer:wids offset:c->b[3].off + (size_t)t * bp.n_tiles * 4u atIndex:1];
-                                [enc setBuffer:wvals offset:c->b[4].off + (size_t)t * bp.n_tiles * 4u atIndex:2];
-                                [enc setBytes:&lp length:sizeof(lp) atIndex:3];
-                                [enc dispatchThreadgroups:MTLSizeMake(tiles, 1, 1)
-                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            for (uint32_t k = 0u; k < bn; ++k) {
+                                uint32_t t = t0 + k;
+                                size_t lg_off = c->b[6].off + (size_t)k * row_bytes;
+                                if (bp.write_f16 != 0u) {
+                                    uint32_t nv = bp.unpadded_vocab;
+                                    [enc setComputePipelineState:st->f32_to_f16];
+                                    [enc setBuffer:lfb offset:lg_off atIndex:0];
+                                    [enc setBuffer:lf16 offset:c->b[5].off + (size_t)t * nv * 2u atIndex:1];
+                                    [enc setBytes:&nv length:sizeof(nv) atIndex:2];
+                                    [enc dispatchThreads:MTLSizeMake(nv, 1, 1)
+                                   threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, (size_t)nv), 1, 1)];
+                                } else {
+                                    OpsLogitParams lp = {bp.vocab, bp.unpadded_vocab, bp.softcap};
+                                    [enc setComputePipelineState:st->logit_softcap_greedy];
+                                    [enc setBuffer:lfb offset:lg_off atIndex:0];
+                                    [enc setBuffer:wids offset:c->b[3].off + (size_t)t * bp.n_tiles * 4u atIndex:1];
+                                    [enc setBuffer:wvals offset:c->b[4].off + (size_t)t * bp.n_tiles * 4u atIndex:2];
+                                    [enc setBytes:&lp length:sizeof(lp) atIndex:3];
+                                    [enc dispatchThreadgroups:MTLSizeMake(tiles, 1, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                }
                             }
-                            if (is_conc && t + 1u < bp.count) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            if (is_conc && t0 + bn < bp.count) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         }
                     }
                     break;

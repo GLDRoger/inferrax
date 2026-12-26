@@ -239,7 +239,7 @@ impl<'a> Scheduler<'a> {
         // when the core admits a request, never for the whole waiting queue.
         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
         if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
-            return Err("lookahead requires resident Qwen4, Mistral5, or Inkling2 attention and at most fifteen drafts".into());
+            return Err("lookahead requires resident Qwen4, Mistral5, Inkling2, or MuseGlimmer attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
         let model_type = checkpoint
@@ -249,7 +249,7 @@ impl<'a> Scheduler<'a> {
             .unwrap_or("");
         let supports_clone_live = matches!(
             model_type,
-            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text"
+            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" | "muse_glimmer" | "muse_glimmer_text"
         ) || (model_type == "qwen4_moe_text" && decoder.can_verify());
         let vocab = decoder.vocab_size() as u32;
         let head = decoder.head().to_owned();

@@ -11,17 +11,16 @@ use crate::checkpoint::Checkpoint;
 use crate::linear::{NativeProjection, all_finite};
 use crate::metal_error;
 use crate::quant::{QuantFormat, QuantMatrix};
-use memmap2::{Mmap, MmapOptions};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::Dtype;
 use serde_json::Value;
-use std::cell::{Cell, RefCell};
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::{c_char, c_void};
-use std::fs::File;
-use std::ops::Range;
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::time::Instant;
+
+const DFLASH_CHUNK: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -413,7 +412,23 @@ impl SuffixIndex {
     }
 }
 
-/// Shared, immutable DFlash2 draft model bound to a target checkpoint's GPU context.
+enum CodebookStorage {
+    None,
+    Bf16Direct {
+        pred_name: String,
+        succ_name: String,
+        pred_id: usize,
+        succ_id: usize,
+    },
+    QuantRow {
+        pred_base: String,
+        succ_base: String,
+        pred_id: usize,
+        succ_id: usize,
+    },
+}
+
+/// Shared, immutable DFlash2 / DFlash1 draft model bound to a target checkpoint's GPU context.
 pub struct DFlash2 {
     handle: NonNull<c_void>,
     linear_ptr: *mut c_void,
@@ -428,14 +443,13 @@ pub struct DFlash2 {
     head_id: Option<usize>,
     embed_norm: Option<(Vec<f32>, f32)>,
     mask_embedding: Vec<f32>,
+    output_multiplier: f32,
     softcap: f32,
     softcap_after: bool,
-    is_inkling_target: bool,
-    _file: File,
-    mmap: Mmap,
-    prefetched_pages: RefCell<Vec<u64>>,
-    pred_cb: Range<usize>,
-    succ_cb: Range<usize>,
+    smooth_target: bool,
+    draft_ckpt: Checkpoint,
+    codebooks: CodebookStorage,
+    has_selector: bool,
     use_selector: bool,
     vocab_subset: bool,
     throughput_sizing: bool,
@@ -935,41 +949,84 @@ impl DFlash2 {
         weight_format: QuantFormat,
     ) -> Result<Self, String> {
         let weight_bits = weight_format.nominal_bits();
-        let cfg_file = File::open(draft_dir.join("config.json"))
-            .map_err(|e| format!("{}: {e}", draft_dir.join("config.json").display()))?;
-        let cfg: Value = serde_json::from_reader(std::io::BufReader::new(cfg_file))
-            .map_err(|e| format!("DFlash2 config.json: {e}"))?;
-        let dflash = cfg
-            .get("dflash_config")
-            .filter(|v| v.is_object())
-            .ok_or("DFlash2 config.json missing dflash_config")?;
+        // SAFETY: caller upholds immutability contract on draft_dir files.
+        let draft_ckpt = unsafe { Checkpoint::open(draft_dir) }?;
+        let cfg = &draft_ckpt.config;
+        let is_v1_assistant = cfg.get("model_type").and_then(Value::as_str) == Some("muse_glimmer_assistant");
+        let dflash = cfg.get("dflash_config").filter(|v| v.is_object());
+        if dflash.is_none() && !is_v1_assistant {
+            return Err("DFlash2 config.json missing dflash_config".into());
+        }
+        let dcfg = dflash.unwrap_or(cfg);
 
-        let hidden = req_u32(&cfg, "hidden_size")?;
-        let intermediate = req_u32(&cfg, "intermediate_size")?;
-        let num_layers = req_u32(&cfg, "num_hidden_layers")?;
-        let nq = req_u32(&cfg, "num_attention_heads")?;
-        let nk = req_u32(&cfg, "num_key_value_heads")?;
-        let hd = req_u32(&cfg, "head_dim")?;
-        let vocab_size = req_usize(&cfg, "vocab_size")?;
-        let block_size = dflash
+        let hidden = req_u32(cfg, "hidden_size")?;
+        let intermediate = req_u32(cfg, "intermediate_size")?;
+        let num_layers = req_u32(cfg, "num_hidden_layers")?;
+        let nq = req_u32(cfg, "num_attention_heads")?;
+        let nk = req_u32(cfg, "num_key_value_heads")?;
+        let hd = cfg
+            .get("head_dim")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(hidden / nq);
+        let vocab_size = cfg
+            .get("vocab_size")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                target
+                    .text()
+                    .get("vocab_size")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0)
+            });
+        if vocab_size == 0 {
+            return Err("DFlash2 missing vocab_size".into());
+        }
+        let block_size = dcfg
             .get("block_size")
             .or_else(|| cfg.get("block_size"))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| (2..=8).contains(&n))
-            .ok_or("DFlash2 block_size must be in 2..=8")?;
+            .filter(|&n| (2..=DFLASH_CHUNK as u32).contains(&n))
+            .ok_or("DFlash2 block_size must be in 2..=16")?;
         let window = cfg
             .get("sliding_window")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&n| n > 0)
             .unwrap_or(2048);
-        let conv_ks = req_u32(dflash, "conv_kernel_size")?;
-        let conv_group = req_u32(dflash, "conv_group_size")?;
-        let selector_rank = req_u32(dflash, "selector_rank")?;
-        let selector_top_k = req_u32(dflash, "selector_top_k")?;
-        let mask_token_id = dflash
+
+        let has_conv = dcfg.get("conv_kernel_size").and_then(Value::as_u64).is_some_and(|n| n > 0)
+            && (draft_ckpt.has("layers.0.attention_conv.base_kernel")
+                || draft_ckpt.has("model.layers.0.attention_conv.base_kernel"));
+        let (conv_ks, conv_group) = if has_conv {
+            (req_u32(dcfg, "conv_kernel_size")?, req_u32(dcfg, "conv_group_size")?)
+        } else {
+            // Identity dynamic conv (`ks = 1, base = 1.0, dyn = 0.0`, `dyn_dim = 2`) for v1.0 DFlash-1.
+            (1u32, hidden)
+        };
+
+        let raw_sel_rank = dcfg.get("selector_rank").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let has_selector = raw_sel_rank > 0
+            && (draft_ckpt.has_matrix("candidate_selector.hidden_projection")
+                || draft_ckpt.has_matrix("model.candidate_selector.hidden_projection"));
+        let selector_rank = if has_selector { raw_sel_rank } else { 16u32 };
+        let selector_top_k = if has_selector {
+            req_u32(dcfg, "selector_top_k")?
+        } else {
+            dcfg.get("selector_top_k")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (1..=16).contains(&n))
+                .unwrap_or(16u32)
+        };
+        let mask_token_id = dcfg
             .get("mask_token_id")
+            .or_else(|| cfg.get("mask_token_id"))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&id| (id as usize) < vocab_size)
@@ -984,17 +1041,23 @@ impl DFlash2 {
             .or_else(|| cfg.get("rope_parameters").and_then(|r| r.get("rope_theta")))
             .and_then(Value::as_f64)
             .unwrap_or(10_000_000.0) as f32;
-        let softcap = dflash
+        let output_multiplier = dcfg
+            .get("output_multiplier")
+            .or_else(|| cfg.get("output_multiplier"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0) as f32;
+        let softcap = dcfg
             .get("final_logit_softcapping")
             .and_then(Value::as_f64)
             .unwrap_or(0.0) as f32;
-        let softcap_after = dflash
+        let softcap_after = dcfg
             .get("selector_softcap_mode")
             .and_then(Value::as_str)
             == Some("after_correction");
 
-        let target_layer_ids: Vec<usize> = dflash
+        let target_layer_ids: Vec<usize> = dcfg
             .get("target_layer_ids")
+            .or_else(|| cfg.get("target_layer_ids"))
             .and_then(Value::as_array)
             .ok_or("DFlash2 missing target_layer_ids")?
             .iter()
@@ -1015,11 +1078,10 @@ impl DFlash2 {
         let target_vocab = req_usize(tcfg, "vocab_size")?;
         let target_visits = target.num_layer_visits().max(req_usize(tcfg, "num_hidden_layers")?);
         let valid_vocab_size = target.unpadded_vocab_size().min(vocab_size);
-        let is_inkling_target = target.is_inkling2_mtp_target()
-            || tcfg
-                .get("model_type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t.starts_with("inkling2"));
+        let target_model_type = tcfg.get("model_type").and_then(Value::as_str).unwrap_or("");
+        let is_inkling_target = target.is_inkling2_mtp_target() || target_model_type.starts_with("inkling2");
+        let is_muse_glimmer_target = matches!(target_model_type, "muse_glimmer" | "muse_glimmer_text");
+        let smooth_target = is_inkling_target || is_muse_glimmer_target;
         if hidden != target_hidden || vocab_size != target_vocab {
             return Err(format!(
                 "DFlash2 mismatch with target: hidden {hidden} vs {target_hidden}, vocab {vocab_size} vs {target_vocab}"
@@ -1036,18 +1098,22 @@ impl DFlash2 {
             return Err("unsupported DFlash2 head/conv/selector dimensions".into());
         }
 
-        let embed_base = if target.has("language_model.model.embed_tokens.weight") {
+        let embed_base = if target.has_matrix("model.language_model.embed_tokens") {
+            "model.language_model.embed_tokens"
+        } else if target.has_matrix("language_model.model.embed_tokens") {
             "language_model.model.embed_tokens"
         } else {
             "model.embed_tokens"
         };
-        let head_base = if target.has("language_model.lm_head.weight") {
+        let head_base = if target.has_matrix("language_model.lm_head") {
             "language_model.lm_head"
-        } else {
+        } else if target.has_matrix("lm_head") {
             "lm_head"
+        } else {
+            embed_base
         };
-        let embed_id = target.entry_id(&format!("{embed_base}.weight"));
-        let head_id = target.entry_id(&format!("{head_base}.weight"));
+        let embed_id = target.matrix_entry_id(embed_base);
+        let head_id = target.matrix_entry_id(head_base);
         let embed_norm = target.embed_norm_weights()?;
         let mut mask_embedding = match embed_id {
             Some(id) => target.row_by_id(id, embed_base, mask_token_id as usize)?,
@@ -1062,45 +1128,134 @@ impl DFlash2 {
             }
         }
 
-        // Map model.safetensors
-        let st_path = draft_dir.join("model.safetensors");
-        let file = File::open(&st_path).map_err(|e| format!("{}: {e}", st_path.display()))?;
-        // SAFETY: caller guarantees immutable checkpoint file.
-        let mmap = unsafe { MmapOptions::new().map_copy_read_only(&file) }
-            .map_err(|e| format!("mapping {}: {e}", st_path.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|e| format!("parsing {}: {e}", st_path.display()))?;
-
-        let get_tensor = |name: &str, expected: &[usize]| -> Result<&[u8], String> {
-            let t = tensors
-                .tensor(name)
-                .or_else(|_| tensors.tensor(&format!("model.{name}")))
-                .map_err(|_| format!("DFlash2 missing tensor {name}"))?;
-            if t.dtype() != Dtype::BF16 {
-                return Err(format!("DFlash2 tensor {name} must be BF16, got {:?}", t.dtype()));
+        let load_bf16_tensor = |candidates: &[&str], expected: &[usize]| -> Result<Cow<'_, [u8]>, String> {
+            for &name in candidates {
+                for key in [name.to_owned(), format!("model.{name}")] {
+                    if let Ok((dtype, shape, bytes)) = draft_ckpt.raw_tensor(&key) {
+                        if shape != expected {
+                            return Err(format!(
+                                "DFlash2 tensor {key} shape {shape:?} != expected {expected:?}"
+                            ));
+                        }
+                        if dtype == Dtype::BF16 {
+                            return Ok(Cow::Borrowed(bytes));
+                        }
+                        let vals = draft_ckpt.values(&key)?;
+                        let mut out = Vec::with_capacity(vals.len() * 2);
+                        for v in vals {
+                            out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                        }
+                        return Ok(Cow::Owned(out));
+                    }
+                }
             }
-            if t.shape() != expected {
-                return Err(format!(
-                    "DFlash2 tensor {name} shape {:?} != expected {expected:?}",
-                    t.shape()
-                ));
-            }
-            Ok(t.data())
-        };
-        let get_range = |name: &str, expected: &[usize]| -> Result<Range<usize>, String> {
-            let data = get_tensor(name, expected)?;
-            let start = data.as_ptr() as usize - mmap.as_ptr() as usize;
-            Ok(start..start + data.len())
+            Err(format!("DFlash2 missing tensor {}", candidates[0]))
         };
 
-        let pred_cb = get_range(
-            "candidate_selector.predecessor_codebook",
-            &[vocab_size, selector_rank as usize],
-        )?;
-        let succ_cb = get_range(
-            "candidate_selector.successor_codebook",
-            &[vocab_size, selector_rank as usize],
-        )?;
+        let load_bf16_matrix = |candidates: &[&str], rows: usize, cols: usize| -> Result<Cow<'_, [u8]>, String> {
+            for &base in candidates {
+                for key_base in [base.to_owned(), format!("model.{base}")] {
+                    let wname = format!("{key_base}.weight");
+                    if let Ok((dtype, shape, bytes)) = draft_ckpt.raw_tensor(&wname) {
+                        if dtype == Dtype::BF16 && shape == [rows, cols] {
+                            return Ok(Cow::Borrowed(bytes));
+                        }
+                    }
+                    if draft_ckpt.has_matrix(&key_base) {
+                        let m = draft_ckpt.inspect_matrix(&key_base)?;
+                        if m.rows != rows || m.width != cols {
+                            return Err(format!(
+                                "DFlash2 matrix {key_base} shape [{}, {}] != expected [{rows}, {cols}]",
+                                m.rows, m.width
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(rows * cols * 2);
+                        let mut row_buf = Vec::with_capacity(cols);
+                        let id = draft_ckpt.matrix_entry_id(&key_base);
+                        for r in 0..rows {
+                            row_buf.clear();
+                            match id {
+                                Some(eid) => draft_ckpt.row_into_by_id(eid, &key_base, r, &mut row_buf)?,
+                                None => draft_ckpt.row_into(&key_base, r, &mut row_buf)?,
+                            };
+                            for &v in &row_buf {
+                                out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                            }
+                        }
+                        return Ok(Cow::Owned(out));
+                    }
+                }
+            }
+            Err(format!("DFlash2 missing matrix {}", candidates[0]))
+        };
+
+        let resolve_codebook = |base: &str| -> Result<(Option<(String, usize)>, Option<(String, usize)>), String> {
+            for prefix in ["", "model."] {
+                let raw_name = format!("{prefix}{base}");
+                if let Ok((dtype, shape, _)) = draft_ckpt.raw_tensor(&raw_name) {
+                    if dtype == Dtype::BF16 && shape == [vocab_size, selector_rank as usize] {
+                        let id = draft_ckpt.entry_id(&raw_name).unwrap();
+                        return Ok((Some((raw_name, id)), None));
+                    }
+                }
+                let w_name = format!("{raw_name}.weight");
+                if let Ok((dtype, shape, _)) = draft_ckpt.raw_tensor(&w_name) {
+                    if dtype == Dtype::BF16 && shape == [vocab_size, selector_rank as usize] {
+                        let id = draft_ckpt.entry_id(&w_name).unwrap();
+                        return Ok((Some((w_name, id)), None));
+                    }
+                }
+                if draft_ckpt.has_matrix(&raw_name) {
+                    let m = draft_ckpt.inspect_matrix(&raw_name)?;
+                    if m.rows != vocab_size || m.width != selector_rank as usize {
+                        return Err(format!(
+                            "DFlash2 codebook {raw_name} shape [{}, {}] != expected [{vocab_size}, {selector_rank}]",
+                            m.rows, m.width
+                        ));
+                    }
+                    let id = draft_ckpt.matrix_entry_id(&raw_name).unwrap();
+                    return Ok((None, Some((raw_name, id))));
+                }
+            }
+            Err(format!("DFlash2 missing codebook {base}"))
+        };
+
+        let codebooks = if has_selector {
+            let (p_dir, p_q) = resolve_codebook("candidate_selector.predecessor_codebook")?;
+            let (s_dir, s_q) = resolve_codebook("candidate_selector.successor_codebook")?;
+            match (p_dir, s_dir) {
+                (Some((pred_name, pred_id)), Some((succ_name, succ_id))) => CodebookStorage::Bf16Direct {
+                    pred_name,
+                    succ_name,
+                    pred_id,
+                    succ_id,
+                },
+                (p_d, s_d) => {
+                    let (pred_base, pred_id) = match p_q {
+                        Some(v) => v,
+                        None => {
+                            let (n, id) = p_d.unwrap();
+                            (n.strip_suffix(".weight").unwrap_or(&n).to_owned(), id)
+                        }
+                    };
+                    let (succ_base, succ_id) = match s_q {
+                        Some(v) => v,
+                        None => {
+                            let (n, id) = s_d.unwrap();
+                            (n.strip_suffix(".weight").unwrap_or(&n).to_owned(), id)
+                        }
+                    };
+                    CodebookStorage::QuantRow {
+                        pred_base,
+                        succ_base,
+                        pred_id,
+                        succ_id,
+                    }
+                }
+            }
+        } else {
+            CodebookStorage::None
+        };
 
         let h = hidden as usize;
         let inter = intermediate as usize;
@@ -1123,34 +1278,63 @@ impl DFlash2 {
                 }
             }
         };
-        let (off_fc, ts_fc) = push_mat(&mut blob, get_tensor("fc.weight", &[h, concat_dim])?, h, concat_dim)?;
-        let off_hidden_norm = push_aligned(&mut blob, get_tensor("hidden_norm.weight", &[h])?);
-        let off_final_norm = push_aligned(&mut blob, get_tensor("norm.weight", &[h])?);
-        let (off_selector_proj, ts_selector_proj) = push_mat(
-            &mut blob,
-            get_tensor("candidate_selector.hidden_projection.weight", &[selector_rank as usize, h])?,
-            selector_rank as usize,
-            h,
-        )?;
+        let fc_bytes = load_bf16_matrix(&["fc", "encoder.fc"], h, concat_dim)?;
+        let (off_fc, ts_fc) = push_mat(&mut blob, &fc_bytes, h, concat_dim)?;
+        let hnorm_bytes = load_bf16_tensor(&["hidden_norm.weight", "encoder.output_norm_enc.weight"], &[h])?;
+        let off_hidden_norm = push_aligned(&mut blob, &hnorm_bytes);
+        let fnorm_bytes = load_bf16_tensor(&["norm.weight"], &[h])?;
+        let off_final_norm = push_aligned(&mut blob, &fnorm_bytes);
+        let (off_selector_proj, ts_selector_proj) = if has_selector {
+            let sp = load_bf16_matrix(&["candidate_selector.hidden_projection"], selector_rank as usize, h)?;
+            push_mat(&mut blob, &sp, selector_rank as usize, h)?
+        } else {
+            let zeros = vec![0u8; selector_rank as usize * h * 2];
+            push_mat(&mut blob, &zeros, selector_rank as usize, h)?
+        };
+
+        let identity_base_bf16 = if !has_conv {
+            let one = f32_to_bf16_bits(1.0).to_le_bytes();
+            let mut b = Vec::with_capacity(2 * h * 2);
+            for _ in 0..(2 * h) {
+                b.extend_from_slice(&one);
+            }
+            b
+        } else {
+            Vec::new()
+        };
+        let zero_kproj_bf16 = if !has_conv {
+            vec![0u8; dyn_dim * h * 2]
+        } else {
+            Vec::new()
+        };
 
         let mut layers = Vec::with_capacity(num_layers as usize);
         for l in 0..num_layers as usize {
             let p = |s: &str| format!("layers.{l}.{s}");
-            let input_norm = push_aligned(&mut blob, get_tensor(&p("input_layernorm.weight"), &[h])?);
-            let post_norm = push_aligned(&mut blob, get_tensor(&p("post_attention_layernorm.weight"), &[h])?);
-            let attn_base = push_aligned(&mut blob, get_tensor(&p("attention_conv.base_kernel"), &[2, conv_ks as usize, h])?);
-            let (attn_kproj, ts_attn_kproj) = push_mat(&mut blob, get_tensor(&p("attention_conv.kernel_projection.weight"), &[dyn_dim, h])?, dyn_dim, h)?;
-            let mlp_base = push_aligned(&mut blob, get_tensor(&p("mlp_conv.base_kernel"), &[2, conv_ks as usize, h])?);
-            let (mlp_kproj, ts_mlp_kproj) = push_mat(&mut blob, get_tensor(&p("mlp_conv.kernel_projection.weight"), &[dyn_dim, h])?, dyn_dim, h)?;
-            let (q_proj, ts_q_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.q_proj.weight"), &[q_dim, h])?, q_dim, h)?;
-            let (k_proj, ts_k_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.k_proj.weight"), &[kv_dim, h])?, kv_dim, h)?;
-            let (v_proj, ts_v_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.v_proj.weight"), &[kv_dim, h])?, kv_dim, h)?;
-            let (o_proj, ts_o_proj) = push_mat(&mut blob, get_tensor(&p("self_attn.o_proj.weight"), &[h, q_dim])?, h, q_dim)?;
-            let q_norm = push_aligned(&mut blob, get_tensor(&p("self_attn.q_norm.weight"), &[hd as usize])?);
-            let k_norm = push_aligned(&mut blob, get_tensor(&p("self_attn.k_norm.weight"), &[hd as usize])?);
-            let (gate_proj, ts_gate_proj) = push_mat(&mut blob, get_tensor(&p("mlp.gate_proj.weight"), &[inter, h])?, inter, h)?;
-            let (up_proj, ts_up_proj) = push_mat(&mut blob, get_tensor(&p("mlp.up_proj.weight"), &[inter, h])?, inter, h)?;
-            let (down_proj, ts_down_proj) = push_mat(&mut blob, get_tensor(&p("mlp.down_proj.weight"), &[h, inter])?, h, inter)?;
+            let input_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("input_layernorm.weight")], &[h])?);
+            let post_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("post_attention_layernorm.weight")], &[h])?);
+            let (attn_base, attn_kproj, ts_attn_kproj, mlp_base, mlp_kproj, ts_mlp_kproj) = if has_conv {
+                let ab = push_aligned(&mut blob, &load_bf16_tensor(&[&p("attention_conv.base_kernel")], &[2, conv_ks as usize, h])?);
+                let ak_b = load_bf16_matrix(&[&p("attention_conv.kernel_projection")], dyn_dim, h)?;
+                let (ak, ts_ak) = push_mat(&mut blob, &ak_b, dyn_dim, h)?;
+                let mb = push_aligned(&mut blob, &load_bf16_tensor(&[&p("mlp_conv.base_kernel")], &[2, conv_ks as usize, h])?);
+                let mk_b = load_bf16_matrix(&[&p("mlp_conv.kernel_projection")], dyn_dim, h)?;
+                let (mk, ts_mk) = push_mat(&mut blob, &mk_b, dyn_dim, h)?;
+                (ab, ak, ts_ak, mb, mk, ts_mk)
+            } else {
+                let ab = push_aligned(&mut blob, &identity_base_bf16);
+                let (ak, ts_ak) = push_mat(&mut blob, &zero_kproj_bf16, dyn_dim, h)?;
+                (ab, ak, ts_ak, ab, ak, ts_ak)
+            };
+            let (q_proj, ts_q_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.q_proj")], q_dim, h)?, q_dim, h)?;
+            let (k_proj, ts_k_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.k_proj")], kv_dim, h)?, kv_dim, h)?;
+            let (v_proj, ts_v_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.v_proj")], kv_dim, h)?, kv_dim, h)?;
+            let (o_proj, ts_o_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("self_attn.o_proj")], h, q_dim)?, h, q_dim)?;
+            let q_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.q_norm.weight")], &[hd as usize])?);
+            let k_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.k_norm.weight")], &[hd as usize])?);
+            let (gate_proj, ts_gate_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("mlp.gate_proj")], inter, h)?, inter, h)?;
+            let (up_proj, ts_up_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("mlp.up_proj")], inter, h)?, inter, h)?;
+            let (down_proj, ts_down_proj) = push_mat(&mut blob, &load_bf16_matrix(&[&p("mlp.down_proj")], h, inter)?, h, inter)?;
             layers.push(NativeLayerOffsets {
                 input_norm, post_norm, attn_base, attn_kproj, mlp_base, mlp_kproj,
                 q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, gate_proj, up_proj, down_proj,
@@ -1159,7 +1343,7 @@ impl DFlash2 {
             });
         }
 
-        let ring_cap = window.max(16);
+        let ring_cap = window.max(DFLASH_CHUNK as u32);
         let native_cfg = NativeConfig {
             hidden,
             intermediate,
@@ -1220,16 +1404,15 @@ impl DFlash2 {
             head_id,
             embed_norm,
             mask_embedding,
+            output_multiplier,
             softcap,
             softcap_after,
-            is_inkling_target,
-            _file: file,
-            prefetched_pages: RefCell::new(vec![0u64; mmap.len().div_ceil(16_384).div_ceil(64)]),
-            mmap,
-            pred_cb,
-            succ_cb,
-            use_selector: true,
-            vocab_subset: !is_inkling_target,
+            smooth_target,
+            draft_ckpt,
+            codebooks,
+            has_selector,
+            use_selector: has_selector,
+            vocab_subset: !smooth_target,
             throughput_sizing: false,
             min_cum_prob: 0.0,
             min_drafts: 1,
@@ -1258,7 +1441,7 @@ impl DFlash2 {
     }
 
     pub fn set_use_selector(&mut self, enabled: bool) {
-        self.use_selector = enabled;
+        self.use_selector = enabled && self.has_selector;
     }
 
     /// Enable or disable adaptive BPE prefix+tail vocabulary subsetting for the
@@ -1356,7 +1539,7 @@ impl DFlash2 {
                 }
                 m
             }
-            None => DepthModel::new(self.cfg.weight_bits, self.is_inkling_target),
+            None => DepthModel::new(self.cfg.weight_bits, self.smooth_target),
         };
         Ok(Session {
             state,
@@ -1445,7 +1628,7 @@ impl DFlash2 {
         ctx_count: usize,
         iters: usize,
     ) -> Result<f64, String> {
-        if !(2..=self.cfg.block_size as usize).contains(&block_len) || ctx_count > 8 || iters == 0 {
+        if !(2..=self.cfg.block_size as usize).contains(&block_len) || ctx_count > DFLASH_CHUNK || iters == 0 {
             return Err("invalid DFlash2 bench_step_ms parameters".into());
         }
         let hidden = self.cfg.hidden as usize;
@@ -1563,10 +1746,10 @@ impl DFlash2 {
         let mut remaining = session.pending.len() / concat_dim;
         let mut bulk_ingested = false;
 
-        // If more than 8 context rows are pending (e.g., after prompt prefill),
-        // ingest the leading chunks first, leaving the tail (<= 8 rows) fused into the draft step.
-        if remaining > 8 {
-            let bulk = remaining - 8;
+        // If more than DFLASH_CHUNK context rows are pending (e.g., after prompt prefill),
+        // ingest the leading chunks first, leaving the tail (<= DFLASH_CHUNK rows) fused into the draft step.
+        if remaining > DFLASH_CHUNK {
+            let bulk = remaining - DFLASH_CHUNK;
             let mut error = [0_u8; 4096];
             // SAFETY: pending slice covers bulk * concat_dim f32 values.
             let ok = unsafe {
@@ -1617,7 +1800,17 @@ impl DFlash2 {
         if head_m.rows != self.vocab_size || head_m.width != hidden {
             return Err(format!("DFlash2 target head {head_name} shape mismatch"));
         }
-        let native_head = NativeProjection::matrix(&head_m)?;
+        let _transient_head;
+        let native_head = if head_m.packed.is_none()
+            && (head_m.fractional_q4.is_some() || head_m.native_quant.is_some())
+        {
+            let (pk, np) = target.pack_transient_projection(head_name)?;
+            _transient_head = Some(pk);
+            np
+        } else {
+            _transient_head = None;
+            NativeProjection::matrix(&head_m)?
+        };
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
         session.out_hidden.resize(drafts * hidden, 0.0);
@@ -1703,7 +1896,7 @@ impl DFlash2 {
             }
         }
 
-        let mut probs = [0.0f32; 8];
+        let mut probs = [0.0f32; DFLASH_CHUNK];
         let (mut tokens, n_probs) = if self.use_selector {
             self.select_candidates(
                 anchor,
@@ -1799,8 +1992,8 @@ impl DFlash2 {
         let mut remaining = session.pending.len() / concat_dim;
         let mut bulk_ingested = false;
 
-        if remaining > 8 {
-            let bulk = remaining - 8;
+        if remaining > DFLASH_CHUNK {
+            let bulk = remaining - DFLASH_CHUNK;
             let mut error = [0_u8; 4096];
             // SAFETY: pending slice covers bulk * concat_dim f32 values.
             let ok = unsafe {
@@ -1850,7 +2043,17 @@ impl DFlash2 {
         if head_m.rows != self.vocab_size || head_m.width != hidden {
             return Err(format!("DFlash2 target head {head_name} shape mismatch"));
         }
-        let native_head = NativeProjection::matrix(&head_m)?;
+        let _transient_head;
+        let native_head = if head_m.packed.is_none()
+            && (head_m.fractional_q4.is_some() || head_m.native_quant.is_some())
+        {
+            let (pk, np) = target.pack_transient_projection(head_name)?;
+            _transient_head = Some(pk);
+            np
+        } else {
+            _transient_head = None;
+            NativeProjection::matrix(&head_m)?
+        };
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
         session.out_hidden.resize(drafts * hidden, 0.0);
@@ -2019,11 +2222,8 @@ impl DFlash2 {
     ) -> Result<DraftTree, String> {
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let pred_bytes = &self.mmap[self.pred_cb.clone()];
-        let succ_bytes = &self.mmap[self.succ_cb.clone()];
-        let row_bytes = rank * 2;
         if self.use_selector {
-            self.prefetch_codebook_rows(anchor, &topk_ids[..drafts * k], row_bytes);
+            self.prefetch_codebook_rows(anchor, &topk_ids[..drafts * k]);
         }
         let hist = &suffix.history;
         let hist_len = hist.len();
@@ -2116,19 +2316,15 @@ impl DFlash2 {
                 let mut max_s = f32::NEG_INFINITY;
                 let mut best_c = 0usize;
                 if self.use_selector {
-                    let p_off = pred_tok * row_bytes;
-                    let p_raw = &pred_bytes[p_off..p_off + row_bytes];
                     let proj_row = &proj[dep * rank..(dep + 1) * rank];
-                    bf16_mul_f32(&mut ph[..rank], proj_row, p_raw);
+                    self.mul_pred_codebook(pred_tok, proj_row, &mut ph[..rank])?;
                     for c in 0..k {
                         let cid = topk_ids[dep * k + c] as usize;
-                        let u_val = topk_vals[dep * k + c];
+                        let u_val = topk_vals[dep * k + c] * self.output_multiplier;
                         if cid >= self.vocab_size || !u_val.is_finite() {
                             return Err("invalid DFlash2 top-k candidate".into());
                         }
-                        let s_off = cid * row_bytes;
-                        let s_raw = &succ_bytes[s_off..s_off + row_bytes];
-                        let edge = bf16_dot_f32(&ph[..rank], s_raw);
+                        let edge = self.dot_succ_codebook(cid, &ph[..rank])?;
                         let u_eff = if self.softcap > 0.0 && !self.softcap_after {
                             self.softcap * (u_val / self.softcap).tanh()
                         } else {
@@ -2155,7 +2351,12 @@ impl DFlash2 {
                     }
                 } else {
                     for c in 0..k {
-                        let sc = topk_vals[dep * k + c];
+                        let u_val = topk_vals[dep * k + c] * self.output_multiplier;
+                        let sc = if self.softcap > 0.0 {
+                            self.softcap * (u_val / self.softcap).tanh()
+                        } else {
+                            u_val
+                        };
                         scores[c] = sc;
                         if sc > max_s {
                             max_s = sc;
@@ -2321,61 +2522,96 @@ impl DFlash2 {
         })
     }
 
-    fn prefetch_codebook_rows(&self, anchor: u32, topk_ids: &[u32], row_bytes: usize) {
-        let fd = self._file.as_raw_fd();
-        let mut bits = self.prefetched_pages.borrow_mut();
-        let mut fds = Vec::new();
-        let mut offs = Vec::new();
-        let mut lens = Vec::new();
-        let rb = row_bytes as i32;
-        let mut push_off = |off: usize| {
-            let pg0 = off >> 14;
-            let pg1 = (off + row_bytes - 1) >> 14;
-            let mut any_new = false;
-            for pg in pg0..=pg1 {
-                let wi = pg >> 6;
-                let mask = 1u64 << (pg & 63);
-                if wi < bits.len() && (bits[wi] & mask) == 0 {
-                    bits[wi] |= mask;
-                    any_new = true;
+    fn prefetch_codebook_rows(&self, anchor: u32, topk_ids: &[u32]) {
+        let mut items: Vec<(usize, &str, usize)> = Vec::with_capacity(1 + topk_ids.len() * 2);
+        match &self.codebooks {
+            CodebookStorage::None => return,
+            CodebookStorage::Bf16Direct { pred_name, succ_name, pred_id, succ_id } => {
+                if (anchor as usize) < self.vocab_size {
+                    items.push((*pred_id, pred_name.as_str(), anchor as usize));
+                }
+                for &cid in topk_ids {
+                    let idx = cid as usize;
+                    if idx < self.vocab_size {
+                        items.push((*succ_id, succ_name.as_str(), idx));
+                        items.push((*pred_id, pred_name.as_str(), idx));
+                    }
                 }
             }
-            if any_new {
-                fds.push(fd);
-                offs.push(off as i64);
-                lens.push(rb);
-            }
-        };
-        if (anchor as usize) < self.vocab_size {
-            push_off(self.pred_cb.start + anchor as usize * row_bytes);
-        }
-        for &cid in topk_ids {
-            let idx = cid as usize;
-            if idx < self.vocab_size {
-                push_off(self.succ_cb.start + idx * row_bytes);
-                push_off(self.pred_cb.start + idx * row_bytes);
+            CodebookStorage::QuantRow { pred_base, succ_base, pred_id, succ_id } => {
+                if (anchor as usize) < self.vocab_size {
+                    items.push((*pred_id, pred_base.as_str(), anchor as usize));
+                }
+                for &cid in topk_ids {
+                    let idx = cid as usize;
+                    if idx < self.vocab_size {
+                        items.push((*succ_id, succ_base.as_str(), idx));
+                        items.push((*pred_id, pred_base.as_str(), idx));
+                    }
+                }
             }
         }
-        drop(bits);
-        if !fds.is_empty() {
-            // SAFETY: valid slices of identical length `fds.len()`.
-            unsafe {
-                crate::checkpoint::emlx_rdadvise_batch(fds.as_ptr(), offs.as_ptr(), lens.as_ptr(), fds.len());
+        self.draft_ckpt.prefetch_rows_by_id(&items);
+    }
+
+    fn mul_pred_codebook(&self, pred_tok: usize, proj_row: &[f32], dst: &mut [f32]) -> Result<(), String> {
+        let rank = dst.len();
+        match &self.codebooks {
+            CodebookStorage::Bf16Direct { pred_name, .. } => {
+                let (_, _, pred_bytes) = self.draft_ckpt.raw_tensor(pred_name)?;
+                let row_bytes = rank * 2;
+                let off = pred_tok * row_bytes;
+                bf16_mul_f32(dst, proj_row, &pred_bytes[off..off + row_bytes]);
+                Ok(())
+            }
+            CodebookStorage::QuantRow { pred_base, pred_id, .. } => {
+                let mut row = Vec::with_capacity(rank);
+                self.draft_ckpt.row_into_by_id(*pred_id, pred_base, pred_tok, &mut row)?;
+                for ((d, &p), &r) in dst.iter_mut().zip(proj_row).zip(&row) {
+                    *d = p * r;
+                }
+                Ok(())
+            }
+            CodebookStorage::None => {
+                dst.fill(0.0);
+                Ok(())
             }
         }
     }
 
-    fn select_unary(&self, drafts: usize, topk_ids: &[u32], topk_vals: &[f32], probs: &mut [f32; 8]) -> (Vec<u32>, usize) {
+    fn dot_succ_codebook(&self, succ_tok: usize, ph: &[f32]) -> Result<f32, String> {
+        let rank = ph.len();
+        match &self.codebooks {
+            CodebookStorage::Bf16Direct { succ_name, .. } => {
+                let (_, _, succ_bytes) = self.draft_ckpt.raw_tensor(succ_name)?;
+                let row_bytes = rank * 2;
+                let off = succ_tok * row_bytes;
+                Ok(bf16_dot_f32(ph, &succ_bytes[off..off + row_bytes]))
+            }
+            CodebookStorage::QuantRow { succ_base, succ_id, .. } => {
+                let mut row = Vec::with_capacity(rank);
+                self.draft_ckpt.row_into_by_id(*succ_id, succ_base, succ_tok, &mut row)?;
+                Ok(ph.iter().zip(&row).map(|(&a, &b)| a * b).sum())
+            }
+            CodebookStorage::None => Ok(0.0),
+        }
+    }
+
+    fn select_unary(&self, drafts: usize, topk_ids: &[u32], topk_vals: &[f32], probs: &mut [f32; DFLASH_CHUNK]) -> (Vec<u32>, usize) {
         let k = self.cfg.selector_top_k as usize;
         let mut out = Vec::with_capacity(drafts);
         let mut cum_prob = 1.0f32;
         for p in 0..drafts {
             let best_id = topk_ids[p * k];
-            let best_val = topk_vals[p * k];
+            let scale_v = |v: f32| {
+                let s = v * self.output_multiplier;
+                if self.softcap > 0.0 { self.softcap * (s / self.softcap).tanh() } else { s }
+            };
+            let best_val = scale_v(topk_vals[p * k]);
             if self.min_cum_prob > 0.0 || self.throughput_sizing {
                 let mut denom = 0.0f32;
                 for c in 0..k {
-                    denom += (topk_vals[p * k + c] - best_val).exp();
+                    denom += (scale_v(topk_vals[p * k + c]) - best_val).exp();
                 }
                 let prob = 1.0 / denom;
                 probs[p] = prob;
@@ -2400,35 +2636,28 @@ impl DFlash2 {
         topk_ids: &[u32],
         topk_vals: &[f32],
         ph: &mut [f32],
-        probs: &mut [f32; 8],
+        probs: &mut [f32; DFLASH_CHUNK],
     ) -> Result<(Vec<u32>, usize), String> {
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let pred_bytes = &self.mmap[self.pred_cb.clone()];
-        let succ_bytes = &self.mmap[self.succ_cb.clone()];
-        let row_bytes = rank * 2;
-        self.prefetch_codebook_rows(anchor, &topk_ids[..drafts * k], row_bytes);
+        self.prefetch_codebook_rows(anchor, &topk_ids[..drafts * k]);
         let mut pred = anchor as usize;
         let mut scores = [0.0f32; 16];
         let mut out = Vec::with_capacity(drafts);
         let mut cum_prob = 1.0f32;
 
         for p in 0..drafts {
-            let p_off = pred * row_bytes;
-            let p_raw = &pred_bytes[p_off..p_off + row_bytes];
             let proj_row = &proj[p * rank..(p + 1) * rank];
-            bf16_mul_f32(&mut ph[..rank], proj_row, p_raw);
+            self.mul_pred_codebook(pred, proj_row, &mut ph[..rank])?;
             let mut best_score = f32::NEG_INFINITY;
             let mut best_id = self.vocab_size as u32;
             for c in 0..k {
                 let cid = topk_ids[p * k + c] as usize;
-                let u_val = topk_vals[p * k + c];
+                let u_val = topk_vals[p * k + c] * self.output_multiplier;
                 if cid >= self.vocab_size || !u_val.is_finite() {
                     return Err("invalid DFlash2 top-k candidate".into());
                 }
-                let s_off = cid * row_bytes;
-                let s_raw = &succ_bytes[s_off..s_off + row_bytes];
-                let edge = bf16_dot_f32(&ph[..rank], s_raw);
+                let edge = self.dot_succ_codebook(cid, &ph[..rank])?;
                 let u_eff = if self.softcap > 0.0 && !self.softcap_after {
                     self.softcap * (u_val / self.softcap).tanh()
                 } else {

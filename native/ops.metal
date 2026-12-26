@@ -4039,8 +4039,8 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
                                              uint3 tgid, uint lane, uint sg, uint nsg) {
     constexpr float kLog2E = 1.4426950408889634f;
     constexpr float kLn2   = 0.6931471805599453f;
-    uint n_splits = p.splits & 0xFFFFu;
-    uint k_base_blk = (p.splits >> 16) & 0xFFFu;
+    uint n_splits = p.splits & 0xFFu;
+    uint k_base_blk = p.splits >> 8;
     uint s = tgid.x;
     uint kh = tgid.y;
     uint qt = tgid.z;
@@ -11617,8 +11617,8 @@ static inline void ops_attn_split_nax_impl(device const float *q_buf,
     constexpr int BM = 32, BK = 64, BD = 128, NSG = 4;
     constexpr float kLog2E = 1.4426950408889634f;
     constexpr float kLn2   = 0.6931471805599453f;
-    uint n_splits = p.splits & 0xFFFFu;
-    uint k_base_blk = (p.splits >> 16) & 0xFFFu;
+    uint n_splits = p.splits & 0xFFu;
+    uint k_base_blk = p.splits >> 8;
     uint s = tgid.x;
     uint kh = tgid.y;
     uint qt = tgid.z;
@@ -12293,11 +12293,15 @@ struct OpsQkRopeParams {
     uint pad0;
 };
 
-// In-place per-head RMSNorm (shared `gamma[head_dim]`) + NeoX half-split RoPE.
+// In-place per-head RMSNorm (`has_norm == 1`: shared `gamma[head_dim]`; `has_norm == 2`:
+// scaleless RMSNorm * `scale_factor` passed as float bits in `pad0`, default 1.0) +
+// optional NeoX half-split RoPE (skipped when `rope_theta <= 0.0f` for NoPE layers,
+// tree-depth-aware when `tm.tree_mode != 0u`).
 // Grid: (n_heads, count, 1), TG = 32 (1 SIMD/head, supports head_dim <= 256 even).
 kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
                              device const float *gamma [[buffer(1)]],
                              constant OpsQkRopeParams &p [[buffer(2)]],
+                             constant OpsTreeMeta &tm [[buffer(3)]],
                              uint2 tgid [[threadgroup_position_in_grid]],
                              uint lane [[thread_index_in_simdgroup]]) {
     uint h = tgid.x;
@@ -12320,18 +12324,30 @@ kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
         }
     }
     float inv = (p.has_norm != 0u) ? rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps) : 1.0f;
-    float pos = float(p.base_pos + t);
+    float scale_no_weight = (p.has_norm == 2u)
+        ? ((p.pad0 != 0u) ? as_type<float>(p.pad0) : 1.0f)
+        : 1.0f;
+    bool do_rope = (p.rope_theta > 0.0f);
+    uint tok_off = (tm.tree_mode != 0u && t < 16u) ? uint(tm.depths[t]) : t;
+    float pos = float(p.base_pos + tok_off);
     float inv_hd = 2.0f / float(p.head_dim);
     for (uint e = 0u; e < pairs; ++e) {
         uint d = e * 32u + lane;
         if (d < half_hd) {
-            float a = lo[e] * inv * ((p.has_norm != 0u) ? gamma[d] : 1.0f);
-            float b = hi[e] * inv * ((p.has_norm != 0u) ? gamma[half_hd + d] : 1.0f);
-            float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
-            float s = sin(ang);
-            float c = cos(ang);
-            buf[base + d]           = a * c - b * s;
-            buf[base + half_hd + d] = b * c + a * s;
+            float ga = (p.has_norm == 1u) ? gamma[d] : scale_no_weight;
+            float gb = (p.has_norm == 1u) ? gamma[half_hd + d] : scale_no_weight;
+            float a = lo[e] * inv * ga;
+            float b = hi[e] * inv * gb;
+            if (do_rope) {
+                float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
+                float s = sin(ang);
+                float c = cos(ang);
+                buf[base + d]           = a * c - b * s;
+                buf[base + half_hd + d] = b * c + a * s;
+            } else {
+                buf[base + d]           = a;
+                buf[base + half_hd + d] = b;
+            }
         }
     }
 }

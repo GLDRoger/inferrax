@@ -1551,7 +1551,7 @@ mod tests {
     }
 
     fn column(data: &[u8]) -> Matrix<'_> {
-        Matrix { width: 1, rows: data.len() / 4, dtype: Dtype::F32, data, affine: None, packed: None, quant: None, native_quant: None }
+        Matrix { width: 1, rows: data.len() / 4, dtype: Dtype::F32, data, affine: None, packed: None, quant: None, native_quant: None, fractional_q4: None }
     }
 
     #[test]
@@ -1623,7 +1623,7 @@ mod tests {
                 let mut jobs: Vec<_> = rows.iter().map(|&rows| Matrix {
                     width, rows, ..column(&data[..rows * width * 4])
                 }).collect();
-                jobs.push(Matrix { width: values, rows: width, dtype: Dtype::U32, data: &codes, affine, packed: binding, quant: None, native_quant: None });
+                jobs.push(Matrix { width: values, rows: width, dtype: Dtype::U32, data: &codes, affine, packed: binding, quant: None, native_quant: None, fractional_q4: None });
                 let mut out = Vec::new();
                 for chunk in xs.chunks(batch) {
                     out.extend(state.steps(&gpu, &jobs, chunk, out.len(), 0.).unwrap());
@@ -1790,7 +1790,7 @@ mod tests {
         let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let (qb, kb, vb, ob) = (to_bytes(&q_w), to_bytes(&k_w), to_bytes(&v_w), to_bytes(&o_w));
         fn mat(rows: usize, width: usize, data: &[u8]) -> Matrix<'_> {
-            Matrix { rows, width, dtype: Dtype::F32, data, affine: None, packed: None, quant: None, native_quant: None }
+            Matrix { rows, width, dtype: Dtype::F32, data, affine: None, packed: None, quant: None, native_quant: None, fractional_q4: None }
         }
         let jobs = [mat(16, 4, &qb), mat(4, 4, &kb), mat(4, 4, &vb), mat(4, 8, &ob)];
 

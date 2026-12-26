@@ -163,9 +163,30 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
                     || m.quant.is_some_and(|(f, _)| f.nominal_bits() > 4)
             })
         });
-    let host_gib = total_memory_bytes() >> 30;
+    let host_bytes = total_memory_bytes();
+    let host_gib = host_bytes >> 30;
     let low_ram = host_gib > 0 && host_gib < 40;
-    let shared_bytes = if model_type == "mistral_large5" {
+    let shared_bytes = if matches!(model_type, "muse_glimmer" | "muse_glimmer_text") {
+        // Dense transformer: size shared cache from actual non-vision, non-embedding weight bytes
+        // (+16% for BF16 g64 scale/bias expansion & alignment) bounded to <= 78% of host RAM (`0 B` swap).
+        let mut raw_bytes: u64 = 0;
+        for (name, dtype, shape) in model.tensors() {
+            if name.contains("vision") || name.contains("embed_tokens") || name.contains("perception") {
+                continue;
+            }
+            let elems: u64 = shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d as u64)).unwrap_or(0);
+            raw_bytes = raw_bytes.saturating_add(elems.saturating_mul(dtype.bitsize() as u64).div_ceil(8));
+        }
+        let needed = (raw_bytes.saturating_mul(116) / 100).max(2048 << 20);
+        let ram_cap = if host_bytes > 0 {
+            let pct = host_bytes.saturating_mul(78) / 100;
+            let headroom = host_bytes.saturating_sub(6 << 30);
+            pct.max(headroom).min(host_bytes.saturating_sub(2 << 30)).max(2048 << 20)
+        } else {
+            needed
+        };
+        usize::try_from(needed.min(ram_cap)).unwrap_or(2048 << 20)
+    } else if model_type == "mistral_large5" {
         if low_ram { 4096 << 20 } else { 6144 << 20 }
     } else if matches!(model_type, "inkling2" | "inkling2_text") {
         if low_ram { 3072 << 20 } else { 4096 << 20 }
@@ -178,7 +199,7 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     } else {
         2048 << 20
     };
-    let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5") {
+    let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5" | "muse_glimmer" | "muse_glimmer_text") {
         0
     } else {
         default_expert_cache_bytes()
@@ -270,6 +291,7 @@ impl ChatFormatter {
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
+            TemplateKind::MuseGlimmer => "muse_glimmer",
             TemplateKind::Raw => "raw",
         }
     }
@@ -340,6 +362,7 @@ enum TemplateKind {
     ChatMl,
     Mistral,
     Inkling2,
+    MuseGlimmer,
     Raw,
 }
 
@@ -379,6 +402,11 @@ struct ChatTokenizer {
     ink_content_thinking: Option<u32>,
     ink_content_xml: Option<u32>,
     ink_content_tool_json: Option<u32>,
+    muse_start: Option<u32>,
+    muse_message: Option<u32>,
+    muse_eom: Option<u32>,
+    muse_eot: Option<u32>,
+    muse_end_of_text: Option<u32>,
 }
 
 impl ChatTokenizer {
@@ -434,8 +462,19 @@ impl ChatTokenizer {
         let ink_content_thinking = tokenizer.token_to_id("<|content_thinking|>");
         let ink_content_xml = tokenizer.token_to_id("<|content_xml|>");
         let ink_content_tool_json = tokenizer.token_to_id("<|content_invoke_tool_json|>");
+        let muse_start = tokenizer.token_to_id("<|start|>");
+        let muse_message = tokenizer.token_to_id("<|message|>");
+        let muse_eom = tokenizer.token_to_id("<|eom|>");
+        let muse_eot = tokenizer.token_to_id("<|eot|>");
+        let muse_end_of_text = tokenizer.token_to_id("<|end_of_text|>");
 
-        let kind = if model_type.starts_with("inkling2")
+        let kind = if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text")
+            && muse_start.is_some()
+            && muse_message.is_some()
+            && muse_eot.is_some()
+        {
+            TemplateKind::MuseGlimmer
+        } else if model_type.starts_with("inkling2")
             && ink_msg_sys.is_some()
             && ink_msg_user.is_some()
             && ink_msg_model.is_some()
@@ -461,6 +500,12 @@ impl ChatTokenizer {
             TemplateKind::ChatMl
         } else if inst_open.is_some() && inst_close.is_some() {
             TemplateKind::Mistral
+        } else if muse_start.is_some()
+            && muse_message.is_some()
+            && muse_eom.is_some()
+            && muse_eot.is_some()
+        {
+            TemplateKind::MuseGlimmer
         } else {
             TemplateKind::Raw
         };
@@ -501,6 +546,11 @@ impl ChatTokenizer {
             ink_content_thinking,
             ink_content_xml,
             ink_content_tool_json,
+            muse_start,
+            muse_message,
+            muse_eom,
+            muse_eot,
+            muse_end_of_text,
         })
     }
 
@@ -536,6 +586,20 @@ impl ChatTokenizer {
                 }
             }
         }
+        if self.kind == TemplateKind::MuseGlimmer {
+            for stop_tok in ["<|eot|>", "<|end_of_text|>"] {
+                if s.contains(stop_tok) {
+                    s = s.replace(stop_tok, "");
+                }
+            }
+            if strip_inkling_headers {
+                for marker in ["<|start|>", "<|message|>", "<|eom|>"] {
+                    if s.contains(marker) {
+                        s = s.replace(marker, "");
+                    }
+                }
+            }
+        }
         Ok(s)
     }
 
@@ -545,6 +609,8 @@ impl ChatTokenizer {
             || self.im_start == Some(id)
             || self.eos == Some(id)
             || self.ink_end_sampling == Some(id)
+            || (self.kind == TemplateKind::MuseGlimmer
+                && (self.muse_eot == Some(id) || self.muse_end_of_text == Some(id)))
     }
 
     fn extra_eos_ids(&self) -> Vec<u32> {
@@ -555,6 +621,13 @@ impl ChatTokenizer {
         {
             if !out.contains(&id) {
                 out.push(id);
+            }
+        }
+        if self.kind == TemplateKind::MuseGlimmer {
+            for id in [self.muse_eot, self.muse_end_of_text].into_iter().flatten() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
             }
         }
         out
@@ -657,9 +730,11 @@ impl ChatTokenizer {
                 extra_sys.push_str("\nRespond with a single valid JSON object and no surrounding markdown or commentary.");
             }
             ResponseFormat::JsonSchema { name, schema } => {
-                extra_sys.push_str(&format!(
-                    "\nRespond with a single valid JSON object conforming to schema `{name}`: {schema}"
-                ));
+                if self.kind != TemplateKind::MuseGlimmer {
+                    extra_sys.push_str(&format!(
+                        "\nRespond with a single valid JSON object conforming to schema `{name}`: {schema}"
+                    ));
+                }
             }
         }
 
@@ -1268,6 +1343,166 @@ impl ChatTokenizer {
                 }
                 initial_think_close = None;
             }
+            TemplateKind::MuseGlimmer => {
+                if let Some(bos) = self.ink_bos {
+                    ids.push(bos);
+                }
+                let t_start = self.muse_start.unwrap();
+                let t_msg = self.muse_message.unwrap();
+                let t_eot = self.muse_eot.unwrap();
+                let t_eom = self.muse_eom.unwrap_or(t_eot);
+
+                let (mut instructions, rest) = if let Some(first) = messages.first() {
+                    if first.role == "system" || first.role == "developer" {
+                        let norm = muse_esc(&first.content)
+                            .replace("Reasoning effort", "Reasoning strength")
+                            .replace("Reasoning Effort", "Reasoning Strength")
+                            .replace("reasoning effort", "reasoning strength")
+                            .replace("REASONING EFFORT", "REASONING STRENGTH");
+                        (norm, &messages[1..])
+                    } else {
+                        (String::new(), messages)
+                    }
+                } else {
+                    (String::new(), messages)
+                };
+                if !extra_sys.is_empty() {
+                    if !instructions.is_empty() {
+                        instructions.push('\n');
+                    }
+                    instructions.push_str(&muse_esc(extra_sys.trim()));
+                }
+
+                let mut sys_parts: Vec<String> = vec![
+                    "You are an open source large language model trained by Meta Superintelligence Labs".to_owned(),
+                    "Knowledge cutoff: 2026-02-28.".to_owned(),
+                ];
+                if !instructions.is_empty() {
+                    sys_parts.push(instructions.clone());
+                }
+                if !effective_tools.is_empty() {
+                    sys_parts.push(render_muse_tool_defs(effective_tools));
+                }
+                if let ResponseFormat::JsonSchema { schema, .. } = &opts.response_format {
+                    sys_parts.push(format!(
+                        "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                        muse_esc(schema)
+                    ));
+                }
+                if !instructions.to_ascii_lowercase().contains("reasoning strength:") {
+                    let strength = match effort {
+                        "low" | "minimal" | "off" | "none" => 8,
+                        "medium" => 32,
+                        "high" => 256,
+                        "xhigh" | "max" => 512,
+                        _ => 512,
+                    };
+                    sys_parts.push(format!("Reasoning strength: {strength}."));
+                }
+                sys_parts.push(render_muse_valid_recipients(effective_tools));
+
+                ids.push(t_start);
+                ids.extend(self.encode_plain("system")?);
+                ids.push(t_msg);
+                ids.extend(self.encode_plain(&sys_parts.join("\n\n"))?);
+                ids.push(t_eot);
+                boundaries.push(ids.len());
+
+                for (idx, msg) in rest.iter().enumerate() {
+                    let same_next = rest.get(idx + 1).is_some_and(|n| n.role == msg.role);
+                    let end_tok = if same_next { t_eom } else { t_eot };
+                    match msg.role.as_str() {
+                        "system" | "developer" => {
+                            ids.push(t_start);
+                            ids.extend(self.encode_plain(&msg.role)?);
+                            ids.push(t_msg);
+                            ids.extend(self.encode_plain(&muse_esc(&msg.content))?);
+                            ids.push(t_eot);
+                            boundaries.push(ids.len());
+                        }
+                        "user" => {
+                            ids.push(t_start);
+                            ids.extend(self.encode_plain("user")?);
+                            ids.push(t_msg);
+                            let esc_body = muse_esc(&msg.content);
+                            self.encode_content_with_images(&esc_body, vcfg, images, &mut ids, &mut spans)?;
+                            ids.push(t_eot);
+                            boundaries.push(ids.len());
+                        }
+                        "tool" => {
+                            let tname = msg
+                                .name
+                                .as_deref()
+                                .filter(|n| !n.is_empty())
+                                .or_else(|| {
+                                    let tid = msg.tool_call_id.as_deref()?;
+                                    messages.iter().rev().find_map(|prev| {
+                                        (prev.role == "assistant")
+                                            .then_some(&prev.tool_calls)?
+                                            .iter()
+                                            .find_map(|tc| {
+                                                (tc.id == tid && !tc.name.is_empty())
+                                                    .then_some(tc.name.as_str())
+                                            })
+                                    })
+                                })
+                                .or_else(|| msg.tool_call_id.as_deref().filter(|s| !s.is_empty()))
+                                .unwrap_or("tool");
+                            ids.push(t_start);
+                            ids.extend(self.encode_plain(&format!("tool {}", muse_esc_header(tname)))?);
+                            ids.push(t_msg);
+                            ids.extend(self.encode_plain(&format!(
+                                "<tool_output name=\"{}\">\n{}\n</tool_output>",
+                                muse_esc_attr(tname),
+                                muse_esc(&msg.content)
+                            ))?);
+                            ids.push(t_eot);
+                            boundaries.push(ids.len());
+                        }
+                        "assistant" => {
+                            if !msg.reasoning.is_empty() {
+                                ids.push(t_start);
+                                ids.extend(self.encode_plain("assistant to=self")?);
+                                ids.push(t_msg);
+                                ids.extend(self.encode_plain(&muse_esc(&msg.reasoning))?);
+                                ids.push(t_eom);
+                            }
+                            let body = muse_esc(&msg.content);
+                            if !msg.tool_calls.is_empty() {
+                                if !body.is_empty() {
+                                    ids.push(t_start);
+                                    ids.extend(self.encode_plain("assistant to=commentary")?);
+                                    ids.push(t_msg);
+                                    ids.extend(self.encode_plain(&body)?);
+                                    ids.push(t_eom);
+                                }
+                                for (tc_i, tc) in msg.tool_calls.iter().enumerate() {
+                                    ids.push(t_start);
+                                    ids.extend(self.encode_plain(&format!(
+                                        "assistant to={}",
+                                        muse_esc_header(&tc.name)
+                                    ))?);
+                                    ids.push(t_msg);
+                                    ids.extend(self.encode_plain(&render_muse_atem(tc))?);
+                                    ids.push(if tc_i + 1 == msg.tool_calls.len() { end_tok } else { t_eom });
+                                }
+                            } else if !body.is_empty() || msg.reasoning.is_empty() {
+                                ids.push(t_start);
+                                ids.extend(self.encode_plain("assistant to=user")?);
+                                ids.push(t_msg);
+                                ids.extend(self.encode_plain(&body)?);
+                                ids.push(t_eot);
+                            }
+                            boundaries.push(ids.len());
+                        }
+                        other => return Err(format!("unsupported message role: {other}")),
+                    }
+                }
+
+                ids.push(t_start);
+                ids.extend(self.encode_plain("assistant")?);
+                initial_think_close = Some(MUSE_HEADER_SENTINEL);
+            }
             TemplateKind::Raw => {
                 let mut text = String::new();
                 if !extra_sys.is_empty() {
@@ -1826,6 +2061,8 @@ enum OutputChunk {
     ToolCall(ToolCall),
 }
 
+const MUSE_HEADER_SENTINEL: &str = "<|muse_header|>";
+
 struct StreamParser {
     all_ids: Vec<u32>,
     window_start: usize,
@@ -1834,6 +2071,7 @@ struct StreamParser {
     stop_sequences: Vec<String>,
     matched_stop: Option<String>,
     mode: ParseMode,
+    muse_channels: bool,
     think_close: &'static str,
     tool_buf: String,
     tool_string_params: HashMap<String, HashSet<String>>,
@@ -1850,6 +2088,8 @@ enum ParseMode {
     MistralToolCall,
     InklingHeader,
     InklingToolCall,
+    MuseHeader,
+    MuseToolCall,
 }
 
 impl StreamParser {
@@ -1859,6 +2099,14 @@ impl StreamParser {
         initial_think_close: Option<&'static str>,
         parse_tags: bool,
     ) -> Self {
+        let is_muse = parse_tags && initial_think_close == Some(MUSE_HEADER_SENTINEL);
+        let mode = if is_muse {
+            ParseMode::MuseHeader
+        } else if initial_think_close.is_some() {
+            ParseMode::Thinking
+        } else {
+            ParseMode::Text
+        };
         Self {
             all_ids: Vec::new(),
             window_start: 0,
@@ -1869,12 +2117,9 @@ impl StreamParser {
                 .filter(|s| !s.is_empty())
                 .collect(),
             matched_stop: None,
-            mode: if initial_think_close.is_some() {
-                ParseMode::Thinking
-            } else {
-                ParseMode::Text
-            },
-            think_close: initial_think_close.unwrap_or("</think>"),
+            mode,
+            muse_channels: is_muse,
+            think_close: if is_muse { "<|eom|>" } else { initial_think_close.unwrap_or("</think>") },
             tool_buf: String::new(),
             tool_string_params: HashMap::new(),
             parse_tags,
@@ -2011,7 +2256,12 @@ impl StreamParser {
                             out.push(OutputChunk::Thinking(s[..pos].to_owned()));
                         }
                         cursor += pos + close.len();
-                        self.mode = ParseMode::Text;
+                        self.mode = if self.muse_channels && close == "<|eom|>" {
+                            self.tool_buf.clear();
+                            ParseMode::MuseHeader
+                        } else {
+                            ParseMode::Text
+                        };
                     } else {
                         let hold = if eof { 0 } else { suffix_prefix_overlap(s, close) };
                         let emit = s.len() - hold;
@@ -2036,6 +2286,8 @@ impl StreamParser {
                         MistralTool(usize),
                         InklingHeader(usize),
                         InklingTool(usize),
+                        MuseHeader(usize),
+                        MuseTool(usize),
                         Skip(usize),
                     }
                     let mut earliest: Option<(usize, OpenTag)> = None;
@@ -2049,6 +2301,27 @@ impl StreamParser {
                     if let Some(p) = s.find("<|message_model|>") {
                         if earliest.is_none_or(|(best, _)| p < best) {
                             earliest = Some((p, OpenTag::InklingHeader("<|message_model|>".len())));
+                        }
+                    }
+                    if self.muse_channels {
+                        for mtag in ["<|eom|>", "<|start|>"] {
+                            if let Some(p) = s.find(mtag) {
+                                if earliest.is_none_or(|(best, _)| p < best) {
+                                    earliest = Some((p, OpenTag::MuseHeader(mtag.len())));
+                                }
+                            }
+                        }
+                        for end_tag in ["<|eot|>", "<|end_of_text|>"] {
+                            if let Some(p) = s.find(end_tag) {
+                                if earliest.is_none_or(|(best, _)| p < best) {
+                                    earliest = Some((p, OpenTag::Skip(end_tag.len())));
+                                }
+                            }
+                        }
+                        if let Some(p) = s.find("<atem:function_calls>") {
+                            if earliest.is_none_or(|(best, _)| p < best) {
+                                earliest = Some((p, OpenTag::MuseTool("<atem:function_calls>".len())));
+                            }
                         }
                     }
                     for skip_tag in [
@@ -2102,6 +2375,23 @@ impl StreamParser {
                             self.tool_buf.clear();
                             self.mode = ParseMode::InklingHeader;
                         }
+                        Some((p, OpenTag::MuseHeader(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::MuseHeader;
+                        }
+                        Some((p, OpenTag::MuseTool(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.tool_buf.push_str("<atem:function_calls>");
+                            self.mode = ParseMode::MuseToolCall;
+                        }
                         Some((p, OpenTag::XmlTool(len))) => {
                             if p > 0 {
                                 out.push(OutputChunk::Text(s[..p].to_owned()));
@@ -2141,6 +2431,20 @@ impl StreamParser {
                             let hold = if eof {
                                 0
                             } else {
+                                let muse_hold = if self.muse_channels {
+                                    [
+                                        suffix_prefix_overlap(s, "<|eom|>"),
+                                        suffix_prefix_overlap(s, "<|start|>"),
+                                        suffix_prefix_overlap(s, "<|eot|>"),
+                                        suffix_prefix_overlap(s, "<|end_of_text|>"),
+                                        suffix_prefix_overlap(s, "<atem:function_calls>"),
+                                    ]
+                                    .into_iter()
+                                    .max()
+                                    .unwrap_or(0)
+                                } else {
+                                    0
+                                };
                                 REASONING_TAGS
                                     .iter()
                                     .map(|&(open, _)| suffix_prefix_overlap(s, open))
@@ -2153,6 +2457,7 @@ impl StreamParser {
                                         suffix_prefix_overlap(s, "<|content_invoke_tool_json|>"),
                                         suffix_prefix_overlap(s, "<tool_call>"),
                                         suffix_prefix_overlap(s, "[TOOL_CALLS]"),
+                                        muse_hold,
                                     ])
                                     .max()
                                     .unwrap_or(0)
@@ -2423,9 +2728,334 @@ impl StreamParser {
                     }
                     break;
                 }
+                ParseMode::MuseHeader => {
+                    // Muse Glimmer channel header: optional `<|eom|><|start|>assistant` +
+                    // ` to=<recipient><|message|>`.
+                    self.tool_buf.push_str(s);
+                    if let Some(pos) = self.tool_buf.find("<|message|>") {
+                        let hdr = self.tool_buf[..pos].to_owned();
+                        let remainder = self.tool_buf[pos + "<|message|>".len()..].to_owned();
+                        self.tool_buf.clear();
+                        let recipient = extract_muse_recipient(&hdr);
+                        match recipient {
+                            Some("self") => {
+                                self.think_close = "<|eom|>";
+                                self.mode = ParseMode::Thinking;
+                            }
+                            Some("user") | Some("commentary") | None => {
+                                self.mode = ParseMode::Text;
+                            }
+                            Some(_) => {
+                                self.mode = ParseMode::MuseToolCall;
+                            }
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof || self.tool_buf.len() > 160 {
+                        let raw = std::mem::take(&mut self.tool_buf);
+                        let cleaned = raw
+                            .replace("<|eom|>", "")
+                            .replace("<|eot|>", "")
+                            .replace("<|start|>", "")
+                            .replace("<|end_of_text|>", "");
+                        self.mode = ParseMode::Text;
+                        if !cleaned.trim().is_empty() {
+                            out.push(OutputChunk::Text(cleaned));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                ParseMode::MuseToolCall => {
+                    self.tool_buf.push_str(s);
+                    let close_end = self
+                        .tool_buf
+                        .find("</atem:function_calls>")
+                        .map(|p| (p + "</atem:function_calls>".len(), true))
+                        .or_else(|| self.tool_buf.find("<|eom|>").map(|p| (p, false)));
+                    if let Some((end_pos, is_atem_close)) = close_end {
+                        let body = self.tool_buf[..end_pos].to_owned();
+                        let skip = if is_atem_close { end_pos } else { end_pos + "<|eom|>".len() };
+                        let remainder = self.tool_buf[skip..].to_owned();
+                        self.tool_buf.clear();
+                        self.mode = ParseMode::MuseHeader;
+                        let str_params = &self.tool_string_params;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_atem_tool_calls(&body, Some(str_params), || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else if !body.trim().is_empty() {
+                            out.push(OutputChunk::Text(body));
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof && !self.tool_buf.is_empty() {
+                        let body = std::mem::take(&mut self.tool_buf);
+                        self.mode = ParseMode::Text;
+                        let str_params = &self.tool_string_params;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_atem_tool_calls(&body, Some(str_params), || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else if !body.trim().is_empty() {
+                            out.push(OutputChunk::Text(body));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
     }
+}
+
+fn muse_esc(value: &str) -> String {
+    value
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn muse_esc_header(value: &str) -> String {
+    muse_esc(value).replace(['\r', '\n'], " ")
+}
+
+fn muse_esc_attr(value: &str) -> String {
+    muse_esc_header(value)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn muse_unesc_attr(value: &str) -> String {
+    value
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+fn render_muse_atem(tc: &ToolCall) -> String {
+    let mut s = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        muse_esc_attr(&tc.name)
+    );
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tc.arguments_json) {
+        for (k, v) in map {
+            s.push_str(&format!("<atem:parameter name=\"{}\">", muse_esc_attr(&k)));
+            match v {
+                Value::Bool(b) => s.push_str(if b { "true" } else { "false" }),
+                Value::Null => s.push_str("null"),
+                Value::String(txt) => s.push_str(&muse_esc(&txt)),
+                Value::Number(n) => s.push_str(&muse_esc(&n.to_string())),
+                Value::Array(_) | Value::Object(_) => {
+                    s.push_str(&muse_esc(&serde_json::to_string(&v).unwrap_or_default()));
+                }
+            }
+            s.push_str("</atem:parameter>\n");
+        }
+    }
+    s.push_str("</atem:invoke>\n</atem:function_calls>");
+    s
+}
+
+fn render_muse_fn_line(tool: &ToolSpec) -> String {
+    let name_json = serde_json::to_string(&tool.name).unwrap_or_else(|_| "\"\"".to_owned());
+    let desc_json = serde_json::to_string(&tool.description).unwrap_or_else(|_| "\"\"".to_owned());
+    let p_str = match &tool.parameters {
+        Value::Object(map) if map.is_empty() => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_owned()
+        }
+        Value::Object(map) if !map.contains_key("additionalProperties") => {
+            let raw = serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_owned());
+            if let Some(prefix) = raw.strip_suffix('}') {
+                format!("{prefix}, \"additionalProperties\": false}}")
+            } else {
+                raw
+            }
+        }
+        Value::Null => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_owned()
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+    };
+    format!(
+        "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+        muse_esc(&name_json),
+        muse_esc(&desc_json),
+        muse_esc(&p_str)
+    )
+}
+
+fn render_muse_tool_defs(tools: &[ToolSpec]) -> String {
+    let mut out = String::from(
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+         You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+         <atem:function_calls>\n\
+         <atem:invoke name=\"$FUNCTION_NAME\">\n\
+         <atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n\
+         ...\n\
+         </atem:invoke>\n\
+         </atem:function_calls>\n\n\
+         String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
+         Here are the functions available in JSONSchema format:\n\
+         // Tool metadata\n\
+         {\"name\": \"\", \"description\": \"\"}\n\
+         // Function schemas",
+    );
+    for t in tools {
+        out.push_str(&render_muse_fn_line(t));
+    }
+    out.push_str(
+        "\n\n\
+         Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n\
+         (If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n\
+         to=example_tool_name_1.example_function_name_1\n\n\
+         <atem:function_calls>\n\
+         <atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n\
+         <atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n\
+         </atem:invoke>\n\
+         </atem:function_calls>\n\n\
+         to=example_tool_name_2.example_function_name_2\n\n\
+         <atem:function_calls>\n\
+         <atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n\
+         <atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n\
+         that can span\n\
+         \"multiple\" lines\n\
+         </atem:parameter>\n\
+         <atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n\
+         </atem:invoke>\n\
+         </atem:function_calls>\n\n\
+         Tool Use Constraints:\n\
+         You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+    );
+    out
+}
+
+fn render_muse_valid_recipients(tools: &[ToolSpec]) -> String {
+    let mut recipients: Vec<String> = vec!["\"self\"".to_owned(), "\"commentary\"".to_owned()];
+    let mut out = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    if let Some(first) = tools.first() {
+        let label = format!("[func_name] (e.g., {})", first.name);
+        recipients.push(format!("\"{}\"", muse_esc_header(&label)));
+        out.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recipients.push("\"user\"".to_owned());
+    out.push_str(
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+         # Valid recipients: ",
+    );
+    out.push_str(&recipients.join(", "));
+    out.push('.');
+    out
+}
+
+fn extract_muse_recipient(header: &str) -> Option<&str> {
+    let pos = header.rfind("to=")?;
+    let rest = header[pos + 3..].trim();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '<')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn parse_atem_tool_calls<F: FnMut() -> String>(
+    body: &str,
+    tool_string_params: Option<&HashMap<String, HashSet<String>>>,
+    mut next_id: F,
+) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = body;
+    while let Some(inv_start) = rest.find("<atem:invoke") {
+        let after_tag = &rest[inv_start + "<atem:invoke".len()..];
+        let Some(gt) = after_tag.find('>') else { break };
+        let attrs = &after_tag[..gt];
+        let after_open = &after_tag[gt + 1..];
+        let inv_end = after_open.find("</atem:invoke>").unwrap_or(after_open.len());
+        let inner = &after_open[..inv_end];
+        rest = if inv_end + "</atem:invoke>".len() <= after_open.len() {
+            &after_open[inv_end + "</atem:invoke>".len()..]
+        } else {
+            ""
+        };
+        let Some(name_raw) = extract_xml_attr(attrs, "name") else { continue };
+        let name = muse_unesc_attr(name_raw).trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let str_set = tool_string_params.and_then(|m| m.get(&name));
+        let mut args = serde_json::Map::new();
+        let mut p_rest = inner;
+        while let Some(ps) = p_rest.find("<atem:parameter") {
+            let p_after = &p_rest[ps + "<atem:parameter".len()..];
+            let Some(pgt) = p_after.find('>') else { break };
+            let p_attrs = &p_after[..pgt];
+            let p_body_start = &p_after[pgt + 1..];
+            let Some(pe) = p_body_start.find("</atem:parameter>") else { break };
+            let raw_val = &p_body_start[..pe];
+            p_rest = &p_body_start[pe + "</atem:parameter>".len()..];
+            let Some(pname_raw) = extract_xml_attr(p_attrs, "name") else { continue };
+            let pname = muse_unesc_attr(pname_raw);
+            let is_str_schema = str_set.is_some_and(|s| s.contains(&pname));
+            let val = if is_str_schema {
+                Value::String(raw_val.to_owned())
+            } else {
+                let trimmed = raw_val.trim();
+                if trimmed.is_empty() {
+                    Value::String(raw_val.to_owned())
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(v @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_))) => v,
+                        _ => Value::String(raw_val.to_owned()),
+                    }
+                }
+            };
+            args.insert(pname, val);
+        }
+        calls.push(ToolCall {
+            id: next_id(),
+            name,
+            arguments_json: serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".to_owned()),
+        });
+    }
+    calls
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let pat = format!("{key}={quote}");
+        if let Some(pos) = attrs.find(&pat) {
+            let start = pos + pat.len();
+            if let Some(end) = attrs[start..].find(quote) {
+                return Some(&attrs[start..start + end]);
+            }
+        }
+    }
+    None
 }
 
 /// Largest suffix of `haystack` (in bytes, on a UTF-8 char boundary) that is a strict prefix of `needle`.
@@ -2797,7 +3427,7 @@ impl Server {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
-                    let (rec_shared, _) = recommended_cache_budgets(&model);
+                    let (rec_shared, rec_expert) = recommended_cache_budgets(&model);
                     let shared_budget = if !cfg_for_thread.shared_cache_explicit
                         && cfg_for_thread.shared_cache_bytes == (2048 << 20)
                     {
@@ -2805,10 +3435,15 @@ impl Server {
                     } else {
                         cfg_for_thread.shared_cache_bytes
                     };
+                    let expert_budget = if rec_expert == 0 && cfg_for_thread.expert_cache_bytes == default_expert_cache_bytes() {
+                        0
+                    } else {
+                        cfg_for_thread.expert_cache_bytes
+                    };
                     model.set_target_quant(cfg_for_thread.target_quant);
                     model.set_act_quant(cfg_for_thread.act_quant);
                     model.set_shared_cache_bytes(shared_budget);
-                    model.set_expert_cache_bytes(cfg_for_thread.expert_cache_bytes)?;
+                    model.set_expert_cache_bytes(expert_budget)?;
                     if model_type == "mistral_large5" {
                         model.preflight_expert_slab()?;
                     }
@@ -3310,6 +3945,7 @@ impl Server {
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
+            TemplateKind::MuseGlimmer => "muse_glimmer",
             TemplateKind::Raw => "raw",
         }
     }
@@ -3333,6 +3969,7 @@ impl Server {
                 | TemplateKind::Qwen35
                 | TemplateKind::Mistral
                 | TemplateKind::Inkling2
+                | TemplateKind::MuseGlimmer
         )
     }
 
@@ -3723,7 +4360,11 @@ fn anthropic_error(stream: &mut TcpStream, status: u16, reason: &str, err_type: 
 fn model_card_json(state: &SharedState, id: &str) -> Value {
     let supports_thinking = matches!(
         state.tokenizer.kind,
-        TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral | TemplateKind::Inkling2
+        TemplateKind::Qwen4
+            | TemplateKind::Qwen35
+            | TemplateKind::Mistral
+            | TemplateKind::Inkling2
+            | TemplateKind::MuseGlimmer
     );
     let mut card = build_model_card_with_vision(
         id,
@@ -3895,6 +4536,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 TemplateKind::ChatMl => "chatml",
                 TemplateKind::Mistral => "mistral",
                 TemplateKind::Inkling2 => "inkling2",
+                TemplateKind::MuseGlimmer => "muse_glimmer",
                 TemplateKind::Raw => "raw",
             };
             let mut health = json!({
@@ -4009,6 +4651,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     TemplateKind::ChatMl => "chatml",
                     TemplateKind::Mistral => "mistral",
                     TemplateKind::Inkling2 => "inkling2",
+                    TemplateKind::MuseGlimmer => "muse_glimmer",
                     TemplateKind::Raw => "raw",
                 }
                 .to_owned(),
@@ -8453,5 +9096,194 @@ mod tests {
         assert!(parse_max_tokens(&json!({"max_tokens": "ten"}), &["max_tokens"], 256, 1024).is_err());
         assert_eq!(parse_max_tokens(&json!({"max_tokens": null}), &["max_tokens"], 256, 1024).unwrap(), 256);
         assert_eq!(parse_max_tokens(&json!({"max_tokens": 999999}), &["max_tokens"], 256, 1024).unwrap(), 1024);
+    }
+
+    #[test]
+    fn muse_glimmer_template_and_stream_parser_parity() {
+        let specials = [
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|start|>",
+            "<|message|>",
+            "<|eom|>",
+            "<|eot|>",
+        ];
+        let tok = load_chat_tokenizer("muse_glimmer", &specials, vec![]);
+        assert_eq!(tok.kind, TemplateKind::MuseGlimmer);
+
+        // Verify EOS policy: `<|eot|>` and `<|end_of_text|>` stop generation; `<|eom|>` does NOT.
+        let id_end = tok.muse_end_of_text.unwrap();
+        let id_eom = tok.muse_eom.unwrap();
+        let id_eot = tok.muse_eot.unwrap();
+        assert!(tok.is_eos(id_eot), "<|eot|> must be EOS");
+        assert!(tok.is_eos(id_end), "<|end_of_text|> must be EOS");
+        assert!(!tok.is_eos(id_eom), "<|eom|> must NOT be EOS (channel transition token)");
+
+        // Verify `muse_glimmer_text` also selects `TemplateKind::MuseGlimmer`.
+        let tok_text = load_chat_tokenizer("muse_glimmer_text", &specials, vec![]);
+        assert_eq!(tok_text.kind, TemplateKind::MuseGlimmer);
+
+        // Reasoning strength ladder matches Meta's official `test_glimmer_1_5_tokenizer.py`.
+        let simple_msg = vec![ChatMessage {
+            role: "user".into(),
+            content: "Hello".into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            name: None,
+            tool_call_id: None,
+        }];
+        for (eff, expected) in [
+            ("", "Reasoning strength: 512."),
+            ("low", "Reasoning strength: 8."),
+            ("medium", "Reasoning strength: 32."),
+            ("high", "Reasoning strength: 256."),
+            ("xhigh", "Reasoning strength: 512."),
+        ] {
+            let (ids, sentinel, _, _) = tok
+                .render_chat_multimodal(&simple_msg, &[], eff, &RenderOptions::default(), None, &[])
+                .unwrap();
+            assert_eq!(sentinel, Some(MUSE_HEADER_SENTINEL));
+            let rendered = tok.decode_ids_mode(&ids, false).unwrap();
+            assert!(
+                rendered.contains(expected),
+                "effort={eff:?} missing {expected:?} in:\n{rendered}"
+            );
+            assert!(
+                rendered.ends_with("<|start|>assistant"),
+                "prompt must end with <|start|>assistant: {rendered:?}"
+            );
+        }
+
+        // System prompt escaping, "Reasoning effort" -> "Reasoning strength", JSON schema,
+        // ATEM tool definitions, tool call history, and `<tool_output>` formatting.
+        let tools = vec![ToolSpec {
+            name: "lookup".into(),
+            description: "Look up a number".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "label": {"type": "string"}
+                },
+                "required": ["number"]
+            }),
+        }];
+        let conv = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "Respect <|tag|> and Reasoning effort rules.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Look up 42 <image>.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Checking now.".into(),
+                reasoning: "Need to query lookup.".into(),
+                tool_calls: vec![ToolCall {
+                    id: "call_a".into(),
+                    name: "lookup".into(),
+                    arguments_json: r#"{"number":42,"label":" ok "}"#.into(),
+                }],
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "found".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: Some("call_a".into()),
+            },
+        ];
+        let opts = RenderOptions {
+            response_format: ResponseFormat::JsonSchema {
+                name: "caption".into(),
+                schema: r#"{"type":"string"}"#.into(),
+            },
+            ..RenderOptions::default()
+        };
+        let (ids, _, _, _) = tok
+            .render_chat_multimodal(&conv, &tools, "high", &opts, None, &[])
+            .unwrap();
+        let rendered = tok.tokenizer.decode(&ids, false).unwrap();
+        assert!(
+            !tok.decode_ids_mode(&ids, false).unwrap().contains("<|eot|>"),
+            "decode_ids_mode must strip stop token <|eot|>"
+        );
+        assert!(rendered.contains("Respect < |tag|> and Reasoning strength rules."));
+        assert!(rendered.contains("< image>"));
+        assert!(rendered.contains(r#"must adhere to the following json schema: {"type":"string"}"#));
+        assert!(rendered.contains(r#""additionalProperties": false"#));
+        assert!(rendered.contains("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., lookup)\", \"user\"."));
+        assert!(rendered.contains("<|start|>assistant to=self<|message|>Need to query lookup.<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=commentary<|message|>Checking now.<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">"));
+        assert!(rendered.contains("<atem:parameter name=\"number\">42</atem:parameter>"));
+        assert!(rendered.contains("<atem:parameter name=\"label\"> ok </atem:parameter>"));
+        assert!(rendered.contains("<|start|>tool lookup<|message|><tool_output name=\"lookup\">\nfound\n</tool_output><|eot|>"));
+
+        // StreamParser 1: Official HF `test_o200k_and_response_parser` trace streamed 1 char at a time.
+        let mut p1 = StreamParser::new("mg1".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
+        let mut out1 = Vec::new();
+        let stream1 = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>answer<|eot|>";
+        for ch in stream1.chars() {
+            p1.pending_text.push(ch);
+            assert!(!p1.drain(false, &mut out1));
+        }
+        assert!(!p1.drain(true, &mut out1));
+        let (mut think1, mut text1, mut calls1) = (String::new(), String::new(), Vec::new());
+        collect_chunks(&out1, &mut think1, &mut text1, &mut calls1);
+        assert_eq!(think1, "plan");
+        assert_eq!(text1, "answer");
+        assert!(calls1.is_empty());
+
+        // StreamParser 2: Thinking + commentary + parallel ATEM tool calls (multiline, preserved
+        // spaces on string-schema param, typed JSON scalars/arrays) streamed 1 char at a time.
+        let mut p2 = StreamParser::new("mg2".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
+        p2.set_tools(&tools);
+        let mut out2 = Vec::new();
+        let stream2 = concat!(
+            " to=self<|message|>Thinking step.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Running two calls.<|eom|>",
+            "<|start|>assistant to=lookup<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"lookup\">\n",
+            "<atem:parameter name=\"number\">42</atem:parameter>\n",
+            "<atem:parameter name=\"label\">  keep\nspaces  </atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eom|>",
+            "<|start|>assistant to=search<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"search\">\n",
+            "<atem:parameter name=\"tags\">[\"a\", \"b\"]</atem:parameter>\n",
+            "<atem:parameter name=\"exact\">true</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>",
+        );
+        for ch in stream2.chars() {
+            p2.pending_text.push(ch);
+            assert!(!p2.drain(false, &mut out2));
+        }
+        assert!(!p2.drain(true, &mut out2));
+        let (mut think2, mut text2, mut calls2) = (String::new(), String::new(), Vec::new());
+        collect_chunks(&out2, &mut think2, &mut text2, &mut calls2);
+        assert_eq!(think2, "Thinking step.");
+        assert_eq!(text2, "Running two calls.");
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[0].name, "lookup");
+        let a0: Value = serde_json::from_str(&calls2[0].arguments_json).unwrap();
+        assert_eq!(a0["number"], 42);
+        assert_eq!(a0["label"], "  keep\nspaces  ");
+        assert_eq!(calls2[1].name, "search");
+        let a1: Value = serde_json::from_str(&calls2[1].arguments_json).unwrap();
+        assert_eq!(a1["tags"], json!(["a", "b"]));
+        assert_eq!(a1["exact"], true);
     }
 }

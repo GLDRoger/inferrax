@@ -1691,19 +1691,49 @@ impl OpsTape {
         eps: f32,
         rope_theta: f32,
     ) {
+        self.qk_norm_rope_ext(
+            buf, gamma, None, None, count, n_heads, head_dim, base_pos, eps, rope_theta,
+        );
+    }
+
+    /// Extended in-place per-head RMSNorm (weighted via `gamma` or scaleless * `scaleless_scale`)
+    /// + optional NeoX half-split RoPE (`rope_theta <= 0.0` skips RoPE for NoPE layers) +
+    /// optional speculative `tree_meta` depth positioning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_ext(
+        &mut self,
+        buf: OpsBuf,
+        gamma: Option<OpsBuf>,
+        scaleless_scale: Option<f32>,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        base_pos: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) {
         let mut c = Self::blank(OP_QK_NORM_ROPE);
         c.b[0] = buf;
         c.b[1] = gamma.unwrap_or(OpsBuf::NULL);
+        c.b[2] = tree_meta.unwrap_or(OpsBuf::NULL);
+        let (has_norm, pad0) = if gamma.is_some() {
+            (1u32, 0u32)
+        } else if let Some(sc) = scaleless_scale {
+            (2u32, sc.to_bits())
+        } else {
+            (0u32, 0u32)
+        };
         c.p = OpsParamsUnion {
             qk_rope: OpsQkRopeParams {
                 count: count as u32,
                 n_heads: n_heads as u32,
                 head_dim: head_dim as u32,
                 base_pos: base_pos as u32,
-                has_norm: u32::from(gamma.is_some()),
+                has_norm,
                 eps,
                 rope_theta,
-                pad0: 0,
+                pad0,
             },
         };
         self.cmds.push(c);
@@ -2736,6 +2766,7 @@ mod tests {
                 data: &w_bytes,
                 affine: Some(aff),
                 native_quant: None,
+                fractional_q4: None,
                 packed: Some(&pk),
                 quant: None,
             };
@@ -2796,6 +2827,7 @@ mod tests {
             data: &dw_bytes,
             affine: None,
             native_quant: None,
+            fractional_q4: None,
             packed: Some(&dpk),
             quant: None,
         };

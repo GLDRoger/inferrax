@@ -324,6 +324,41 @@ impl NativeProjection {
                 packed_offset: packed.offset,
             });
         }
+        if let Some(fq) = m.fractional_q4 {
+            let Some(packed) = m.packed else {
+                return Err("fractional_q4 projection requires an uploaded Metal buffer".into());
+            };
+            let out_group = if fq.group >= 64 && fq.group.is_multiple_of(64) {
+                64
+            } else {
+                fq.group
+            };
+            if !m.width.is_multiple_of(out_group) || !(m.width * 4).is_multiple_of(32) {
+                return Err(format!("invalid fractional_q4 width {} for group {out_group}", m.width));
+            }
+            return Ok(Self {
+                layout: Layout {
+                    cols: u32::try_from(m.width).map_err(|_| "fractional_q4 cols overflow")?,
+                    bits: 4,
+                    group: out_group as u32,
+                    format: 2, // BF16 scales/biases
+                    weight_stride: m.width / 2,
+                    param_stride: (m.width / out_group) * 2,
+                    silu_scale: 0.0,
+                    lane_tile: 0,
+                    quant_fmt: 0,
+                    tensor_scale: 1.0,
+                },
+                rows: m.rows,
+                x: ptr::null(),
+                data: m.data.as_ptr(),
+                scales: ptr::null(),
+                biases: ptr::null(),
+                output: ptr::null_mut(),
+                packed: packed.handle.as_ptr(),
+                packed_offset: packed.offset,
+            });
+        }
         let mut layout = Layout::checked(m.width, m.rows, m.dtype, m.data.len(), m.affine)?;
         if m.packed.is_some_and(|p| p.expanded_g64) {
             layout.group = 64;
@@ -894,7 +929,7 @@ mod tests {
             if rows > 512 { values[31] = 7.; values[512] = 7.; }
             let data = encoded(Dtype::F32, &values);
             let packed = gpu.pack(1, &data, None, 8192).unwrap();
-            let m = crate::checkpoint::Matrix { rows, width: 1, dtype: Dtype::F32, data: &data, packed: Some(&packed), affine: None, quant: None, native_quant: None };
+            let m = crate::checkpoint::Matrix { rows, width: 1, dtype: Dtype::F32, data: &data, packed: Some(&packed), affine: None, quant: None, native_quant: None, fractional_q4: None };
             let xs: &[&[f32]] = &[&[1.], &[-1.], &[0.]];
             let logits = gpu.apply_batch(xs, m.packed, rows, m.dtype, m.data, None).unwrap();
             let expected: Vec<_> = logits.iter().map(|y| crate::greedy_token(y).unwrap()).collect();
@@ -1221,7 +1256,7 @@ mod tests {
         let expected: Vec<_> = xs.chunks(8).flat_map(|chunk| {
             gpu.apply_batch(chunk, None, rows, Dtype::U32, &codes, affine).unwrap()
         }).map(|logits| crate::greedy_token(&logits).unwrap()).collect();
-        let mut m = crate::checkpoint::Matrix { rows, width, dtype: Dtype::U32, data: &codes, packed: Some(&packed), affine, quant: None, native_quant: None };
+        let mut m = crate::checkpoint::Matrix { rows, width, dtype: Dtype::U32, data: &codes, packed: Some(&packed), affine, quant: None, native_quant: None, fractional_q4: None };
         for n in 1..=16 {
             let before = gpu.waits();
             assert_eq!(gpu.greedy(&m, &xs[..n]).unwrap(), expected[..n]);
