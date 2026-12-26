@@ -290,6 +290,8 @@ impl ChatFormatter {
                 content: t.content.clone(),
                 reasoning: t.reasoning.clone(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             })
             .collect();
         let (ids, think_close, _) = self.0.render_chat(&msgs, &[], effort, &RenderOptions::default())?;
@@ -512,19 +514,25 @@ impl ChatTokenizer {
             .map_err(|e| format!("encoding text: {e}"))
     }
 
+    #[cfg(test)]
     fn decode_ids(&self, ids: &[u32]) -> Result<String, String> {
+        self.decode_ids_mode(ids, true)
+    }
+
+    fn decode_ids_mode(&self, ids: &[u32], strip_inkling_headers: bool) -> Result<String, String> {
         let mut s = self
             .tokenizer
             .decode(ids, false)
             .map_err(|e| format!("decoding tokens: {e}"))?;
         if self.kind == TemplateKind::Inkling2 {
-            for marker in [
-                "<|message_model|>",
-                "<|content_text|>",
-                "<|content_model_end_sampling|>",
-            ] {
-                if s.contains(marker) {
-                    s = s.replace(marker, "");
+            if s.contains("<|content_model_end_sampling|>") {
+                s = s.replace("<|content_model_end_sampling|>", "");
+            }
+            if strip_inkling_headers {
+                for marker in ["<|message_model|>", "<|content_text|>"] {
+                    if s.contains(marker) {
+                        s = s.replace(marker, "");
+                    }
                 }
             }
         }
@@ -1088,6 +1096,21 @@ impl ChatTokenizer {
                         }
                         "tool" => {
                             ids.push(m_tool);
+                            let tool_name = msg
+                                .name
+                                .as_deref()
+                                .filter(|n| !n.is_empty())
+                                .or_else(|| {
+                                    let tid = msg.tool_call_id.as_deref()?;
+                                    messages.iter().rev().find_map(|prev| {
+                                        (prev.role == "assistant").then_some(&prev.tool_calls)?.iter().find_map(|tc| {
+                                            (tc.id == tid && !tc.name.is_empty()).then_some(tc.name.as_str())
+                                        })
+                                    })
+                                });
+                            if let Some(tn) = tool_name {
+                                ids.extend(self.encode_plain(tn)?);
+                            }
                             ids.push(c_text);
                             ids.extend(self.encode_plain(&msg.content)?);
                             ids.push(end_msg);
@@ -1184,6 +1207,8 @@ struct ChatMessage {
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
+    name: Option<String>,
+    tool_call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1526,6 +1551,7 @@ enum ParseMode {
     Text,
     XmlToolCall,
     MistralToolCall,
+    InklingHeader,
     InklingToolCall,
 }
 
@@ -1575,8 +1601,9 @@ impl StreamParser {
         id: u32,
         out: &mut Vec<OutputChunk>,
     ) -> Result<bool, String> {
+        let strip_ink = !self.parse_tags;
         self.all_ids.push(id);
-        let decoded = tok.decode_ids(&self.all_ids[self.window_start..])?;
+        let decoded = tok.decode_ids_mode(&self.all_ids[self.window_start..], strip_ink)?;
         if self.emitted_bytes > decoded.len() {
             self.emitted_bytes = decoded.len();
         }
@@ -1606,7 +1633,7 @@ impl StreamParser {
         // once a clean UTF-8 boundary is reached with a 32-token overlap prefix.
         if !held_incomplete && self.all_ids.len().saturating_sub(self.window_start) >= 128 {
             let new_start = self.all_ids.len().saturating_sub(32);
-            if let Ok(rebased) = tok.decode_ids(&self.all_ids[new_start..]) {
+            if let Ok(rebased) = tok.decode_ids_mode(&self.all_ids[new_start..], strip_ink) {
                 self.window_start = new_start;
                 self.emitted_bytes = rebased.len();
             }
@@ -1616,7 +1643,7 @@ impl StreamParser {
 
     fn finish(&mut self, tok: &ChatTokenizer, out: &mut Vec<OutputChunk>) -> Result<(), String> {
         if self.window_start < self.all_ids.len() {
-            let decoded = tok.decode_ids(&self.all_ids[self.window_start..])?;
+            let decoded = tok.decode_ids_mode(&self.all_ids[self.window_start..], !self.parse_tags)?;
             let start = decoded.floor_char_boundary(self.emitted_bytes.min(decoded.len()));
             if decoded.len() > start {
                 self.pending_text.push_str(&decoded[start..]);
@@ -1708,6 +1735,7 @@ impl StreamParser {
                         Think(&'static str, usize),
                         XmlTool(usize),
                         MistralTool(usize),
+                        InklingHeader(usize),
                         InklingTool(usize),
                         Skip(usize),
                     }
@@ -1717,6 +1745,16 @@ impl StreamParser {
                             if earliest.is_none_or(|(best, _)| p < best) {
                                 earliest = Some((p, OpenTag::Think(close, open.len())));
                             }
+                        }
+                    }
+                    if let Some(p) = s.find("<|message_model|>") {
+                        if earliest.is_none_or(|(best, _)| p < best) {
+                            earliest = Some((p, OpenTag::InklingHeader("<|message_model|>".len())));
+                        }
+                    }
+                    if let Some(p) = s.find("<|content_text|>") {
+                        if earliest.is_none_or(|(best, _)| p < best) {
+                            earliest = Some((p, OpenTag::Skip("<|content_text|>".len())));
                         }
                     }
                     if let Some(p) = s.find("<|end_message|>") {
@@ -1754,6 +1792,14 @@ impl StreamParser {
                                 out.push(OutputChunk::Text(s[..p].to_owned()));
                             }
                             cursor += p + len;
+                        }
+                        Some((p, OpenTag::InklingHeader(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::InklingHeader;
                         }
                         Some((p, OpenTag::XmlTool(len))) => {
                             if p > 0 {
@@ -1798,6 +1844,8 @@ impl StreamParser {
                                     .iter()
                                     .map(|&(open, _)| suffix_prefix_overlap(s, open))
                                     .chain([
+                                        suffix_prefix_overlap(s, "<|message_model|>"),
+                                        suffix_prefix_overlap(s, "<|content_text|>"),
                                         suffix_prefix_overlap(s, "<|end_message|>"),
                                         suffix_prefix_overlap(s, "<|content_invoke_tool_json|>"),
                                         suffix_prefix_overlap(s, "<tool_call>"),
@@ -1815,6 +1863,63 @@ impl StreamParser {
                             }
                             break;
                         }
+                    }
+                }
+                ParseMode::InklingHeader => {
+                    // Buffer the short Inkling-2 header between `<|message_model|>` and the
+                    // content tag (`<|content_text|>`, `<|content_thinking|>`, or
+                    // `<|content_invoke_tool_json|>`) so tool names never leak into visible text.
+                    self.tool_buf.push_str(s);
+                    let h = self.tool_buf.as_str();
+                    #[derive(Clone, Copy)]
+                    enum HdrTag {
+                        Text(usize),
+                        Think(usize),
+                        Tool(usize),
+                        End(usize),
+                    }
+                    let mut best: Option<(usize, HdrTag)> = None;
+                    for (tag, kind) in [
+                        ("<|content_text|>", HdrTag::Text("<|content_text|>".len())),
+                        ("<|content_thinking|>", HdrTag::Think("<|content_thinking|>".len())),
+                        ("<|content_invoke_tool_json|>", HdrTag::Tool("<|content_invoke_tool_json|>".len())),
+                        ("<|end_message|>", HdrTag::End("<|end_message|>".len())),
+                    ] {
+                        if let Some(p) = h.find(tag) {
+                            if best.is_none_or(|(b, _)| p < b) {
+                                best = Some((p, kind));
+                            }
+                        }
+                    }
+                    if let Some((p, kind)) = best {
+                        let tag_len = match kind {
+                            HdrTag::Text(n) | HdrTag::Think(n) | HdrTag::Tool(n) | HdrTag::End(n) => n,
+                        };
+                        let remainder = h[p + tag_len..].to_owned();
+                        self.tool_buf.clear();
+                        match kind {
+                            HdrTag::Text(_) | HdrTag::End(_) => {
+                                self.mode = ParseMode::Text;
+                            }
+                            HdrTag::Think(_) => {
+                                self.think_close = "<|end_message|>";
+                                self.mode = ParseMode::Thinking;
+                            }
+                            HdrTag::Tool(_) => {
+                                self.mode = ParseMode::InklingToolCall;
+                            }
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof || self.tool_buf.len() > 160 {
+                        let fallback = std::mem::take(&mut self.tool_buf);
+                        self.mode = ParseMode::Text;
+                        if !fallback.is_empty() {
+                            out.push(OutputChunk::Text(fallback));
+                        }
+                        break;
+                    } else {
+                        break;
                     }
                 }
                 ParseMode::XmlToolCall => {
@@ -3817,11 +3922,23 @@ fn parse_openai_messages_with_images(
                 }
             }
         }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let tool_call_id = item
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         out.push(ChatMessage {
             role,
             content,
             reasoning,
             tool_calls,
+            name,
+            tool_call_id,
         });
     }
     Ok((out, raw_images))
@@ -3848,6 +3965,8 @@ fn parse_anthropic_messages_with_images(
                 content: text,
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             });
         }
     }
@@ -3870,6 +3989,8 @@ fn parse_anthropic_messages_with_images(
                     content: s.clone(),
                     reasoning: String::new(),
                     tool_calls: Vec::new(),
+                    name: None,
+                    tool_call_id: None,
                 });
             }
             Some(Value::Array(blocks)) => {
@@ -3999,12 +4120,14 @@ fn parse_anthropic_messages_with_images(
                         }
                     }
                 }
-                for (_, tr) in tool_results {
+                for (use_id, tr) in tool_results {
                     out.push(ChatMessage {
                         role: "tool".to_owned(),
                         content: tr,
                         reasoning: String::new(),
                         tool_calls: Vec::new(),
+                        name: None,
+                        tool_call_id: use_id,
                     });
                 }
                 if !text_buf.is_empty()
@@ -4017,6 +4140,8 @@ fn parse_anthropic_messages_with_images(
                         content: text_buf,
                         reasoning: think_buf,
                         tool_calls,
+                        name: None,
+                        tool_call_id: None,
                     });
                 }
             }
@@ -4026,6 +4151,8 @@ fn parse_anthropic_messages_with_images(
                     content: String::new(),
                     reasoning: String::new(),
                     tool_calls: Vec::new(),
+                    name: None,
+                    tool_call_id: None,
                 });
             }
         }
@@ -4259,27 +4386,32 @@ fn apply_harness_prepare(
     messages: &mut Vec<ChatMessage>,
     protocol: HarnessProtocol,
 ) {
+    let mut meta: Vec<(Option<String>, Option<String>)> = Vec::with_capacity(messages.len());
     let mut hmsgs: Vec<HarnessMessage> = messages
         .drain(..)
-        .map(|m| HarnessMessage {
-            role: m.role,
-            content: m.content,
-            reasoning: m.reasoning,
-            tool_calls: m
-                .tool_calls
-                .into_iter()
-                .map(|tc| HarnessToolCall {
-                    id: tc.id,
-                    name: tc.name,
-                    arguments_json: tc.arguments_json,
-                })
-                .collect(),
+        .map(|m| {
+            meta.push((m.name, m.tool_call_id));
+            HarnessMessage {
+                role: m.role,
+                content: m.content,
+                reasoning: m.reasoning,
+                tool_calls: m
+                    .tool_calls
+                    .into_iter()
+                    .map(|tc| HarnessToolCall {
+                        id: tc.id,
+                        name: tc.name,
+                        arguments_json: tc.arguments_json,
+                    })
+                    .collect(),
+            }
         })
         .collect();
     harness.prepare_messages(&mut hmsgs, protocol);
     *messages = hmsgs
         .into_iter()
-        .map(|m| ChatMessage {
+        .zip(meta)
+        .map(|(m, (name, tool_call_id))| ChatMessage {
             role: m.role,
             content: m.content,
             reasoning: m.reasoning,
@@ -4292,6 +4424,8 @@ fn apply_harness_prepare(
                     arguments_json: tc.arguments_json,
                 })
                 .collect(),
+            name,
+            tool_call_id,
         })
         .collect();
 }
@@ -4771,6 +4905,8 @@ fn parse_openai_responses_input(
                 content: inst.to_owned(),
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             });
         }
     }
@@ -4781,6 +4917,8 @@ fn parse_openai_responses_input(
                 content: s.clone(),
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             });
         }
         Some(Value::Array(items)) => {
@@ -4791,6 +4929,8 @@ fn parse_openai_responses_input(
                         content: s.to_owned(),
                         reasoning: String::new(),
                         tool_calls: Vec::new(),
+                        name: None,
+                        tool_call_id: None,
                     });
                     continue;
                 }
@@ -4827,6 +4967,8 @@ fn parse_openai_responses_input(
                                     content: String::new(),
                                     reasoning: String::new(),
                                     tool_calls: vec![tc],
+                                    name: None,
+                                    tool_call_id: None,
                                 });
                             }
                         }
@@ -4838,11 +4980,18 @@ fn parse_openai_responses_input(
                             allow_local_files,
                             &mut raw_images,
                         )?;
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
                         out.push(ChatMessage {
                             role: "tool".to_owned(),
                             content,
                             reasoning: String::new(),
                             tool_calls: Vec::new(),
+                            name: None,
+                            tool_call_id: call_id,
                         });
                     }
                     "reasoning" => {
@@ -4868,6 +5017,8 @@ fn parse_openai_responses_input(
                                     content: String::new(),
                                     reasoning: summary,
                                     tool_calls: Vec::new(),
+                                    name: None,
+                                    tool_call_id: None,
                                 });
                             }
                         }
@@ -4889,6 +5040,8 @@ fn parse_openai_responses_input(
                             content,
                             reasoning: String::new(),
                             tool_calls: Vec::new(),
+                            name: None,
+                            tool_call_id: None,
                         });
                     }
                 }
@@ -7003,6 +7156,8 @@ mod tests {
             content: "hello".into(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
+            name: None,
+            tool_call_id: None,
         }];
         let (ids_off, think_off, _) = ct.render_chat(&msgs, &[], "off", &RenderOptions::default()).unwrap();
         assert_eq!(think_off, None);
@@ -7047,7 +7202,8 @@ mod tests {
                     "<|content_text|>": 6, "<|content_thinking|>": 7, "<|content_xml|>": 8,
                     "<|content_invoke_tool_json|>": 9,
                     "Thinking": 10, "effort": 11, "level:": 12, "0.9": 13, "0": 14,
-                    "hello": 15, "plan": 16, "answer": 17, "<|begin_of_text|>": 18
+                    "hello": 15, "plan": 16, "answer": 17, "<|begin_of_text|>": 18,
+                    "shell": 19, "{\"name\":\"shell\",\"args\":{\"command\":\"ls\"}}": 20
                 },
                 "unk_token": "hello"
             }
@@ -7067,6 +7223,8 @@ mod tests {
             content: "hello".into(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
+            name: None,
+            tool_call_id: None,
         }];
         let (ids, think_close, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
         assert_eq!(think_close, None);
@@ -7077,10 +7235,41 @@ mod tests {
         assert_eq!(think_off, None);
         assert_eq!(ids_off, vec![18, 0, 6, 10, 11, 12, 14, 4, 1, 6, 15, 4, 2, 6]);
 
-        // Verify streaming output separates thinking and text cleanly with ZERO leaked delimiters.
+        // Tool result messages must carry the matching tool name after `<|message_tool|>`.
+        let tool_msgs = vec![
+            msgs[0].clone(),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "shell".into(),
+                    arguments_json: "{\"command\":\"ls\"}".into(),
+                }],
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "hello".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: Some("call_1".into()),
+            },
+        ];
+        let (tool_ids, _, _) = ct.render_chat(&tool_msgs, &[], "high", &RenderOptions::default()).unwrap();
+        assert!(
+            tool_ids.windows(4).any(|w| w == [3, 19, 6, 15]),
+            "expected <|message_tool|>shell<|content_text|>hello in {tool_ids:?}"
+        );
+
+        // Verify streaming output separates thinking, text, and tool calls without leaking the
+        // Inkling-2 `<|message_model|><tool_name><|content_invoke_tool_json|>` header name.
         let mut parser = StreamParser::new("t1".into(), Vec::new(), None, true);
         let mut chunks = Vec::new();
-        for &tok in &[2u32, 7, 16, 4, 2, 6, 17, 4] {
+        for &tok in &[2u32, 7, 16, 4, 2, 6, 17, 4, 2, 19, 9, 20, 4] {
             parser.push_token(&ct, tok, &mut chunks).unwrap();
         }
         parser.finish(&ct, &mut chunks).unwrap();
@@ -7092,10 +7281,17 @@ mod tests {
             OutputChunk::Text(s) => Some(s.as_str()),
             _ => None,
         }).collect();
+        let calls: Vec<&ToolCall> = chunks.iter().filter_map(|c| match c {
+            OutputChunk::ToolCall(tc) => Some(tc),
+            _ => None,
+        }).collect();
         assert_eq!(thinking.trim(), "plan");
         assert_eq!(text.trim(), "answer");
+        assert!(!text.contains("shell"), "leaked tool header name into text: {text:?}");
         assert!(!text.contains("<|"), "leaked special token in text: {text:?}");
         assert!(!thinking.contains("<|"), "leaked special token in thinking: {thinking:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

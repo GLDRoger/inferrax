@@ -1340,7 +1340,11 @@ impl DsparkSession {
             return false;
         }
         for (kv, &cap) in self.kvs.iter_mut().zip(caps) {
-            if kv.kv_cap != cap && (kv.ensure_cap(gpu, cap, 0).is_err() || kv.kv_cap != cap) {
+            if kv.is_local {
+                if kv.kv_cap != cap {
+                    return false;
+                }
+            } else if kv.kv_cap < cap && (kv.ensure_cap(gpu, cap, 0).is_err() || kv.kv_cap < cap) {
                 return false;
             }
         }

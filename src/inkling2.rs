@@ -1654,6 +1654,14 @@ impl Inkling2 {
             if !ext.is_empty() {
                 self.ensure_external_taps(gpu, ext.len())?;
             }
+        } else if dspark_taps {
+            let n_taps = self.dspark.as_ref().unwrap().target_layer_ids().len();
+            let need_bytes = n_taps * self.scratch.cap.max(count) * h * 4;
+            let cur_bytes = self.taps.as_ref().map_or(0, OpsBuffer::bytes);
+            if self.taps_count < n_taps || cur_bytes < need_bytes {
+                self.taps = Some(OpsBuffer::new(gpu, need_bytes, self.taps_shared)?);
+                self.taps_count = n_taps;
+            }
         }
         let capture_taps = dspark_taps || external_taps.is_some_and(|e| !e.is_empty());
         if dspark_taps && !verify_mode {
@@ -3338,9 +3346,13 @@ impl Inkling2 {
             return false;
         }
         for (vc, &cap) in self.visits.iter_mut().zip(&snap.kv_caps) {
-            if vc.kv_cap != cap {
+            if vc.is_sliding {
+                if vc.kv_cap != cap {
+                    return false;
+                }
+            } else if vc.kv_cap < cap {
                 let old_cap = vc.kv_cap;
-                if vc.ensure_cap(gpu, cap, 0).is_err() || vc.kv_cap != cap {
+                if vc.ensure_cap(gpu, cap, 0).is_err() || vc.kv_cap < cap {
                     return false;
                 }
                 if vc.kv_cap != old_cap {
@@ -3393,6 +3405,8 @@ impl Inkling2 {
             cloned.taps = Some(
                 OpsBuffer::new(gpu, n_taps * cloned.scratch.cap * cloned.cfg.hidden * 4, false).ok()?,
             );
+            cloned.taps_shared = false;
+            cloned.taps_count = n_taps;
             cloned.ensure_conv_hist(gpu).ok()?;
             cloned.dspark = Some(dst_ds);
             cloned.mtp_active = self.mtp_active;
