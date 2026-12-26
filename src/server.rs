@@ -114,6 +114,69 @@ pub fn total_memory_bytes() -> u64 {
     0
 }
 
+/// Query live available (immediately allocatable without swapping anonymous RAM) memory
+/// bytes on macOS via Mach `host_statistics64(HOST_VM_INFO64)`.
+/// Note: `os_proc_available_memory()` returns `0` for non-Jetsam macOS CLI processes, so
+/// Mach VM statistics are required to reflect real-time RAM pressure when other apps are open.
+pub fn available_memory_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn mach_host_self() -> u32;
+            fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+            fn host_statistics64(
+                host: u32,
+                flavor: i32,
+                host_info_out: *mut u32,
+                host_info_out_cnt: *mut u32,
+            ) -> i32;
+            fn os_proc_available_memory() -> usize;
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        const HOST_VM_INFO64_COUNT: u32 = 104;
+        // Exact `vm_statistics64_data_t` u32 word indices on macOS arm64/x86_64:
+        // free=0, wire=3, purgeable=22, speculative=23, compressor=32, external=34, internal=35
+        let mut info = [0u32; HOST_VM_INFO64_COUNT as usize];
+        let mut count = HOST_VM_INFO64_COUNT;
+        let mut page_size: usize = 0;
+        let host = unsafe { mach_host_self() };
+        let kr_ps = unsafe { host_page_size(host, &mut page_size) };
+        let kr_vm = unsafe { host_statistics64(host, HOST_VM_INFO64, info.as_mut_ptr(), &mut count) };
+        if kr_ps == 0 && kr_vm == 0 && page_size > 0 && count >= 36 {
+            let ps = page_size as u64;
+            let free = info[0] as u64;
+            let wire = info[3] as u64;
+            let purgeable = info[22] as u64;
+            let speculative = info[23] as u64;
+            let compressor = info[32] as u64;
+            let external = info[34] as u64;
+            let internal = info[35] as u64;
+            let reclaimable = free
+                .saturating_add(speculative)
+                .saturating_add(external)
+                .saturating_add(purgeable)
+                .saturating_mul(ps);
+            let total = total_memory_bytes();
+            let non_reclaimable = wire
+                .saturating_add(internal.saturating_sub(purgeable))
+                .saturating_add(compressor)
+                .saturating_mul(ps);
+            let avail = if total > 0 {
+                reclaimable.min(total.saturating_sub(non_reclaimable))
+            } else {
+                reclaimable
+            };
+            let jetsam = unsafe { os_proc_available_memory() } as u64;
+            return if jetsam > 0 { avail.min(jetsam) } else { avail };
+        }
+        let avail = unsafe { os_proc_available_memory() };
+        if avail > 0 {
+            return avail as u64;
+        }
+    }
+    0
+}
+
 /// Query physical unified memory (`hw.memsize`) to choose a sensible bounded
 /// default MoE expert cache size when the caller does not pass `--expert-cache-mib`.
 /// Experts remain 100% lazily loaded on demand within this hard bound.
@@ -209,10 +272,26 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5" | "muse_glimmer" | "muse_glimmer_text") {
         0
     } else if matches!(model_type, "deepseek_v41" | "deepseek_v41_text") {
-        // Reserve ~11 GiB resident shared+attention + ~25 GiB macOS/Metal headroom -> guaranteed 0 B swap!
+        // Dynamically size the expert slab cache from both physical RAM and live Mach
+        // `host_statistics64` reclaimable headroom so we maximize Zipf hit rate (~28-29 GiB
+        // FP16 / ~31 GiB `--quant mxfp8` on a clean 64 GiB Mac, ~24-27 GiB on a busy Mac)
+        // while keeping >= 19 GiB headroom for resident shared weights (10.7 GiB, or 8.7 GiB
+        // under `--quant mxfp8`) + KV/macOS safety margin -> guaranteed 0 B swap growth!
         if host_bytes >= (48 << 30) {
-            let cap = host_bytes.saturating_sub(36 << 30);
-            usize::try_from(cap.max(8 << 30)).unwrap_or(default_expert_cache_bytes())
+            let quant_bonus: u64 = if model.target_quant().is_some() { 2 << 30 } else { 0 };
+            let host_cap = host_bytes.saturating_sub(35 << 30).saturating_add(quant_bonus);
+            let avail = available_memory_bytes();
+            // Metal 3.2 wires all `useResource` slabs per CB and needs slightly more headroom
+            // than Metal 4's persistent residency set to guarantee 0 B swap.
+            let m3_mode = std::env::var("EMLX_METAL_VERSION").ok().as_deref() == Some("3");
+            let reserve: u64 = if m3_mode { 22u64 << 30 } else { (19u64 << 30).saturating_sub(quant_bonus) };
+            let dyn_cap = if avail > 0 {
+                avail.saturating_sub(reserve).min(host_cap)
+            } else {
+                host_bytes.saturating_sub(36 << 30).min(host_cap)
+            };
+            let aligned = dyn_cap & !((256u64 << 20) - 1);
+            usize::try_from(aligned.max(8 << 30)).unwrap_or(default_expert_cache_bytes())
         } else if host_bytes > 0 {
             let cap = host_bytes.saturating_sub(18 << 30).max(4 << 30);
             usize::try_from(cap).unwrap_or(default_expert_cache_bytes())

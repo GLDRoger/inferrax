@@ -1344,3 +1344,87 @@ fn deepseek_v41_idx_score_non_mult4_and_cand_block_step_parity() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&bad_dir);
 }
+
+#[test]
+fn deepseek_v41_single_pass_nax_u3_prefill_and_prime_parity() {
+    // dim=256, inter=256, 260 tokens (>= 256 -> triggers `prefill_single_pass`!):
+    // Directly exercises Metal 4.1 NAX 3-bit affine GEMM (`ds_prefill_u3_{w13,w2}_nax_{64,16}`),
+    // deterministic zero-atomic `ds_prefill_scatter_add`, Metal 3.2 SIMT fallback under
+    // `EMLX_METAL_VERSION=3`, zero-IO Prompt-Histogram Top-K `ExpertCache` priming,
+    // GPU-direct MTP seeding, and post-prefill fused rollback+seed+draft parity!
+    let dir = fresh_dir("v41_sp_nax_u3");
+    build_synthetic_v41_shaped(&dir, true, 256, 256);
+    let tokens: Vec<u32> = (0..260).map(|i| ((i * 13 + 7) % 64) as u32).collect();
+
+    // Reference exact CPU oracle on all 260 tokens
+    let c_ref = unsafe { Checkpoint::open(&dir) }.expect("open sp ref");
+    let cpu_logits = oracle::forward_v41_cpu(&c_ref, &tokens).expect("cpu oracle 260");
+    let cpu_next = greedy_token(&cpu_logits).expect("cpu greedy 260");
+
+    // 1. Single-pass prefill with slabbed ExpertCache + MTP enabled
+    let mut c = unsafe { Checkpoint::open(&dir) }.expect("open sp gpu");
+    c.set_shared_cache_bytes(256 << 20);
+    c.set_expert_cache_bytes(256 << 20).expect("set sp expert cache");
+    c.set_kv_cache(KvCacheMode::Fp16);
+
+    let mut dec_sp = c.decoder_with_max_model_len(Some(512)).expect("decoder sp");
+    dec_sp.enable_mtp().expect("enable mtp on sp");
+    let sp_logits = dec_sp.prefill(&tokens).expect("single-pass prefill");
+
+    let max_err = sp_logits
+        .iter()
+        .zip(&cpu_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 2.5e-2,
+        "V4.1 single-pass NAX 3-bit prefill vs CPU oracle (260 tok): max_err={max_err}"
+    );
+    assert_eq!(
+        greedy_token(&sp_logits).unwrap(),
+        cpu_next,
+        "V4.1 single-pass prefill greedy token mismatch vs CPU oracle"
+    );
+
+    // Verify single-pass prefill reported SSD reads AND zero-IO primed ExpertCache!
+    let stats = c.expert_stats().expect("expert stats after sp");
+    assert!(stats.bytes_read > 0, "single-pass prefill must account bytes_read");
+    assert!(
+        stats.resident_bytes > 0,
+        "single-pass prefill must zero-IO prime hot experts into ExpertCache"
+    );
+
+    // 2. Compare post-prefill speculative MTP decode (fused rollback+seed+draft) vs
+    //    reference sequential greedy decode for 10 tokens!
+    let mut c_ord = unsafe { Checkpoint::open(&dir) }.expect("open sp ord");
+    c_ord.set_shared_cache_bytes(256 << 20);
+    c_ord.set_expert_cache_bytes(256 << 20).expect("set ord expert cache");
+    c_ord.set_kv_cache(KvCacheMode::Fp16);
+    let mut dec_ord = c_ord.decoder_with_max_model_len(Some(512)).expect("decoder ord");
+    let ord_first = greedy_token(&dec_ord.prefill(&tokens).expect("ord prefill")).unwrap();
+    assert_eq!(ord_first, cpu_next);
+
+    let mut ord_seq = vec![ord_first];
+    for _ in 0..9 {
+        let next = dec_ord.greedy(&[*ord_seq.last().unwrap()]).expect("ord greedy");
+        ord_seq.push(next);
+    }
+
+    let mut sp_seq = vec![greedy_token(&sp_logits).unwrap()];
+    while sp_seq.len() < ord_seq.len() {
+        let cur = *sp_seq.last().unwrap();
+        let drafts = dec_sp.propose_mtp(cur, 4).expect("sp propose_mtp");
+        let emitted = dec_sp.verify_greedy(cur, &drafts).expect("sp verify_greedy");
+        for tok in emitted {
+            if sp_seq.len() < ord_seq.len() {
+                sp_seq.push(tok);
+            }
+        }
+    }
+    assert_eq!(
+        sp_seq, ord_seq,
+        "V4.1 post-single-pass-prefill MTP decode must match ordinary greedy bit-for-bit"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

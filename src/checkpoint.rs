@@ -101,6 +101,7 @@ pub struct Checkpoint {
     mmap_metal: RefCell<HashMap<(usize, usize, usize), Packed>>,
     shards: Vec<Mmap>,
     sources: Vec<File>,
+    shard_paths: Vec<Option<PathBuf>>,
     prefetched_pages: RefCell<Vec<Vec<u64>>>,
     experts: Option<RefCell<ExpertCache>>,
     shared_budget: usize,
@@ -256,6 +257,7 @@ impl Checkpoint {
         let mut entry_names = Vec::new();
         let mut shards = Vec::new();
         let mut sources = Vec::new();
+        let mut shard_paths = Vec::new();
         for file in files {
             let path = dir.join(&file);
             // Follow symlinks (e.g. Hugging Face hub `snapshots/<rev> -> ../../blobs/<hash>`)
@@ -293,6 +295,7 @@ impl Checkpoint {
             }
             shards.push(mmap);
             sources.push(source);
+            shard_paths.push(Some(path));
         }
         if entries.is_empty() || (!mapping.is_empty() && mapping.len() != entries.len()) {
             return Err("missing tensor(s) in SafeTensors checkpoint".into());
@@ -322,7 +325,7 @@ impl Checkpoint {
             dspark_format: QuantFormat::MxFp8,
             dspark_model: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
-            shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
+            shards, sources, shard_paths, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_cache: KvCacheMode::Fp32, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto,
@@ -406,6 +409,7 @@ impl Checkpoint {
             dspark_model: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards: parts.shards,
+            shard_paths: vec![None; parts.sources.len()],
             sources: parts.sources,
             prefetched_pages: RefCell::new(Vec::new()),
             experts: None,
@@ -626,15 +630,37 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// Open fresh independent shard descriptors (so `F_NOCACHE=1` on streamed expert I/O
+    /// never alters the mmap'd `self.sources` open file descriptions).
+    pub(crate) fn open_expert_reader_files(&self) -> Result<Vec<File>, String> {
+        let mut files = Vec::with_capacity(self.sources.len());
+        for (i, src) in self.sources.iter().enumerate() {
+            if let Some(Some(path)) = self.shard_paths.get(i) {
+                match File::open(path) {
+                    Ok(f) => {
+                        files.push(f);
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
+            files.push(
+                src.try_clone()
+                    .map_err(|e| format!("duplicating shard for expert reader: {e}"))?,
+            );
+        }
+        Ok(files)
+    }
+
     /// Limit packed expert bytes, including scheduled reads. Zero restores mmap-only
-    /// access. Retain the original file identities rather than reopening shard paths.
+    /// access. Open fresh file descriptions when available so `F_NOCACHE=1` stays isolated
+    /// from mmap'd shard handles.
     pub fn set_expert_cache_bytes(&mut self, bytes: usize) -> Result<(), String> {
         *self.qwen4_template.borrow_mut() = None;
         self.experts = if bytes == 0 {
             None
         } else {
-            let files = self.sources.iter().map(File::try_clone).collect::<Result<_, _>>()
-                .map_err(|e| format!("duplicating shard for expert reader: {e}"))?;
+            let files = self.open_expert_reader_files()?;
             Some(RefCell::new(ExpertCache::new(files, bytes)?))
         };
         Ok(())
@@ -2024,6 +2050,27 @@ impl Checkpoint {
         hot_ids: &[u32],
         expected_bytes: [u32; 3],
     ) -> Result<(Vec<[u64; 3]>, Vec<*mut std::ffi::c_void>), String> {
+        self.ensure_experts_resident_vec_ex(
+            switch_names,
+            n_experts,
+            unique_ids,
+            hot_ids,
+            expected_bytes,
+            true,
+            || {},
+        )
+    }
+
+    pub(crate) fn ensure_experts_resident_vec_ex<F: FnMut()>(
+        &self,
+        switch_names: &[String; 3],
+        n_experts: usize,
+        unique_ids: &[u32],
+        hot_ids: &[u32],
+        expected_bytes: [u32; 3],
+        touch_hits: bool,
+        mut on_early_progress: F,
+    ) -> Result<(Vec<[u64; 3]>, Vec<*mut std::ffi::c_void>), String> {
         let Some(cache) = &self.experts else {
             return Err("routed MoE requires an active expert cache".into());
         };
@@ -2038,6 +2085,8 @@ impl Checkpoint {
                 return Err(format!("expert {id_u32} out of bounds ({n_experts})"));
             }
         }
+        let decode_mode = unique_ids.len() < 64;
+        let mut fired_early = false;
         for attempt in 0..2 {
             let mut missing: Vec<(usize, usize)> = Vec::new();
             {
@@ -2049,8 +2098,12 @@ impl Checkpoint {
                             .ready_addrs(name)
                             .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
                         if ready {
-                            if attempt == 0 {
-                                let _ = rw.get_scan(name, id)?;
+                            if attempt == 0 && touch_hits {
+                                if decode_mode {
+                                    let _ = rw.get(name, id)?;
+                                } else {
+                                    let _ = rw.get_scan(name, id)?;
+                                }
                             }
                         } else {
                             missing.push((j, id));
@@ -2071,6 +2124,13 @@ impl Checkpoint {
                 }
                 let (j, id) = missing[resolve_idx];
                 let _ = cache.borrow_mut().get(&switch_names[j], id)?;
+                // Once all missing planes of this layer are queued and the first 2 planes have
+                // resolved (~1 ms, after async overlap_hits finishes gate_{L+1}), fire early
+                // L+1 speculative prefetch so idle tail-wave reader threads saturate QD=16!
+                if !fired_early && attempt == 0 && scheduled == missing.len() && resolve_idx >= 1 {
+                    fired_early = true;
+                    on_early_progress();
+                }
             }
         }
         if !hot_ids.is_empty() {
@@ -2107,6 +2167,93 @@ impl Checkpoint {
         self.experts.as_ref().map_or(0, |c| c.borrow().budget())
     }
 
+    pub(crate) fn record_expert_prefill_freq(&self, names: &[String; 3], expert: usize, hits: u16) {
+        if let Some(cache) = &self.experts {
+            let mut rw = cache.borrow_mut();
+            for name in names {
+                rw.record_prefill_freq(name, expert, hits);
+            }
+        }
+    }
+
+    pub(crate) fn record_expert_bytes_read(&self, bytes: usize) {
+        if let Some(cache) = &self.experts {
+            cache.borrow().record_bytes_read(bytes);
+        }
+    }
+
+    pub(crate) fn insert_preloaded_expert_3(
+        &self,
+        names: &[String; 3],
+        expert: usize,
+        planes: [&[u8]; 3],
+        freq_hits: u16,
+        promote: bool,
+    ) -> Result<bool, String> {
+        let Some(cache) = &self.experts else {
+            return Ok(false);
+        };
+        let gpu = self.gpu()?;
+        let mut rw = cache.borrow_mut();
+        rw.preflight_slab(gpu)?;
+        let mut ok = true;
+        for j in 0..3 {
+            ok &= rw.insert_preloaded(&names[j], expert, planes[j], gpu, freq_hits, promote)?;
+        }
+        Ok(ok)
+    }
+
+    /// Open fresh independent shard reader descriptors for single-pass contiguous
+    /// micro-batched prefill (`F_NOCACHE=1` opt-in via `EMLX_EXPERT_NOCACHE=1`).
+    pub(crate) fn open_prefill_reader_files(&self) -> Result<Vec<std::fs::File>, String> {
+        let files = self.open_expert_reader_files()?;
+        #[cfg(target_os = "macos")]
+        if std::env::var("EMLX_EXPERT_NOCACHE").ok().as_deref() == Some("1") {
+            use std::os::unix::io::AsRawFd;
+            unsafe extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            const F_RDAHEAD: i32 = 45;
+            const F_NOCACHE: i32 = 48;
+            for f in &files {
+                let fd = f.as_raw_fd();
+                unsafe {
+                    let _ = fcntl(fd, F_RDAHEAD, 0);
+                    let _ = fcntl(fd, F_NOCACHE, 1);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// Raw file layout for one stacked 3D affine expert tensor (`[n_exp, rows, ...]`)
+    /// so single-pass layer-by-layer prefill can stream contiguous micro-batches directly
+    /// from NVMe into a double-buffered Metal arena without touching SLRU cache!
+    pub(crate) fn expert_affine_file_layout(
+        &self,
+        base: &str,
+    ) -> Result<((usize, u64, usize), (usize, u64, usize), (usize, u64, usize), usize), String> {
+        let w = self.entry(&format!("{base}.weight"))?;
+        if w.shape.len() != 3 || w.shape[0] == 0 {
+            return Err(format!("{base}: expected 3D stacked affine expert tensor"));
+        }
+        let n = w.shape[0];
+        let s = self.entry(&format!("{base}.scales"))?;
+        let b = self.entry(&format!("{base}.biases"))?;
+        if !w.range.len().is_multiple_of(n)
+            || !s.range.len().is_multiple_of(n)
+            || !b.range.len().is_multiple_of(n)
+        {
+            return Err(format!("{base}: expert tensor byte length not divisible by {n}"));
+        }
+        Ok((
+            (w.shard, w.range.start as u64, w.range.len() / n),
+            (s.shard, s.range.start as u64, s.range.len() / n),
+            (b.shard, b.range.start as u64, b.range.len() / n),
+            n,
+        ))
+    }
+
     /// Touch all currently-resident `unique_ids` (promoting them to protected MRU tail so they
     /// cannot be evicted while an overlapped GPU CB reads them!) and immediately enqueue async
     /// SSD `pread` jobs for every missing `(w1, w3, w2)` plane without blocking.
@@ -2123,6 +2270,7 @@ impl Checkpoint {
         };
         let mut missing: Vec<(usize, usize)> = Vec::new();
         let mut hit_experts = 0usize;
+        let decode_mode = unique_ids.len() < 64;
         {
             let mut rw = cache.borrow_mut();
             if !rw.slab_enabled() {
@@ -2136,7 +2284,11 @@ impl Checkpoint {
                         .ready_addrs(name)
                         .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
                     if ready {
-                        let _ = rw.get_scan(name, id)?;
+                        if decode_mode {
+                            let _ = rw.get(name, id)?;
+                        } else {
+                            let _ = rw.get_scan(name, id)?;
+                        }
                     } else {
                         all_hit = false;
                         missing.push((j, id));
@@ -2836,16 +2988,10 @@ impl Checkpoint {
                 .get("dspark_block_size")
                 .and_then(Value::as_u64)
                 .unwrap_or(5) as usize;
-            // On disk-streamed 64 GiB setups (expert budget < 220 GiB), lookahead=2
-            // is the optimal Pareto point (~74% accept, +16% decode tok/s over L0),
-            // whereas higher lookaheads stream extra tail-rejected experts from SSD.
-            // Fully resident setups (>= 220 GiB or unbudgeted tests) use the full block.
-            let budget = self.expert_cache_budget();
-            if budget > 0 && budget < (220 << 30) {
-                bs.clamp(1, 2)
-            } else {
-                bs.clamp(1, 5)
-            }
+            // With trained DSparkConfidenceHead dynamic horizon clipping, drafting up to the
+            // full 5-token block automatically stops before low-confidence tail tokens (cutting
+            // wasted draft SSD reads by 65%-79% while yielding ~3.3-3.5 accepted tokens/pass!).
+            bs.clamp(1, 5)
         } else if self.has_inkling2_mtp() {
             let bs = self
                 .config

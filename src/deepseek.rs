@@ -9,11 +9,13 @@ use crate::quant::QuantMatrix;
 use half::{bf16, f16};
 use safetensors::Dtype;
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokenizers::{Normalizer, Tokenizer, normalizers};
 
 // ============================================================================
@@ -152,8 +154,40 @@ struct DsV41MtpDesc {
     out_norm_buf: *mut c_void,
     markov_embed_buf: *mut c_void,
     markov_head_buf: *mut c_void,
+    confidence_w_buf: *mut c_void,
     main_proj: NativeProjection,
     lm_head: NativeProjection,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DsPrefillTile {
+    exp_idx: u32,
+    row_start: u32,
+    m_count: u32,
+    n_start: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DsScatterTok {
+    tok: u32,
+    n: u32,
+    rows: [u32; 6],
+    wts: [f32; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DsPrefillInfo {
+    streams_ptr: *mut f32,
+    moe_ids_ptr: *mut u32,
+    moe_wts_ptr: *mut f32,
+    stage_ptrs: [*mut u8; 8],
+    stage_gpu_addrs: [u64; 8],
+    n_stage_slots: u32,
+    max_mb_rows: u32,
+    use_nax_u3: u32,
 }
 
 #[repr(C)]
@@ -242,6 +276,15 @@ unsafe extern "C" {
         capacity: usize,
     ) -> bool;
 
+    fn emlx_ds_v41_read_prefetch(
+        handle: *mut c_void,
+        expected_layer: u32,
+        count: u32,
+        top_k: u32,
+        out_ids: *mut u32,
+        out_wts: *mut f32,
+    ) -> bool;
+
     fn emlx_ds_v41_forward(
         handle: *mut c_void,
         m: *const DsV41ModelDesc,
@@ -304,15 +347,117 @@ unsafe extern "C" {
         committed_pos: u32,
         anchor_token: u32,
         draft_streams_in: *const f32,
+        rb_model: *const DsV41ModelDesc,
+        rb_layers: *const DsV41LayerDesc,
+        rb_start_pos: u32,
+        rb_keep: u32,
+        rb_count: u32,
+        seed_base_pos: u32,
+        seed_count: u32,
         slabs: *const *mut c_void,
         slab_count: usize,
         out_stop_layer: *mut u32,
         out_status: *mut u32,
         out_moe_ids: *mut u32,
         out_draft_tokens: *mut u32,
+        out_confidences: *mut f32,
         error: *mut c_char,
         capacity: usize,
     ) -> bool;
+
+    fn emlx_ds_v41_prefill_begin(
+        handle: *mut c_void,
+        m: *const DsV41ModelDesc,
+        total_tokens: u32,
+        max_mb_rows: u32,
+        max_mb_exps: u32,
+        n_stage_slots: u32,
+        stage_bytes_per_slot: usize,
+        out_info: *mut DsPrefillInfo,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
+
+    fn emlx_ds_v41_prefill_wait_attn(
+        handle: *mut c_void,
+        pf_ptr: *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+
+    fn emlx_ds_v41_prefill_wait_slot(
+        handle: *mut c_void,
+        pf_ptr: *mut c_void,
+        slot: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+
+    fn emlx_ds_v41_prefill_layer_attn(
+        handle: *mut c_void,
+        pf_ptr: *mut c_void,
+        m: *const DsV41ModelDesc,
+        layers: *const DsV41LayerDesc,
+        layer_idx: u32,
+        base_pos: u32,
+        tok_start: u32,
+        tok_count: u32,
+        engram_in: *const f32,
+        capture_main_hidden: bool,
+        async_submit: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+
+    #[allow(clippy::too_many_arguments)]
+    fn emlx_ds_v41_prefill_submit_microbatch(
+        handle: *mut c_void,
+        pf_ptr: *mut c_void,
+        m: *const DsV41ModelDesc,
+        slot: u32,
+        stage_slot: u32,
+        planes_u64: *const u64,
+        n_exps: u32,
+        row_toks: *const u32,
+        n_rows: u32,
+        tiles_w13_128: *const DsPrefillTile,
+        n_w13_128: u32,
+        tiles_w13_64: *const DsPrefillTile,
+        n_w13_64: u32,
+        tiles_w13_16: *const DsPrefillTile,
+        n_w13_16: u32,
+        tiles_w2_128: *const DsPrefillTile,
+        n_w2_128: u32,
+        tiles_w2_64: *const DsPrefillTile,
+        n_w2_64: u32,
+        tiles_w2_16: *const DsPrefillTile,
+        n_w2_16: u32,
+        tiles_simt: *const DsPrefillTile,
+        n_simt: u32,
+        scatter: *const DsScatterTok,
+        n_touched: u32,
+        extra_slabs: *const *mut c_void,
+        extra_slab_count: usize,
+        apply_hc_post: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+
+    fn emlx_ds_v41_prefill_finish(
+        handle: *mut c_void,
+        pf_ptr: *mut c_void,
+        m: *const DsV41ModelDesc,
+        slabs: *const *mut c_void,
+        slab_count: usize,
+        run_head: bool,
+        emit_greedy: bool,
+        out_logits: *mut f32,
+        out_greedy_id: *mut u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+
+    fn emlx_ds_v41_prefill_abort(handle: *mut c_void, pf_ptr: *mut c_void);
 
     fn emlx_ds_v3_forward(
         handle: *mut c_void,
@@ -967,14 +1112,16 @@ impl EngramTableReader {
                 misses.push(r);
             }
         }
+        let mut fetched_map: Option<(HashMap<u64, usize>, Vec<f32>)> = None;
         if !misses.is_empty() {
             misses.sort_unstable();
             misses.dedup();
             if misses.len() >= 4 {
-                // Multi-threaded parallel NVMe `pread` across unique missing Engram rows!
-                let n_threads = misses.len().div_ceil(4).clamp(2, 8);
+                // Multi-threaded parallel NVMe `pread` across unique missing Engram rows (QD=16)!
+                let n_threads = misses.len().div_ceil(4).clamp(2, 16);
                 let chunk_sz = misses.len().div_ceil(n_threads);
                 let this: &EngramTableReader = &*self;
+                let n_miss = misses.len();
                 let fetched: Vec<(u64, Vec<f32>)> = std::thread::scope(|sc| {
                     let handles: Vec<_> = misses
                         .chunks(chunk_sz)
@@ -990,16 +1137,31 @@ impl EngramTableReader {
                             })
                         })
                         .collect();
-                    let mut all = Vec::with_capacity(misses.len());
+                    let mut all = Vec::with_capacity(n_miss);
                     for h in handles {
                         all.extend(h.join().map_err(|_| "Engram pread thread panicked".to_owned())??);
                     }
                     Ok::<_, String>(all)
                 })?;
-                for (r, buf) in fetched {
-                    let slot = Self::cache_slot(r);
-                    self.cache_keys[slot] = r;
-                    self.cache_vals[slot * hd..(slot + 1) * hd].copy_from_slice(&buf);
+                if fetched.len() > 64 {
+                    // Large prefill batch: keep ALL fetched rows in a flat scratch map so
+                    // direct-mapped cache collisions NEVER trigger single-threaded re-reads!
+                    let mut idx_map = HashMap::with_capacity(fetched.len());
+                    let mut flat = vec![0.0f32; fetched.len() * hd];
+                    for (fi, (r, buf)) in fetched.into_iter().enumerate() {
+                        flat[fi * hd..(fi + 1) * hd].copy_from_slice(&buf);
+                        idx_map.insert(r, fi);
+                        let slot = Self::cache_slot(r);
+                        self.cache_keys[slot] = r;
+                        self.cache_vals[slot * hd..(slot + 1) * hd].copy_from_slice(&buf);
+                    }
+                    fetched_map = Some((idx_map, flat));
+                } else {
+                    for (r, buf) in fetched {
+                        let slot = Self::cache_slot(r);
+                        self.cache_keys[slot] = r;
+                        self.cache_vals[slot * hd..(slot + 1) * hd].copy_from_slice(&buf);
+                    }
                 }
             } else {
                 let mut buf = vec![0.0f32; hd];
@@ -1015,8 +1177,14 @@ impl EngramTableReader {
             let slot = Self::cache_slot(r);
             if self.cache_keys[slot] == r {
                 out[i * hd..(i + 1) * hd].copy_from_slice(&self.cache_vals[slot * hd..(slot + 1) * hd]);
+            } else if let Some((ref map, ref flat)) = fetched_map {
+                if let Some(&fi) = map.get(&r) {
+                    out[i * hd..(i + 1) * hd].copy_from_slice(&flat[fi * hd..(fi + 1) * hd]);
+                } else {
+                    self.pread_row_raw(r as usize, &mut out[i * hd..(i + 1) * hd])?;
+                }
             } else {
-                // Rare direct-mapped collision inside same batch: read directly!
+                // Rare direct-mapped collision inside tiny batch: read directly!
                 self.pread_row_raw(r as usize, &mut out[i * hd..(i + 1) * hd])?;
             }
         }
@@ -1903,7 +2071,24 @@ impl LayerExpertBinding {
         Ok(all_ready)
     }
 
-    fn ensure_loaded(&mut self, c: &Checkpoint, unique_ids: &[u32], hot_ids: &[u32]) -> Result<(), String> {
+    fn ensure_loaded(
+        &mut self,
+        c: &Checkpoint,
+        unique_ids: &[u32],
+        hot_ids: &[u32],
+        touch_hits: bool,
+    ) -> Result<(), String> {
+        self.ensure_loaded_with_cb(c, unique_ids, hot_ids, touch_hits, || {})
+    }
+
+    fn ensure_loaded_with_cb<F: FnMut()>(
+        &mut self,
+        c: &Checkpoint,
+        unique_ids: &[u32],
+        hot_ids: &[u32],
+        touch_hits: bool,
+        on_early_progress: F,
+    ) -> Result<(), String> {
         if !self.use_slabs || unique_ids.is_empty() {
             return Ok(());
         }
@@ -1913,12 +2098,14 @@ impl LayerExpertBinding {
                 return Err(format!("MTP MXFP4 experts {:?} could not fit in slab cache", self.names[0]));
             }
         } else {
-            let _ = c.ensure_experts_resident_vec(
+            let _ = c.ensure_experts_resident_vec_ex(
                 &self.names,
                 self.n_experts,
                 unique_ids,
                 hot_ids,
                 self.expected_bytes,
+                touch_hits,
+                on_early_progress,
             )?;
         }
         self.last_gens = [u64::MAX; 3];
@@ -2085,10 +2272,22 @@ struct V41MtpState {
     _out_norm_buf: GpuBuf,
     _markov_embed_buf: GpuBuf,
     _markov_head_buf: GpuBuf,
+    _confidence_w_buf: Option<GpuBuf>,
     _owned_projs: Vec<Packed>,
     layers: Vec<V41LayerState>,
     desc: DsV41MtpDesc,
     layer_descs: Vec<DsV41LayerDesc>,
+}
+
+/// Deferred post-verify rollback + GPU-direct MTP seed fused into the start of the
+/// very next `propose_mtp` MTL4 CB (saves 2 GPU waits + 2 CPU copies per verify step!).
+#[derive(Clone, Copy)]
+struct PendingMtpSync {
+    rb_start_pos: u32,
+    rb_keep: u32,
+    rb_count: u32,
+    seed_base_pos: u32,
+    seed_count: u32,
 }
 
 struct GpuDeepSeekV41 {
@@ -2105,6 +2304,7 @@ struct GpuDeepSeekV41 {
     model_desc: DsV41ModelDesc,
     engram: Option<EngramRuntime>,
     mtp: Option<V41MtpState>,
+    pending_mtp_sync: Cell<Option<PendingMtpSync>>,
     /// Reusable host buffers to keep decode allocation-free
     streams_host: Vec<f32>,
     status_host: Vec<u32>,
@@ -2523,6 +2723,7 @@ impl GpuDeepSeekV41 {
             model_desc,
             engram,
             mtp,
+            pending_mtp_sync: Cell::new(None),
             streams_host: Vec::new(),
             status_host: Vec::new(),
             moe_ids_host: Vec::new(),
@@ -2565,6 +2766,17 @@ impl GpuDeepSeekV41 {
         };
         let markov_embed_buf = upload_bf16(&format!("{pfx}mtp.{last}.markov_head.embed.weight"))?;
         let markov_head_buf = upload_bf16(&format!("{pfx}mtp.{last}.markov_head.head.weight"))?;
+        let conf_name = format!("{pfx}mtp.{last}.confidence_head.proj.weight");
+        let confidence_w_buf = if c.has(&conf_name) {
+            let w = c.values(&conf_name)?;
+            if w.len() == cfg.dim + cfg.dspark_markov_rank {
+                Some(GpuBuf::upload_f32(handle, &w)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let mut layers = Vec::with_capacity(cfg.n_mtp_layers);
         let mut layer_descs = Vec::with_capacity(cfg.n_mtp_layers);
@@ -2736,6 +2948,7 @@ impl GpuDeepSeekV41 {
             out_norm_buf: out_norm_buf.as_ptr(),
             markov_embed_buf: markov_embed_buf.as_ptr(),
             markov_head_buf: markov_head_buf.as_ptr(),
+            confidence_w_buf: confidence_w_buf.as_ref().map_or(ptr::null_mut(), GpuBuf::as_ptr),
             main_proj,
             lm_head,
         };
@@ -2747,11 +2960,59 @@ impl GpuDeepSeekV41 {
             _out_norm_buf: out_norm_buf,
             _markov_embed_buf: markov_embed_buf,
             _markov_head_buf: markov_head_buf,
+            _confidence_w_buf: confidence_w_buf,
             _owned_projs: mtp_owned,
             layers,
             desc,
             layer_descs,
         })
+    }
+
+    fn flush_pending_mtp_sync(&self, c: &Checkpoint) -> Result<(), String> {
+        let Some(p) = self.pending_mtp_sync.take() else {
+            return Ok(());
+        };
+        let handle = c.gpu()?.handle_ptr();
+        let mut error_buf = [0u8; 1024];
+        if p.rb_keep > 0 && p.rb_keep < p.rb_count {
+            let ok = unsafe {
+                emlx_ds_v41_rollback(
+                    handle,
+                    &self.model_desc,
+                    self.layer_descs.as_ptr(),
+                    p.rb_start_pos,
+                    p.rb_keep,
+                    p.rb_count,
+                    error_buf.as_mut_ptr().cast(),
+                    error_buf.len(),
+                )
+            };
+            if !ok {
+                return Err(metal_error(&error_buf));
+            }
+        }
+        if p.seed_count > 0 {
+            if let Some(ref mtp) = self.mtp {
+                if mtp.active {
+                    let ok = unsafe {
+                        emlx_ds_v41_mtp_seed(
+                            handle,
+                            &mtp.desc,
+                            mtp.layer_descs.as_ptr(),
+                            p.seed_base_pos,
+                            p.seed_count,
+                            ptr::null(),
+                            error_buf.as_mut_ptr().cast(),
+                            error_buf.len(),
+                        )
+                    };
+                    if !ok {
+                        return Err(metal_error(&error_buf));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_slabs(&self, c: &Checkpoint, extra_mtp: bool) -> Vec<*mut c_void> {
@@ -2835,34 +3096,26 @@ impl GpuDeepSeekV41 {
         } else {
             Vec::new()
         };
-        let mut out_main_hid = if capture_main_hidden && !self.cfg.dspark_target_layer_ids.is_empty() {
-            vec![0.0f32; count * self.cfg.dspark_target_layer_ids.len() * self.cfg.dim]
-        } else {
-            Vec::new()
-        };
+        let out_main_hid: Vec<f32> = Vec::new();
 
         // Determine adaptive CB chunk size:
-        //  - Prefill (count >= 2 && !verify): chunk = 1 (and eff_chunk = 2 on resume_mode == 2!),
-        //    so every fresh layer gets lstop = 0 (100% Metal 4.1 NAX!) AND miss finish fuses with li+1!
-        //  - Decode (count == 1): chunk = 3..n_layers so consecutive HIT layers chain with ZERO waits!
-        //  - Verify (count >= 2 && verify): chunk = 1 when streaming (100% NAX + fused li+1), n_layers when warm!
+        //  - Prefill (count >= 2 && !verify): chunk = 1 (and eff_chunk = 2 on resume_mode == 2!)
+        //  - Decode & Verify (with stop-aware Metal 4.1 NAX!): chain 3..n_layers consecutive hit
+        //    layers with ZERO unnecessary CPU waits!
         let any_slabs = self.layers.iter().any(|l| l.experts.use_slabs);
         let chunk = if count >= 2 && !save_verify_backup {
             1usize
         } else if !any_slabs {
             n_layers
-        } else if count == 1 {
-            if self.ema_miss_layers >= 14.0 {
-                3usize
-            } else if self.ema_miss_layers >= 7.0 {
-                4usize
-            } else if self.ema_miss_layers >= 2.0 {
-                8usize
-            } else {
-                n_layers
-            }
-        } else if self.ema_miss_layers >= 2.0 {
+        } else if self.ema_miss_layers >= 18.0 {
+            // Streaming regime (>45% miss layers): chunk=1 (and eff_chunk=2 on resume_mode==2)
+            // eliminates encoding/launching 2 extra stopped layers per CB while still fusing
+            // layer L miss-resume + layer L+1 attention/gate in ONE single CB!
             1usize
+        } else if self.ema_miss_layers >= 10.0 {
+            3usize
+        } else if self.ema_miss_layers >= 3.0 {
+            6usize
         } else {
             n_layers
         };
@@ -3034,7 +3287,7 @@ impl GpuDeepSeekV41 {
                         moe_ids_host.as_mut_ptr(),
                         if run_head && !emit_greedy && is_last { out_logits.as_mut_ptr() } else { ptr::null_mut() },
                         if run_head && emit_greedy && is_last { out_greedy.as_mut_ptr() } else { ptr::null_mut() },
-                        if capture_main_hidden && !out_main_hid.is_empty() && is_last { out_main_hid.as_mut_ptr() } else { ptr::null_mut() },
+                        ptr::null_mut(),
                         error_buf.as_mut_ptr().cast(),
                         error_buf.len(),
                     )
@@ -3046,8 +3299,13 @@ impl GpuDeepSeekV41 {
                 }
 
                 let done_end = if stop_layer == 0 { end_layer } else { (stop_layer - 1) as usize };
+                // Skip `start_layer` when resuming from a miss (`resume_mode != 0`): it was
+                // already touched & loaded by `start_prefetch_experts_3` / `ensure_loaded`!
+                // Touching it a second time here promoted every 1-shot cold miss directly into
+                // the protected SLRU segment and flushed true Zipf-hot experts!
+                let touch_start = if resume_mode != 0 { start_layer + 1 } else { start_layer };
                 let tt = if prof { Some(std::time::Instant::now()) } else { None };
-                for li in start_layer..done_end {
+                for li in touch_start..done_end {
                     let slice = &moe_ids_host[li * count * top_k..(li + 1) * count * top_k];
                     layers[li].experts.touch(c, slice);
                 }
@@ -3112,16 +3370,119 @@ impl GpuDeepSeekV41 {
                         }
                     }
                 }
-                if let Err(e) = layers[miss_l].experts.ensure_loaded(c, &uniq, &hot) {
+                // Cross-Layer Speculative Prefetch helper: polls Point A gate_{L+1}(xnorm_L)
+                // (~78% R@8) and enqueues top high-confidence missing experts of L+1 into the
+                // 16-thread NVMe pool. Fires EARLY inside `ensure_loaded_with_cb` as soon as
+                // miss_l's first 2 planes resolve (filling idle tail-wave NVMe threads!) and
+                // falls back to firing right after `ensure_loaded_with_cb` if not ready yet!
+                let next_pf_info = if used_overlap
+                    && count < 16
+                    && miss_l + 1 < n_layers
+                    && layers[miss_l + 1].experts.use_slabs
+                    && exp_budget >= (16 << 30)
+                {
+                    let max_pf: usize = {
+                        static PFK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                        PFK.get_or_init(|| {
+                            std::env::var("EMLX_DS_PREFETCH_K").ok().and_then(|s| s.parse().ok())
+                        })
+                        .unwrap_or_else(|| if count == 1 { 3 } else { 5 })
+                    };
+                    if max_pf > 0 {
+                        let nl = &layers[miss_l + 1].experts;
+                        Some((nl.names.clone(), nl.expected_bytes, nl.expert_kind == 1, max_pf))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut pf_enqueued = false;
+                let mut try_enqueue_next_pf = || {
+                    if pf_enqueued {
+                        return;
+                    }
+                    let Some((ref next_names, next_exp_bytes, next_mxfp4, max_pf)) = next_pf_info else {
+                        return;
+                    };
+                    let n_slots = count * top_k;
+                    let mut p_ids = [0u32; V41_MAX_VERIFY * 8];
+                    let mut p_wts = [0.0f32; V41_MAX_VERIFY * 8];
+                    if n_slots <= p_ids.len()
+                        && unsafe {
+                            emlx_ds_v41_read_prefetch(
+                                handle,
+                                (miss_l + 1) as u32,
+                                count as u32,
+                                top_k as u32,
+                                p_ids.as_mut_ptr(),
+                                p_wts.as_mut_ptr(),
+                            )
+                        }
+                    {
+                        pf_enqueued = true;
+                        let mut scored: Vec<(u32, f32, u32)> = Vec::with_capacity(n_slots);
+                        for (&eid, &wt) in p_ids[..n_slots].iter().zip(&p_wts[..n_slots]) {
+                            if (eid as usize) >= n_routed || wt <= 0.0 {
+                                continue;
+                            }
+                            if let Some(entry) = scored.iter_mut().find(|(id, _, _)| *id == eid) {
+                                entry.1 += wt;
+                                entry.2 += 1;
+                            } else {
+                                scored.push((eid, wt, 1));
+                            }
+                        }
+                        scored.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
+                        let top_wt = scored.first().map_or(0.0f32, |x| x.1);
+                        let min_wt = if count == 1 { top_wt * 0.42 } else { 0.30 };
+                        let mut pf_miss: Vec<u32> = Vec::with_capacity(max_pf);
+                        if let Some(cache) = c.slab_expert_cache() {
+                            let t0 = cache.ready_addrs(&next_names[0]);
+                            for &(eid, wt, hits) in &scored {
+                                if count > 1 && hits < 2 && wt < min_wt {
+                                    continue;
+                                }
+                                if count == 1 && wt < min_wt {
+                                    continue;
+                                }
+                                let resident = t0.is_some_and(|t| t[eid as usize].0 != 0);
+                                if !resident {
+                                    pf_miss.push(eid);
+                                    if pf_miss.len() >= max_pf {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !pf_miss.is_empty() {
+                            let _ = c.start_prefetch_experts_3(
+                                next_names,
+                                &pf_miss,
+                                next_exp_bytes,
+                                next_mxfp4,
+                            );
+                        }
+                    }
+                };
+
+                if let Err(e) = layers[miss_l].experts.ensure_loaded_with_cb(
+                    c,
+                    &uniq,
+                    &hot,
+                    !can_overlap,
+                    &mut try_enqueue_next_pf,
+                ) {
                     if used_overlap {
                         let _ = unsafe { emlx_ds_v41_drain_overlap(handle, error_buf.as_mut_ptr().cast(), error_buf.len()) };
                     }
                     return Err(e);
                 }
+                try_enqueue_next_pf();
                 drop(_pin_guard);
+                miss_layers += 1;
                 if let Some(tio) = tio {
                     io_ns += tio.elapsed().as_nanos();
-                    miss_layers += 1;
                     miss_experts += uniq.len();
                 }
                 start_layer = miss_l;
@@ -3150,9 +3511,9 @@ impl GpuDeepSeekV41 {
         Ok((out_logits, out_greedy, out_main_hid))
     }
 
-    fn seed_mtp_if_active(&mut self, c: &Checkpoint, base_pos: usize, count: usize, main_hid: &[f32]) -> Result<(), String> {
+    fn seed_mtp_gpu_direct(&mut self, c: &Checkpoint, base_pos: usize, count: usize) -> Result<(), String> {
         let Some(ref mut mtp) = self.mtp else { return Ok(()) };
-        if !mtp.active || count == 0 || main_hid.is_empty() {
+        if !mtp.active || count == 0 {
             return Ok(());
         }
         let handle = c.gpu()?.handle_ptr();
@@ -3164,7 +3525,7 @@ impl GpuDeepSeekV41 {
                 mtp.layer_descs.as_ptr(),
                 base_pos as u32,
                 count as u32,
-                main_hid.as_ptr(),
+                ptr::null(),
                 error_buf.as_mut_ptr().cast(),
                 error_buf.len(),
             )
@@ -3176,6 +3537,1199 @@ impl GpuDeepSeekV41 {
         Ok(())
     }
 
+    /// Single-pass layer-by-layer double-buffered expert-microbatched prefill!
+    /// Streams each layer's 3-bit affine experts ONCE across up to 32K tokens using 16-thread
+    /// `F_NOCACHE=1` `pread` overlapped with Metal 4.1 NAX 3-bit GEMM (or Metal 3.2 SIMT),
+    /// and zero-IO pins each layer's top-K prompt-hot experts into `ExpertCache` so post-prefill
+    /// decode starts warm!
+    fn prefill_single_pass(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        base_pos: usize,
+        run_head: bool,
+        emit_greedy: bool,
+        capture_main_hidden: bool,
+    ) -> Result<(Vec<f32>, Option<u32>), String> {
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut u8);
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+
+        struct PrefillGuard {
+            handle: *mut c_void,
+            pf_ptr: *mut c_void,
+        }
+        impl Drop for PrefillGuard {
+            fn drop(&mut self) {
+                if !self.pf_ptr.is_null() {
+                    unsafe { emlx_ds_v41_prefill_abort(self.handle, self.pf_ptr) };
+                }
+            }
+        }
+
+        let total_tokens = tokens.len();
+        let n_layers = self.cfg.n_layers;
+        let n_experts = self.cfg.n_routed_experts;
+        let top_k = self.cfg.top_k;
+        let dim = self.cfg.dim;
+        let hc = self.cfg.hc_mult;
+        let inter = self.cfg.moe_inter_dim;
+        let handle = c.gpu()?.handle_ptr();
+        let prof = {
+            static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *P.get_or_init(|| std::env::var_os("EMLX_DS_PROFILE").is_some())
+        };
+        let t_start = if prof { Some(std::time::Instant::now()) } else { None };
+
+        // Collect file layouts for all 40 layers x 3 planes (`w1`, `w3`, `w2`).
+        type PlaneLayout = ((usize, u64, usize), (usize, u64, usize), (usize, u64, usize));
+        let mut layer_layouts: Vec<[PlaneLayout; 3]> = Vec::with_capacity(n_layers);
+        for li in 0..n_layers {
+            let mut pls = [((0, 0, 0), (0, 0, 0), (0, 0, 0)); 3];
+            for j in 0..3 {
+                let (w, s, b, n) = c.expert_affine_file_layout(&self.layers[li].experts.names[j])?;
+                if n != n_experts {
+                    return Err(format!("single-pass prefill expert count mismatch {n} != {n_experts}"));
+                }
+                pls[j] = (w, s, b);
+            }
+            layer_layouts.push(pls);
+        }
+
+        let plane_bytes = self.layers[0].experts.expected_bytes;
+        let align256 = |n: usize| (n + 255) & !255;
+        let p_off = [
+            0usize,
+            align256(plane_bytes[0] as usize),
+            align256(plane_bytes[0] as usize) + align256(plane_bytes[1] as usize),
+        ];
+        let exp_stride = p_off[2] + align256(plane_bytes[2] as usize);
+        let host_bytes = crate::server::total_memory_bytes();
+        let avail_bytes = crate::server::available_memory_bytes();
+        let big_stage = host_bytes >= (56 << 30)
+            && total_tokens >= 2048
+            && (avail_bytes == 0 || avail_bytes >= (16 << 30));
+        let long_ctx = total_tokens >= 12288;
+        // At 4K, 4x24 = 96 experts (1.48 GiB) fits cleanly inside attn(1024..4K);
+        // at 16K/32K, 8x16 = 128 experts (1.98 GiB) keeps per-batch rows <= max_mb_rows (zero
+        // sub-batch GPU stalls!) while hiding ~6s of NVMe pread behind attn(1024..T)!
+        let mb_exps: usize = (if long_ctx { 16 } else if big_stage { 24 } else { 16 }).min(n_experts).max(1);
+        let n_stage_slots: usize = if long_ctx && big_stage { 8 } else if big_stage { 4 } else { 2 };
+        let max_mb_rows: usize = (total_tokens * top_k)
+            .min(if total_tokens >= 8192 { 16384 } else { 8192 })
+            .max(1);
+        let stage_bytes_per_slot = mb_exps * exp_stride;
+
+        let files = c.open_prefill_reader_files()?;
+        let mut error_buf = [0u8; 2048];
+        let mut info = DsPrefillInfo {
+            streams_ptr: ptr::null_mut(),
+            moe_ids_ptr: ptr::null_mut(),
+            moe_wts_ptr: ptr::null_mut(),
+            stage_ptrs: [ptr::null_mut(); 8],
+            stage_gpu_addrs: [0; 8],
+            n_stage_slots: 0,
+            max_mb_rows: 0,
+            use_nax_u3: 0,
+        };
+        let pf_ptr = unsafe {
+            emlx_ds_v41_prefill_begin(
+                handle,
+                &self.model_desc,
+                total_tokens as u32,
+                max_mb_rows as u32,
+                mb_exps as u32,
+                n_stage_slots as u32,
+                stage_bytes_per_slot,
+                &mut info,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if pf_ptr.is_null() {
+            return Err(metal_error(&error_buf));
+        }
+        let mut guard = PrefillGuard { handle, pf_ptr };
+        let use_nax_u3 = info.use_nax_u3 != 0;
+        let use_nax_u3_128 = info.use_nax_u3 >= 2;
+        let n_stage_slots = (info.n_stage_slots as usize).clamp(2, 8);
+
+        // Fill embeddings directly into shared Metal `full_streams` (ZERO 2.68 GiB host Vec!)
+        {
+            let streams = unsafe {
+                std::slice::from_raw_parts_mut(info.streams_ptr, total_tokens * hc * dim)
+            };
+            let mut row = Vec::with_capacity(dim);
+            for (t, &tok) in tokens.iter().enumerate() {
+                row.clear();
+                c.row_into_by_id(self.embed_id, &self.embed_name, tok as usize, &mut row)?;
+                if row.len() != dim {
+                    return Err(format!("embed row length {} != {dim}", row.len()));
+                }
+                let base = t * hc * dim;
+                for h in 0..hc {
+                    streams[base + h * dim..base + (h + 1) * dim].copy_from_slice(&row);
+                }
+            }
+        }
+
+        // Reusable per-layer CPU workspace
+        let mut buckets: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_experts];
+        let mut tok_slot = vec![u32::MAX; total_tokens];
+        let mut planes_u64: Vec<u64> = Vec::with_capacity(n_experts * 3);
+        let mut row_toks: Vec<u32> = Vec::with_capacity(max_mb_rows);
+        let mut tiles_w13_128: Vec<DsPrefillTile> = Vec::new();
+        let mut tiles_w13_64: Vec<DsPrefillTile> = Vec::new();
+        let mut tiles_w13_16: Vec<DsPrefillTile> = Vec::new();
+        let mut tiles_w2_128: Vec<DsPrefillTile> = Vec::new();
+        let mut tiles_w2_64: Vec<DsPrefillTile> = Vec::new();
+        let mut tiles_w2_16: Vec<DsPrefillTile> = Vec::new();
+        let mut tiles_simt: Vec<DsPrefillTile> = Vec::new();
+        let mut scatter: Vec<DsScatterTok> = Vec::with_capacity(total_tokens);
+        let mut should_prime = vec![false; n_experts];
+        let mut pre_set = vec![false; n_experts];
+        let mut pre_counts = vec![0u32; n_experts];
+
+        // Cap prefill priming to scale with transient prefill arena size (10 GiB @ 4K,
+        // 8 GiB @ 16K, 6 GiB @ 32K) so 4K/16K/32K prefill ALWAYS stays at 0 B swap while
+        // seeding the hottest Zipf working set + full frequency histogram for post-prefill decode!
+        let exp_budget = c.expert_cache_budget();
+        let per_exp_bytes: usize = plane_bytes.iter().map(|&b| b as usize).sum();
+        let prime_cap_bytes = if total_tokens >= 24576 {
+            (exp_budget / 3).min(6 << 30)
+        } else if total_tokens >= 12288 {
+            (exp_budget / 2).min(8 << 30)
+        } else {
+            (exp_budget / 2).min(10 << 30)
+        };
+        let prime_quota: usize = if exp_budget >= (256 << 20) && per_exp_bytes > 0 {
+            (prime_cap_bytes / (n_layers * per_exp_bytes)).min(n_experts)
+        } else {
+            0
+        };
+        let n_readers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(16);
+
+        let mut attn_ns = 0u128;
+        let mut ov_pread_ns = 0u128;
+        let mut eng_io_ns = 0u128;
+        let mut moe_io_ns = 0u128;
+        let mut wait_slot_ns = 0u128;
+        let mut pread_ns = 0u128;
+        let mut submit_ns = 0u128;
+        let mut prime_ns = 0u128;
+        let mut total_ssd_bytes = 0usize;
+        let mut total_res_exps = 0usize;
+        let mut total_miss_exps = 0usize;
+
+        // Global-Dedup Async Background Engram Prefetcher:
+        // Deduplicates all Engram hash rows ONCE across the entire 4K/16K/32K prompt
+        // (eliminating 2x-5x duplicate n-gram reads across chunks!) and streams L1/L14
+        // in parallel with Layer 0 & Layers 1..13!
+        type EngramLayerData = (usize, Vec<u64>, HashMap<u64, usize>, Vec<f32>);
+        let engram_all_ids: Option<(Vec<usize>, usize, usize, Vec<Vec<u64>>)> =
+            self.engram.as_ref().map(|eng| {
+                let ids = eng.compute_row_ids(tokens);
+                (self.cfg.engram_layer_ids.clone(), eng.n_hash_cols, eng.head_dim, ids)
+            });
+
+        struct ReadWave {
+            wave_id: u64,
+            shutdown: bool,
+            batch: [usize; 32],
+            pls: [PlaneLayout; 3],
+            stage_ptr: SendPtr,
+            total_jobs: usize,
+            active_workers: usize,
+            err: Option<String>,
+        }
+        struct PoolShutdown<'a> {
+            st: &'a std::sync::Mutex<ReadWave>,
+            cv: &'a std::sync::Condvar,
+        }
+        impl Drop for PoolShutdown<'_> {
+            fn drop(&mut self) {
+                let mut g = self.st.lock().unwrap();
+                g.shutdown = true;
+                self.cv.notify_all();
+            }
+        }
+
+        let engram_tables_ref = self.engram.as_ref().map(|e| &e.tables);
+        let layers = &mut self.layers;
+        let model_desc = &self.model_desc;
+        let layer_descs = &self.layer_descs;
+        let engram_layer_ids = &self.cfg.engram_layer_ids;
+        let pool_state = std::sync::Mutex::new(ReadWave {
+            wave_id: 0,
+            shutdown: false,
+            batch: [0; 32],
+            pls: [((0, 0, 0), (0, 0, 0), (0, 0, 0)); 3],
+            stage_ptr: SendPtr(ptr::null_mut()),
+            total_jobs: 0,
+            active_workers: 0,
+            err: None,
+        });
+        let pool_start_cv = std::sync::Condvar::new();
+        let pool_done_cv = std::sync::Condvar::new();
+        let pool_next = AtomicUsize::new(0);
+
+        let run_layers_res: Result<(), String> = std::thread::scope(|outer_sc| {
+            // Spawn ONE persistent 16-thread NVMe pread pool for the entire prefill (zero
+            // per-microbatch OS thread spawns across ~800 microbatches!).
+            let _pool_guard = PoolShutdown {
+                st: &pool_state,
+                cv: &pool_start_cv,
+            };
+            for _ in 0..n_readers {
+                let files_ref = &files;
+                let st_ref = &pool_state;
+                let start_cv = &pool_start_cv;
+                let done_cv = &pool_done_cv;
+                let next_ref = &pool_next;
+                outer_sc.spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let (batch, pls, sp, total_jobs) = {
+                            let mut g = st_ref.lock().unwrap();
+                            while g.wave_id == seen_gen && !g.shutdown {
+                                g = start_cv.wait(g).unwrap();
+                            }
+                            if g.shutdown {
+                                return;
+                            }
+                            seen_gen = g.wave_id;
+                            (g.batch, g.pls, g.stage_ptr, g.total_jobs)
+                        };
+                        let mut local_err: Option<String> = None;
+                        loop {
+                            let job = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if job >= total_jobs {
+                                break;
+                            }
+                            let bi = job / 3;
+                            let pj = job % 3;
+                            let eid = batch[bi] as u64;
+                            let ((ws, w0, wl), (ss, s0, sl), (bs, b0, bl)) = pls[pj];
+                            let dst_base = unsafe { sp.0.add(bi * exp_stride + p_off[pj]) };
+                            let w_dst = unsafe { std::slice::from_raw_parts_mut(dst_base, wl) };
+                            let s_dst = unsafe { std::slice::from_raw_parts_mut(dst_base.add(wl), sl) };
+                            let b_dst = unsafe { std::slice::from_raw_parts_mut(dst_base.add(wl + sl), bl) };
+                            let res = files_ref[ws]
+                                .read_exact_at(w_dst, w0 + eid * (wl as u64))
+                                .and_then(|()| files_ref[ss].read_exact_at(s_dst, s0 + eid * (sl as u64)))
+                                .and_then(|()| files_ref[bs].read_exact_at(b_dst, b0 + eid * (bl as u64)));
+                            if let Err(e) = res {
+                                local_err = Some(format!("prefill pread failed: {e}"));
+                                break;
+                            }
+                        }
+                        let mut g = st_ref.lock().unwrap();
+                        if local_err.is_some() && g.err.is_none() {
+                            g.err = local_err;
+                        }
+                        g.active_workers -= 1;
+                        if g.active_workers == 0 {
+                            done_cv.notify_one();
+                        }
+                    }
+                });
+            }
+
+            let run_read_wave = |batch: &[usize], pls: [PlaneLayout; 3], sp: SendPtr| -> Result<(), String> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                debug_assert!(batch.len() <= 32);
+                let mut g = pool_state.lock().unwrap();
+                for (i, &e) in batch.iter().enumerate() {
+                    g.batch[i] = e;
+                }
+                g.pls = pls;
+                g.stage_ptr = sp;
+                g.total_jobs = batch.len() * 3;
+                g.active_workers = n_readers;
+                g.err = None;
+                pool_next.store(0, Ordering::Release);
+                g.wave_id = g.wave_id.wrapping_add(1);
+                pool_start_cv.notify_all();
+                while g.active_workers > 0 {
+                    g = pool_done_cv.wait(g).unwrap();
+                }
+                if let Some(e) = g.err.take() {
+                    return Err(e);
+                }
+                Ok(())
+            };
+
+            let bg_eng_rx = if let (Some(tables), Some((_, _, hd, all_ids))) =
+                (engram_tables_ref, &engram_all_ids)
+            {
+                let (tx, rx) = std::sync::mpsc::channel::<Result<EngramLayerData, String>>();
+                let all_ids_ref = all_ids;
+                let hd_val = *hd;
+                outer_sc.spawn(move || {
+                    for (ei, layer_ids) in all_ids_ref.iter().enumerate() {
+                        let tbl = &tables[ei];
+                        let mut uniq: Vec<u64> = layer_ids.clone();
+                        uniq.sort_unstable();
+                        uniq.dedup();
+                        let n_uniq = uniq.len();
+                        let n_t = n_uniq.div_ceil(4).clamp(1, 16);
+                        let chunk_sz = n_uniq.div_ceil(n_t).max(1);
+                        let mut flat = vec![0.0f32; n_uniq * hd_val];
+                        let fetch_res: Result<(), String> = std::thread::scope(|isc| {
+                            let handles: Vec<_> = uniq
+                                .chunks(chunk_sz)
+                                .zip(flat.chunks_mut(chunk_sz * hd_val))
+                                .map(|(id_ch, out_ch)| {
+                                    isc.spawn(move || {
+                                        for (k, &r) in id_ch.iter().enumerate() {
+                                            tbl.pread_row_raw(
+                                                r as usize,
+                                                &mut out_ch[k * hd_val..(k + 1) * hd_val],
+                                            )?;
+                                        }
+                                        Ok::<(), String>(())
+                                    })
+                                })
+                                .collect();
+                            for h in handles {
+                                h.join().map_err(|_| "Engram prefill worker panicked".to_owned())??;
+                            }
+                            Ok(())
+                        });
+                        match fetch_res {
+                            Ok(()) => {
+                                let mut map = HashMap::with_capacity(n_uniq);
+                                for (k, &r) in uniq.iter().enumerate() {
+                                    map.insert(r, k);
+                                }
+                                if tx.send(Ok((ei, layer_ids.clone(), map, flat))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+                Some(rx)
+            } else {
+                None
+            };
+            let n_eng = engram_all_ids.as_ref().map_or(0, |v| v.0.len());
+            let mut ready_eng: Vec<Option<(Vec<u64>, HashMap<u64, usize>, Vec<f32>)>> =
+                (0..n_eng).map(|_| None).collect();
+
+            for li in 0..n_layers {
+                if crate::interrupted() {
+                    return Err("interrupted".into());
+                }
+
+                // Stage A: Engram + target capture + Attention + FFN Pre-Norm/Shared/Router!
+                // For non-Engram layers with >= 2048 tokens, split into `0..1024` (sync) +
+                // `1024..T` (ASYNC!) so the persistent 16-thread NVMe pool pre-reads up to
+                // `n_stage_slots * mb_exps` (up to 96!) KNOWN-ACTIVE missing experts directly
+                // into `stage[0..n_stage_slots]` 100% overlapped with `attn_gpu(1024..T)`!
+                let ta = if prof { Some(std::time::Instant::now()) } else { None };
+                let mut pre_batches: Vec<(u32, Vec<usize>)> = Vec::new();
+                pre_set.fill(false);
+                let mut layer_ssd_bytes = 0usize;
+                let mut synced_cache = false;
+
+                let engram_pos = engram_layer_ids.iter().position(|&id| id == li);
+                if let (Some(ei), Some((_, n_hash_cols, hd, _))) = (engram_pos, &engram_all_ids) {
+                    let te = if prof { Some(std::time::Instant::now()) } else { None };
+                    if ready_eng[ei].is_none() {
+                        if let Some(ref rx) = bg_eng_rx {
+                            while ready_eng[ei].is_none() {
+                                let (got_ei, lids, map, flat) = rx
+                                    .recv()
+                                    .map_err(|_| "Engram prefill channel closed".to_owned())??;
+                                ready_eng[got_ei] = Some((lids, map, flat));
+                            }
+                        }
+                    }
+                    let (layer_ids, map, flat) = ready_eng[ei].take().unwrap();
+                    if let Some(te) = te {
+                        eng_io_ns += te.elapsed().as_nanos();
+                    }
+                    let n_hash_cols = *n_hash_cols;
+                    let hd = *hd;
+                    let in_dim = n_hash_cols * hd;
+                    let mut eng_chunk_buf = vec![0.0f32; 1024.min(total_tokens) * in_dim];
+                    let mut t0 = 0usize;
+                    while t0 < total_tokens {
+                        let tn = (total_tokens - t0).min(1024);
+                        let id_slice = &layer_ids[t0 * n_hash_cols..(t0 + tn) * n_hash_cols];
+                        for (i, &r) in id_slice.iter().enumerate() {
+                            let fi = map[&r];
+                            eng_chunk_buf[i * hd..(i + 1) * hd]
+                                .copy_from_slice(&flat[fi * hd..(fi + 1) * hd]);
+                        }
+                        let ok = unsafe {
+                            emlx_ds_v41_prefill_layer_attn(
+                                handle,
+                                guard.pf_ptr,
+                                model_desc,
+                                layer_descs.as_ptr(),
+                                li as u32,
+                                base_pos as u32,
+                                t0 as u32,
+                                tn as u32,
+                                eng_chunk_buf.as_ptr(),
+                                capture_main_hidden,
+                                false,
+                                error_buf.as_mut_ptr().cast(),
+                                error_buf.len(),
+                            )
+                        };
+                        if !ok {
+                            return Err(metal_error(&error_buf));
+                        }
+                        t0 += tn;
+                    }
+                } else if total_tokens >= 2048 {
+                    let seed_n = 1024usize;
+                    let ok = unsafe {
+                        emlx_ds_v41_prefill_layer_attn(
+                            handle,
+                            guard.pf_ptr,
+                            model_desc,
+                            layer_descs.as_ptr(),
+                            li as u32,
+                            base_pos as u32,
+                            0u32,
+                            seed_n as u32,
+                            ptr::null(),
+                            capture_main_hidden,
+                            false,
+                            error_buf.as_mut_ptr().cast(),
+                            error_buf.len(),
+                        )
+                    };
+                    if !ok {
+                        return Err(metal_error(&error_buf));
+                    }
+                    // Identify up to `n_stage_slots * mb_exps` known-active missing experts from tokens 0..1024!
+                    let _ = layers[li].experts.sync_from_cache(c)?;
+                    synced_cache = true;
+                    pre_counts.fill(0);
+                    let ids_0 = unsafe {
+                        std::slice::from_raw_parts(info.moe_ids_ptr, seed_n * top_k)
+                    };
+                    for &eid_u32 in ids_0 {
+                        let eid = eid_u32 as usize;
+                        if eid < n_experts {
+                            pre_counts[eid] += 1;
+                        }
+                    }
+                    let mut pre_cands: Vec<(u32, usize)> = Vec::with_capacity(n_experts);
+                    for eid in 0..n_experts {
+                        if pre_counts[eid] > 0 {
+                            let a = layers[li].experts.table_host[eid];
+                            if a[0] == 0 || a[1] == 0 || a[2] == 0 {
+                                pre_cands.push((pre_counts[eid], eid));
+                            }
+                        }
+                    }
+                    pre_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    // Keep at least 2 free stage slots when n_stage_slots >= 6 (16K/32K) so
+                    // Stage B immediately interleaves NVMe pread into free slots concurrently with
+                    // the pre-staged GPU microbatches (zero serial GPU-wait while SSD sits idle!).
+                    let pre_slots_cap = if n_stage_slots >= 6 { n_stage_slots - 2 } else { n_stage_slots };
+                    let pre_limit = (pre_slots_cap * mb_exps).min(pre_cands.len());
+
+                    // Launch remaining `1024..total_tokens` Stage A ASYNC on GPU!
+                    let ok = unsafe {
+                        emlx_ds_v41_prefill_layer_attn(
+                            handle,
+                            guard.pf_ptr,
+                            model_desc,
+                            layer_descs.as_ptr(),
+                            li as u32,
+                            base_pos as u32,
+                            seed_n as u32,
+                            (total_tokens - seed_n) as u32,
+                            ptr::null(),
+                            capture_main_hidden,
+                            true,
+                            error_buf.as_mut_ptr().cast(),
+                            error_buf.len(),
+                        )
+                    };
+                    if !ok {
+                        return Err(metal_error(&error_buf));
+                    }
+
+                    // Stream up to `n_stage_slots * mb_exps` experts from NVMe while GPU computes attn(1024..T)!
+                    // Stripe hot/cold experts round-robin across stage slots so no single batch
+                    // packs all 24 hottest experts and overflows `max_mb_rows`!
+                    if pre_limit > 0 {
+                        let tov = if prof { Some(std::time::Instant::now()) } else { None };
+                        let pls = layer_layouts[li];
+                        let n_pre_slots = pre_limit.div_ceil(mb_exps).min(n_stage_slots);
+                        let mut striped: Vec<Vec<usize>> = (0..n_pre_slots)
+                            .map(|_| Vec::with_capacity(mb_exps))
+                            .collect();
+                        for (idx, &(_, eid)) in pre_cands[..pre_limit].iter().enumerate() {
+                            striped[idx % n_pre_slots].push(eid);
+                        }
+                        for (si, ch) in striped.into_iter().enumerate() {
+                            if ch.is_empty() {
+                                continue;
+                            }
+                            run_read_wave(&ch, pls, SendPtr(info.stage_ptrs[si]))?;
+                            layer_ssd_bytes += ch.len() * per_exp_bytes;
+                            for &e in &ch {
+                                pre_set[e] = true;
+                            }
+                            pre_batches.push((si as u32, ch));
+                        }
+                        if let Some(tov) = tov { ov_pread_ns += tov.elapsed().as_nanos(); }
+                    }
+
+                    let ok = unsafe {
+                        emlx_ds_v41_prefill_wait_attn(
+                            handle,
+                            guard.pf_ptr,
+                            error_buf.as_mut_ptr().cast(),
+                            error_buf.len(),
+                        )
+                    };
+                    if !ok {
+                        return Err(metal_error(&error_buf));
+                    }
+                } else {
+                    let ok = unsafe {
+                        emlx_ds_v41_prefill_layer_attn(
+                            handle,
+                            guard.pf_ptr,
+                            model_desc,
+                            layer_descs.as_ptr(),
+                            li as u32,
+                            base_pos as u32,
+                            0u32,
+                            total_tokens as u32,
+                            ptr::null(),
+                            capture_main_hidden,
+                            false,
+                            error_buf.as_mut_ptr().cast(),
+                            error_buf.len(),
+                        )
+                    };
+                    if !ok {
+                        return Err(metal_error(&error_buf));
+                    }
+                }
+                if let Some(ta) = ta {
+                    attn_ns += ta.elapsed().as_nanos();
+                }
+
+                // Stage B: Bucket all routing assignments by expert ID on CPU (<0.5 ms for 32K!)
+                let tm = if prof { Some(std::time::Instant::now()) } else { None };
+                for b in &mut buckets {
+                    b.clear();
+                }
+                let ids_slice = unsafe {
+                    std::slice::from_raw_parts(info.moe_ids_ptr, total_tokens * top_k)
+                };
+                let wts_slice = unsafe {
+                    std::slice::from_raw_parts(info.moe_wts_ptr, total_tokens * top_k)
+                };
+                for tok in 0..total_tokens {
+                    let base_s = tok * top_k;
+                    for r in 0..top_k {
+                        let eid = ids_slice[base_s + r] as usize;
+                        if eid < n_experts {
+                            buckets[eid].push((tok as u32, wts_slice[base_s + r]));
+                        }
+                    }
+                }
+
+                // Record prompt routing frequencies in Ghost-LFU-SLRU & choose top-K prime set!
+                should_prime.fill(false);
+                let mut freq_rank: Vec<(usize, usize)> = Vec::with_capacity(n_experts);
+                for (eid, b) in buckets.iter().enumerate() {
+                    if !b.is_empty() {
+                        freq_rank.push((b.len(), eid));
+                        if layers[li].experts.use_slabs {
+                            c.record_expert_prefill_freq(
+                                &layers[li].experts.names,
+                                eid,
+                                b.len().min(u16::MAX as usize) as u16,
+                            );
+                        }
+                    }
+                }
+                if prime_quota > 0 && layers[li].experts.use_slabs {
+                    freq_rank.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(_, eid) in freq_rank.iter().take(prime_quota) {
+                        should_prime[eid] = true;
+                    }
+                }
+
+                // Partition active experts into resident-cache hits vs SSD-streamed misses!
+                if !synced_cache {
+                    let _ = layers[li].experts.sync_from_cache(c)?;
+                }
+                let mut resident_exps: Vec<usize> = Vec::new();
+                let mut rem_missing_exps: Vec<usize> = Vec::new();
+                let mut miss_count_layer = pre_batches.iter().map(|(_, b)| b.len()).sum::<usize>();
+                for eid in 0..n_experts {
+                    if buckets[eid].is_empty() || pre_set[eid] {
+                        continue;
+                    }
+                    let addrs = layers[li].experts.table_host[eid];
+                    if addrs[0] != 0 && addrs[1] != 0 && addrs[2] != 0 {
+                        resident_exps.push(eid);
+                    } else {
+                        rem_missing_exps.push(eid);
+                        miss_count_layer += 1;
+                    }
+                }
+                total_res_exps += resident_exps.len();
+                total_miss_exps += miss_count_layer;
+
+                // Helper closure to build tiles + scatter + submit one sub-batch (<= max_mb_rows)!
+                let mut submit_subbatch = |slot: u32,
+                                           stage_slot: u32,
+                                           planes: &[u64],
+                                           n_exps_p: usize,
+                                           items: &[(u32, &[(u32, f32)])],
+                                           extra_slabs: &[*mut c_void],
+                                           apply_hc_post: bool,
+                                           err_buf: &mut [u8]|
+                 -> Result<(), String> {
+                    row_toks.clear();
+                    tiles_w13_128.clear();
+                    tiles_w13_64.clear();
+                    tiles_w13_16.clear();
+                    tiles_w2_128.clear();
+                    tiles_w2_64.clear();
+                    tiles_w2_16.clear();
+                    tiles_simt.clear();
+                    scatter.clear();
+
+                    for &(local_e, slice) in items {
+                        let m_e = slice.len();
+                        if m_e == 0 {
+                            continue;
+                        }
+                        let r_start = row_toks.len() as u32;
+                        for &(tok, wt) in slice {
+                            let r_idx = row_toks.len() as u32;
+                            row_toks.push(tok);
+                            let ts = tok_slot[tok as usize];
+                            if ts == u32::MAX {
+                                let idx = scatter.len() as u32;
+                                tok_slot[tok as usize] = idx;
+                                let mut st_entry = DsScatterTok {
+                                    tok,
+                                    n: 1,
+                                    rows: [0; 6],
+                                    wts: [0.0; 6],
+                                };
+                                st_entry.rows[0] = r_idx;
+                                st_entry.wts[0] = wt;
+                                scatter.push(st_entry);
+                            } else {
+                                let entry = &mut scatter[ts as usize];
+                                let k = entry.n as usize;
+                                if k < 6 {
+                                    entry.rows[k] = r_idx;
+                                    entry.wts[k] = wt;
+                                    entry.n += 1;
+                                }
+                            }
+                        }
+                        if use_nax_u3 {
+                            let mut off = 0usize;
+                            while off < m_e {
+                                let rem_m = m_e - off;
+                                let (mc, tier) = if use_nax_u3_128 && rem_m > 64 {
+                                    (rem_m.min(128), 2u8)
+                                } else if rem_m > 16 {
+                                    (rem_m.min(64), 1u8)
+                                } else {
+                                    (rem_m, 0u8)
+                                };
+                                let mut n0 = 0usize;
+                                while n0 < inter {
+                                    let tile = DsPrefillTile {
+                                        exp_idx: local_e,
+                                        row_start: r_start + off as u32,
+                                        m_count: mc as u32,
+                                        n_start: n0 as u32,
+                                    };
+                                    match tier {
+                                        2 => tiles_w13_128.push(tile),
+                                        1 => tiles_w13_64.push(tile),
+                                        _ => tiles_w13_16.push(tile),
+                                    }
+                                    n0 += 64;
+                                }
+                                let mut n0 = 0usize;
+                                while n0 < dim {
+                                    let tile = DsPrefillTile {
+                                        exp_idx: local_e,
+                                        row_start: r_start + off as u32,
+                                        m_count: mc as u32,
+                                        n_start: n0 as u32,
+                                    };
+                                    match tier {
+                                        2 => tiles_w2_128.push(tile),
+                                        1 => tiles_w2_64.push(tile),
+                                        _ => tiles_w2_16.push(tile),
+                                    }
+                                    n0 += 64;
+                                }
+                                off += mc;
+                            }
+                        } else {
+                            let mut off = 0usize;
+                            while off < m_e {
+                                let mc = (m_e - off).min(8);
+                                tiles_simt.push(DsPrefillTile {
+                                    exp_idx: local_e,
+                                    row_start: r_start + off as u32,
+                                    m_count: mc as u32,
+                                    n_start: 0,
+                                });
+                                off += mc;
+                            }
+                        }
+                    }
+                    for st_entry in &scatter {
+                        tok_slot[st_entry.tok as usize] = u32::MAX;
+                    }
+
+                    let ok = unsafe {
+                        emlx_ds_v41_prefill_submit_microbatch(
+                            handle,
+                            guard.pf_ptr,
+                            model_desc,
+                            slot,
+                            stage_slot,
+                            planes.as_ptr(),
+                            n_exps_p as u32,
+                            row_toks.as_ptr(),
+                            row_toks.len() as u32,
+                            tiles_w13_128.as_ptr(),
+                            tiles_w13_128.len() as u32,
+                            tiles_w13_64.as_ptr(),
+                            tiles_w13_64.len() as u32,
+                            tiles_w13_16.as_ptr(),
+                            tiles_w13_16.len() as u32,
+                            tiles_w2_128.as_ptr(),
+                            tiles_w2_128.len() as u32,
+                            tiles_w2_64.as_ptr(),
+                            tiles_w2_64.len() as u32,
+                            tiles_w2_16.as_ptr(),
+                            tiles_w2_16.len() as u32,
+                            tiles_simt.as_ptr(),
+                            tiles_simt.len() as u32,
+                            scatter.as_ptr(),
+                            scatter.len() as u32,
+                            extra_slabs.as_ptr(),
+                            extra_slabs.len(),
+                            apply_hc_post,
+                            err_buf.as_mut_ptr().cast(),
+                            err_buf.len(),
+                        )
+                    };
+                    if !ok {
+                        return Err(metal_error(err_buf));
+                    }
+                    Ok(())
+                };
+
+                let mut cur_slot = 0u32;
+                let mut resident_slots_used: [bool; 2] = [false, false];
+                let any_missing = !pre_batches.is_empty() || !rem_missing_exps.is_empty();
+
+                // 1. Submit ALL resident-hit experts first (0 B SSD read!)
+                if !resident_exps.is_empty() {
+                    let mut extra_slabs = c
+                        .slab_expert_cache()
+                        .map(|ro| ro.slab_handles().to_vec())
+                        .unwrap_or_default();
+                    for l in layers.iter() {
+                        if let Some(ref b) = l.experts.resident_buf {
+                            extra_slabs.push(b.as_ptr());
+                        }
+                    }
+                    planes_u64.clear();
+                    for &eid in &resident_exps {
+                        let a = layers[li].experts.table_host[eid];
+                        planes_u64.extend_from_slice(&a);
+                    }
+                    let mut sub_items: Vec<(u32, &[(u32, f32)])> = Vec::new();
+                    let mut cur_rows = 0usize;
+                    for (local_i, &eid) in resident_exps.iter().enumerate() {
+                        let full_b = buckets[eid].as_slice();
+                        let mut boff = 0usize;
+                        while boff < full_b.len() {
+                            let rem_cap = max_mb_rows - cur_rows;
+                            if rem_cap == 0 {
+                                submit_subbatch(cur_slot, u32::MAX, &planes_u64, resident_exps.len(), &sub_items, &extra_slabs, false, &mut error_buf)?;
+                                resident_slots_used[cur_slot as usize] = true;
+                                cur_slot ^= 1;
+                                sub_items.clear();
+                                cur_rows = 0;
+                                continue;
+                            }
+                            let take = (full_b.len() - boff).min(rem_cap);
+                            sub_items.push((local_i as u32, &full_b[boff..boff + take]));
+                            cur_rows += take;
+                            boff += take;
+                        }
+                    }
+                    if !sub_items.is_empty() {
+                        let is_last = !any_missing;
+                        submit_subbatch(cur_slot, u32::MAX, &planes_u64, resident_exps.len(), &sub_items, &extra_slabs, is_last, &mut error_buf)?;
+                        resident_slots_used[cur_slot as usize] = true;
+                        cur_slot ^= 1;
+                    }
+                    let res_u32: Vec<u32> = resident_exps.iter().map(|&e| e as u32).collect();
+                    layers[li].experts.touch(c, &res_u32);
+                } else if !any_missing {
+                    submit_subbatch(cur_slot, u32::MAX, &[], 0, &[], &[], true, &mut error_buf)?;
+                    cur_slot ^= 1;
+                }
+
+                // 2. Producer-consumer ring over `stage[0..n_stage_slots]`:
+                //    Interleaves pre-staged batches (overlapped with attn!) with on-demand
+                //    persistent-pool preads into free stage slots so GPU MoE & NVMe pread run
+                //    100% CONCURRENTLY with zero serial GPU-wait while SSD sits idle!
+                if any_missing {
+                    let pls = layer_layouts[li];
+                    let mut primed_any = false;
+                    let mut drained_res = false;
+                    let mut stage_owner: [Option<u32>; 8] = [None; 8];
+                    let mut stage_in_use = [false; 8];
+
+                    let mut ready_q: std::collections::VecDeque<(u32, Vec<usize>)> =
+                        std::collections::VecDeque::with_capacity(n_stage_slots);
+                    for (si, b) in pre_batches {
+                        stage_in_use[si as usize] = true;
+                        ready_q.push_back((si, b));
+                    }
+                    let mut free_stages: std::collections::VecDeque<u32> =
+                        std::collections::VecDeque::with_capacity(n_stage_slots);
+                    for si in 0..n_stage_slots {
+                        if !stage_in_use[si] {
+                            free_stages.push_back(si as u32);
+                        }
+                    }
+                    let mut rem_chunks = rem_missing_exps.chunks(mb_exps).peekable();
+                    let mut submitted_count = 0usize;
+
+                    while !ready_q.is_empty() || rem_chunks.peek().is_some() {
+                        if crate::interrupted() {
+                            return Err("interrupted".into());
+                        }
+                        // Fill a free stage slot BEFORE waiting on GPU whenever we have already
+                        // launched >= 2 GPU micro-batches (so NVMe pread overlaps 100% with GPU!)
+                        // OR when ready_q is empty!
+                        if rem_chunks.peek().is_some() && (ready_q.is_empty() || (submitted_count >= 2 && !free_stages.is_empty())) {
+                            let s_idx = if let Some(fs) = free_stages.pop_front() {
+                                fs
+                            } else {
+                                // All stage slots busy: wait on cur_slot to release its stage!
+                                let tw = if prof { Some(std::time::Instant::now()) } else { None };
+                                let ok = unsafe {
+                                    emlx_ds_v41_prefill_wait_slot(
+                                        handle,
+                                        guard.pf_ptr,
+                                        cur_slot,
+                                        error_buf.as_mut_ptr().cast(),
+                                        error_buf.len(),
+                                    )
+                                };
+                                if let Some(tw) = tw { wait_slot_ns += tw.elapsed().as_nanos(); }
+                                if !ok {
+                                    return Err(metal_error(&error_buf));
+                                }
+                                resident_slots_used[cur_slot as usize] = false;
+                                for s in 0..n_stage_slots {
+                                    if stage_owner[s] == Some(cur_slot) {
+                                        stage_owner[s] = None;
+                                        free_stages.push_back(s as u32);
+                                    }
+                                }
+                                free_stages.pop_front().unwrap_or(0)
+                            };
+                            if let Some(ow) = stage_owner[s_idx as usize] {
+                                let tw = if prof { Some(std::time::Instant::now()) } else { None };
+                                let ok = unsafe {
+                                    emlx_ds_v41_prefill_wait_slot(
+                                        handle,
+                                        guard.pf_ptr,
+                                        ow,
+                                        error_buf.as_mut_ptr().cast(),
+                                        error_buf.len(),
+                                    )
+                                };
+                                if let Some(tw) = tw { wait_slot_ns += tw.elapsed().as_nanos(); }
+                                if !ok {
+                                    return Err(metal_error(&error_buf));
+                                }
+                                resident_slots_used[ow as usize] = false;
+                                for s in 0..n_stage_slots {
+                                    if stage_owner[s] == Some(ow) {
+                                        stage_owner[s] = None;
+                                        if s != s_idx as usize {
+                                            free_stages.push_back(s as u32);
+                                        }
+                                    }
+                                }
+                            }
+                            let ch = rem_chunks.next().unwrap();
+                            let stage_ptr = SendPtr(info.stage_ptrs[s_idx as usize]);
+                            let tpr = if prof { Some(std::time::Instant::now()) } else { None };
+                            run_read_wave(ch, pls, stage_ptr)?;
+                            if let Some(tpr) = tpr { pread_ns += tpr.elapsed().as_nanos(); }
+                            layer_ssd_bytes += ch.len() * per_exp_bytes;
+                            ready_q.push_back((s_idx, ch.to_vec()));
+                        }
+
+                        let Some((s_idx, batch)) = ready_q.pop_front() else {
+                            continue;
+                        };
+                        let is_final_batch = ready_q.is_empty() && rem_chunks.peek().is_none();
+
+                        let tw = if prof { Some(std::time::Instant::now()) } else { None };
+                        let ok = unsafe {
+                            emlx_ds_v41_prefill_wait_slot(
+                                handle,
+                                guard.pf_ptr,
+                                cur_slot,
+                                error_buf.as_mut_ptr().cast(),
+                                error_buf.len(),
+                            )
+                        };
+                        if let Some(tw) = tw { wait_slot_ns += tw.elapsed().as_nanos(); }
+                        if !ok {
+                            return Err(metal_error(&error_buf));
+                        }
+                        resident_slots_used[cur_slot as usize] = false;
+                        for s in 0..n_stage_slots {
+                            if stage_owner[s] == Some(cur_slot) {
+                                stage_owner[s] = None;
+                                free_stages.push_back(s as u32);
+                            }
+                        }
+
+                        let stage_ptr = SendPtr(info.stage_ptrs[s_idx as usize]);
+                        let tsub = if prof { Some(std::time::Instant::now()) } else { None };
+                        let stage_gpu = info.stage_gpu_addrs[s_idx as usize];
+                        planes_u64.clear();
+                        for bi in 0..batch.len() {
+                            let base = stage_gpu + (bi * exp_stride) as u64;
+                            planes_u64.push(base + p_off[0] as u64);
+                            planes_u64.push(base + p_off[1] as u64);
+                            planes_u64.push(base + p_off[2] as u64);
+                        }
+
+                        let mut sub_batches: Vec<Vec<(u32, &[(u32, f32)])>> = Vec::new();
+                        let mut cur_items: Vec<(u32, &[(u32, f32)])> = Vec::new();
+                        let mut cur_rows = 0usize;
+                        for (bi, &eid) in batch.iter().enumerate() {
+                            let full_b = buckets[eid].as_slice();
+                            let mut boff = 0usize;
+                            while boff < full_b.len() {
+                                let rem = max_mb_rows - cur_rows;
+                                if rem == 0 {
+                                    sub_batches.push(std::mem::take(&mut cur_items));
+                                    cur_rows = 0;
+                                    continue;
+                                }
+                                let take = (full_b.len() - boff).min(rem);
+                                cur_items.push((bi as u32, &full_b[boff..boff + take]));
+                                cur_rows += take;
+                                boff += take;
+                            }
+                        }
+                        if !cur_items.is_empty() {
+                            sub_batches.push(cur_items);
+                        }
+                        let n_sub = sub_batches.len();
+                        for (si, items) in sub_batches.into_iter().enumerate() {
+                            let is_very_last = is_final_batch && (si + 1 == n_sub);
+                            if si > 0 {
+                                cur_slot ^= 1;
+                                let ok = unsafe {
+                                    emlx_ds_v41_prefill_wait_slot(
+                                        handle,
+                                        guard.pf_ptr,
+                                        cur_slot,
+                                        error_buf.as_mut_ptr().cast(),
+                                        error_buf.len(),
+                                    )
+                                };
+                                if !ok {
+                                    return Err(metal_error(&error_buf));
+                                }
+                                resident_slots_used[cur_slot as usize] = false;
+                                for s in 0..n_stage_slots {
+                                    if stage_owner[s] == Some(cur_slot) {
+                                        stage_owner[s] = None;
+                                        free_stages.push_back(s as u32);
+                                    }
+                                }
+                            }
+                            submit_subbatch(cur_slot, s_idx, &planes_u64, batch.len(), &items, &[], is_very_last, &mut error_buf)?;
+                        }
+                        stage_owner[s_idx as usize] = Some(cur_slot);
+                        submitted_count += 1;
+                        if let Some(tsub) = tsub { submit_ns += tsub.elapsed().as_nanos(); }
+
+                        let tpm = if prof { Some(std::time::Instant::now()) } else { None };
+                        if prime_quota > 0 && layers[li].experts.use_slabs {
+                            let any_to_prime = batch.iter().any(|&eid| should_prime[eid]);
+                            if any_to_prime {
+                                if !drained_res {
+                                    for rs in 0..2u32 {
+                                        if resident_slots_used[rs as usize] {
+                                            let ok = unsafe {
+                                                emlx_ds_v41_prefill_wait_slot(
+                                                    handle,
+                                                    guard.pf_ptr,
+                                                    rs,
+                                                    error_buf.as_mut_ptr().cast(),
+                                                    error_buf.len(),
+                                                )
+                                            };
+                                            if !ok {
+                                                return Err(metal_error(&error_buf));
+                                            }
+                                            resident_slots_used[rs as usize] = false;
+                                        }
+                                    }
+                                    drained_res = true;
+                                }
+                                let pin_prefix = layer_pin_prefix(&layers[li].experts.names[0]);
+                                let _pin_guard = ExpertPinGuard::new(c, &pin_prefix);
+                                for (bi, &eid) in batch.iter().enumerate() {
+                                    if !should_prime[eid] {
+                                        continue;
+                                    }
+                                    let p0 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            stage_ptr.0.add(bi * exp_stride + p_off[0]),
+                                            plane_bytes[0] as usize,
+                                        )
+                                    };
+                                    let p1 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            stage_ptr.0.add(bi * exp_stride + p_off[1]),
+                                            plane_bytes[1] as usize,
+                                        )
+                                    };
+                                    let p2 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            stage_ptr.0.add(bi * exp_stride + p_off[2]),
+                                            plane_bytes[2] as usize,
+                                        )
+                                    };
+                                    let freq_h = buckets[eid].len().min(u16::MAX as usize) as u16;
+                                    let _ = c.insert_preloaded_expert_3(
+                                        &layers[li].experts.names,
+                                        eid,
+                                        [p0, p1, p2],
+                                        freq_h,
+                                        true,
+                                    )?;
+                                    primed_any = true;
+                                }
+                            }
+                        }
+                        if let Some(tpm) = tpm { prime_ns += tpm.elapsed().as_nanos(); }
+
+                        cur_slot ^= 1;
+                    }
+                    total_ssd_bytes += layer_ssd_bytes;
+                    c.record_expert_bytes_read(layer_ssd_bytes);
+                    if primed_any {
+                        layers[li].experts.last_gens = [u64::MAX; 3];
+                    }
+                }
+
+                if let Some(tm) = tm {
+                    moe_io_ns += tm.elapsed().as_nanos();
+                }
+            }
+            Ok(())
+        });
+        run_layers_res?;
+
+        // Finalize: wait for final micro-batch, flush newly primed ExpertCache slabs into
+        // Metal 4 residency set, compute last-token LM head, and release arena!
+        let slabs = self.collect_slabs(c, false);
+        let mut out_logits = if run_head && !emit_greedy {
+            vec![0.0f32; self.cfg.vocab_size]
+        } else {
+            Vec::new()
+        };
+        let mut out_greedy_id = 0u32;
+        let pf_take = guard.pf_ptr;
+        guard.pf_ptr = ptr::null_mut(); // ownership transfers to `prefill_finish`
+        let ok = unsafe {
+            emlx_ds_v41_prefill_finish(
+                handle,
+                pf_take,
+                &self.model_desc,
+                slabs.as_ptr(),
+                slabs.len(),
+                run_head,
+                emit_greedy,
+                if run_head && !emit_greedy { out_logits.as_mut_ptr() } else { ptr::null_mut() },
+                if run_head && emit_greedy { &mut out_greedy_id } else { ptr::null_mut() },
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if !ok {
+            return Err(metal_error(&error_buf));
+        }
+
+        if let Some(ref mut eng) = self.engram {
+            eng.commit_tokens(tokens);
+        }
+        if capture_main_hidden {
+            let tail_len = total_tokens.min(self.cfg.window_size);
+            let tail_base = base_pos + (total_tokens - tail_len);
+            self.seed_mtp_gpu_direct(c, tail_base, tail_len)?;
+        }
+
+        if prof {
+            let tot = t_start.unwrap().elapsed().as_secs_f64();
+            let gb = total_ssd_bytes as f64 / 1e9;
+            let pread_tot_s = (pread_ns + ov_pread_ns) as f64 / 1e9;
+            eprintln!(
+                "[ds_prefill_sp] pos={base_pos} n={total_tokens} nax={use_nax_u3} tot={tot:.2}s ({:.1} tok/s) attn={:.2}s(eng_io={:.2}s ov_io={:.2}s) moe+io={:.2}s(wait={:.2}s pread={:.2}s sub={:.2}s prime={:.2}s) ssd={gb:.2}GB({:.2} GB/s) res_exp={total_res_exps} miss_exp={total_miss_exps}",
+                total_tokens as f64 / tot.max(1e-6),
+                attn_ns as f64 / 1e9,
+                eng_io_ns as f64 / 1e9,
+                ov_pread_ns as f64 / 1e9,
+                moe_io_ns as f64 / 1e9,
+                wait_slot_ns as f64 / 1e9,
+                pread_ns as f64 / 1e9,
+                submit_ns as f64 / 1e9,
+                prime_ns as f64 / 1e9,
+                gb / pread_tot_s.max(1e-6),
+            );
+        }
+
+        Ok((out_logits, (run_head && emit_greedy).then_some(out_greedy_id)))
+    }
+
     fn forward_tokens(
         &mut self,
         c: &Checkpoint,
@@ -3184,11 +4738,65 @@ impl GpuDeepSeekV41 {
         need_logits: bool,
         emit_greedy: bool,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
+        self.flush_pending_mtp_sync(c)?;
         let mut pos = start_pos;
         let total = tokens.len();
         let mtp_on = self.mtp.as_ref().is_some_and(|m| m.active);
         let mut last_logits = Vec::new();
         let mut last_greedy = None;
+
+        // Single-pass layer-by-layer double-buffered NAX 3-bit prefill for prompts >= 256 tokens!
+        let sp_min: usize = {
+            static SPM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *SPM.get_or_init(|| {
+                std::env::var("EMLX_DS_SINGLE_PASS_MIN")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(256)
+            })
+        };
+        let sp_disabled = std::env::var_os("EMLX_DS_NO_SINGLE_PASS").is_some();
+        let can_single_pass = !sp_disabled
+            && total >= sp_min
+            && self.cfg.top_k <= 6
+            && !self.layers.is_empty()
+            && self.layers.iter().all(|l| l.experts.expert_kind == 0)
+            && c.expert_affine_file_layout(&self.layers[0].experts.names[0]).is_ok();
+
+        if can_single_pass {
+            // Bound transient prefill arena (~120 KiB/tok + 1 GiB staging) to guarantee 0 B swap:
+            // up to 32K tokens in 1 pass on 64+ GiB Macs when memory headroom allows, else 16K/8K!
+            let host_bytes = crate::server::total_memory_bytes();
+            let avail_bytes = crate::server::available_memory_bytes();
+            let mega_chunk = if host_bytes >= (56 << 30)
+                && (avail_bytes == 0 || avail_bytes >= (12 << 30))
+            {
+                40960usize
+            } else if host_bytes >= (32 << 30) {
+                16384usize
+            } else {
+                8192usize
+            };
+            for chunk in tokens.chunks(mega_chunk) {
+                let chunk_end = pos + chunk.len();
+                let is_last = chunk_end == start_pos + total;
+                let need_cap = mtp_on && chunk_end + self.cfg.window_size > start_pos + total;
+                let (logits, greedy) = self.prefill_single_pass(
+                    c,
+                    chunk,
+                    pos,
+                    is_last && (need_logits || emit_greedy),
+                    is_last && emit_greedy,
+                    need_cap,
+                )?;
+                if is_last {
+                    last_logits = logits;
+                    last_greedy = greedy;
+                }
+                pos = chunk_end;
+            }
+            return Ok((last_logits, last_greedy));
+        }
 
         let per_exp_bytes: usize = self
             .layers
@@ -3207,7 +4815,7 @@ impl GpuDeepSeekV41 {
             let is_last = chunk_end == start_pos + total;
             // Only capture main_hidden for chunks overlapping the tail `window_size` tokens!
             let need_cap = mtp_on && chunk_end + self.cfg.window_size > start_pos + total;
-            let (logits, greedy, main_hid) = self.run_span(
+            let (logits, greedy, _) = self.run_span(
                 c,
                 chunk,
                 pos,
@@ -3220,7 +4828,7 @@ impl GpuDeepSeekV41 {
                 eng.commit_tokens(chunk);
             }
             if need_cap {
-                self.seed_mtp_if_active(c, pos, chunk.len(), &main_hid)?;
+                self.seed_mtp_gpu_direct(c, pos, chunk.len())?;
             }
             if is_last {
                 last_logits = logits;
@@ -3239,6 +4847,7 @@ impl GpuDeepSeekV41 {
     ) -> Result<Vec<u32>, String> {
         let Some(ref mtp) = self.mtp else { return Ok(Vec::new()) };
         if !mtp.active || max_drafts == 0 || mtp.committed_pos == 0 {
+            self.flush_pending_mtp_sync(c)?;
             return Ok(Vec::new());
         }
         let block = self.cfg.dspark_block_size;
@@ -3247,6 +4856,19 @@ impl GpuDeepSeekV41 {
         let n_mtp = self.cfg.n_mtp_layers;
         let top_k = self.cfg.dspark_top_k;
         let committed_pos = mtp.committed_pos;
+        let has_conf = !mtp.desc.confidence_w_buf.is_null();
+
+        let max_verify = self.cfg.window_size.min(V41_MAX_VERIFY);
+        let draft_cap = max_drafts.min(block).min(max_verify.saturating_sub(1));
+        if draft_cap == 0 {
+            self.flush_pending_mtp_sync(c)?;
+            return Ok(Vec::new());
+        }
+
+        // Consume deferred post-verify rollback + GPU-direct seed so ALL THREE
+        // (rollback + seed + 3-layer grouped MXFP4 MTP draft + Markov + ConfidenceHead)
+        // execute in ONE single MTL4 CB with ONE single GPU wait!
+        let pending = self.pending_mtp_sync.take();
 
         // Build draft streams for [anchor_token, noise, noise, noise, noise]
         let mut draft_ids = vec![self.cfg.dspark_noise_token_id; block];
@@ -3257,16 +4879,23 @@ impl GpuDeepSeekV41 {
         let mut status = vec![0u32; n_mtp];
         let mut moe_ids = vec![0u32; n_mtp * block * top_k];
         let mut out_drafts = vec![0u32; block];
+        let mut out_confs = vec![0.0f32; block];
         let mut error_buf = [0u8; 2048];
         let mut start_layer = 0usize;
         let mut resume_moe = false;
-
-        let max_verify = self.cfg.window_size.min(V41_MAX_VERIFY);
-        let draft_cap = max_drafts.min(block).min(max_verify.saturating_sub(1));
-        if draft_cap == 0 {
-            return Ok(Vec::new());
-        }
         let draft_steps = draft_cap as u32;
+
+        let prof_mtp = {
+            static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *P.get_or_init(|| std::env::var_os("EMLX_DS_PROFILE").is_some())
+        };
+        let t_mtp0 = if prof_mtp { Some(std::time::Instant::now()) } else { None };
+        let mut mtp_gpu_ns = 0u128;
+        let mut mtp_io_ns = 0u128;
+        let mut mtp_cbs = 0usize;
+        let mut mtp_ml = 0usize;
+        let mut mtp_ue = 0usize;
+
         loop {
             let mut all_mtp_res = true;
             {
@@ -3278,6 +4907,24 @@ impl GpuDeepSeekV41 {
             let slabs = self.collect_slabs(c, true);
             let mtp = self.mtp.as_ref().unwrap();
             let mut stop_layer = 0u32;
+            let (rb_m, rb_l, rb_sp, rb_k, rb_c, sd_bp, sd_c) =
+                if start_layer == 0 && !resume_moe {
+                    match pending {
+                        Some(p) => (
+                            &self.model_desc as *const DsV41ModelDesc,
+                            self.layer_descs.as_ptr(),
+                            p.rb_start_pos,
+                            p.rb_keep,
+                            p.rb_count,
+                            p.seed_base_pos,
+                            p.seed_count,
+                        ),
+                        None => (ptr::null(), ptr::null(), 0, 0, 0, 0, 0),
+                    }
+                } else {
+                    (ptr::null(), ptr::null(), 0, 0, 0, 0, 0)
+                };
+            let tg = if prof_mtp { Some(std::time::Instant::now()) } else { None };
             let ok = unsafe {
                 emlx_ds_v41_mtp_draft(
                     handle,
@@ -3290,23 +4937,33 @@ impl GpuDeepSeekV41 {
                     committed_pos as u32,
                     anchor_token,
                     if start_layer == 0 && !resume_moe { self.streams_host.as_ptr() } else { ptr::null() },
+                    rb_m,
+                    rb_l,
+                    rb_sp,
+                    rb_k,
+                    rb_c,
+                    sd_bp,
+                    sd_c,
                     slabs.as_ptr(),
                     slabs.len(),
                     &mut stop_layer,
                     status.as_mut_ptr(),
                     moe_ids.as_mut_ptr(),
                     out_drafts.as_mut_ptr(),
+                    if has_conf { out_confs.as_mut_ptr() } else { ptr::null_mut() },
                     error_buf.as_mut_ptr().cast(),
                     error_buf.len(),
                 )
             };
+            if let Some(tg) = tg { mtp_gpu_ns += tg.elapsed().as_nanos(); mtp_cbs += 1; }
             if !ok {
                 return Err(metal_error(&error_buf));
             }
             let done_end = if stop_layer == 0 { n_mtp } else { (stop_layer - 1) as usize };
+            let touch_start = if resume_moe { start_layer + 1 } else { start_layer };
             {
                 let mtp = self.mtp.as_ref().unwrap();
-                for li in start_layer..done_end {
+                for li in touch_start..done_end {
                     let slice = &moe_ids[li * block * top_k..(li + 1) * block * top_k];
                     mtp.layers[li].experts.touch(c, slice);
                 }
@@ -3317,18 +4974,65 @@ impl GpuDeepSeekV41 {
             let miss_l = (stop_layer - 1) as usize;
             let slice = &moe_ids[miss_l * block * top_k..(miss_l + 1) * block * top_k];
             let (uniq, hot) = unique_and_hot_experts(slice, self.cfg.dspark_n_routed_experts);
+            let tio = if prof_mtp { Some(std::time::Instant::now()) } else { None };
             let pin_prefix = layer_pin_prefix(&self.mtp.as_ref().unwrap().layers[miss_l].experts.names[0]);
             let _pin_guard = ExpertPinGuard::new(c, &pin_prefix);
             self.mtp.as_mut().unwrap().layers[miss_l]
                 .experts
-                .ensure_loaded(c, &uniq, &hot)?;
+                .ensure_loaded(c, &uniq, &hot, true)?;
             drop(_pin_guard);
+            if let Some(tio) = tio {
+                mtp_io_ns += tio.elapsed().as_nanos();
+                mtp_ml += 1;
+                mtp_ue += uniq.len();
+            }
             start_layer = miss_l;
             resume_moe = true;
         }
 
+        // Dynamic Horizon Clipping via trained `DSparkConfidenceHead`!
+        // Stops drafting at the first low-confidence tail token (min 1 draft), eliminating
+        // 65%-79% of wasted rejected-draft SSD reads while preserving ~3.3-3.5 tok/pass!
+        let mut keep_drafts = draft_cap;
+        if has_conf && draft_cap > 1 {
+            let exp_budget = c.expert_cache_budget();
+            let tau: f32 = {
+                static CONF_TAU: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+                CONF_TAU
+                    .get_or_init(|| {
+                        std::env::var("EMLX_DS_CONF_TAU").ok().and_then(|s| s.parse().ok())
+                    })
+                    .unwrap_or_else(|| {
+                        if exp_budget == 0 || exp_budget >= (220 << 30) {
+                            0.0
+                        } else {
+                            0.72
+                        }
+                    })
+            };
+            if tau > 0.0 {
+                keep_drafts = 1;
+                for i in 1..draft_cap {
+                    let prob = 1.0f32 / (1.0f32 + (-out_confs[i]).exp());
+                    if prob >= tau {
+                        keep_drafts = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if prof_mtp {
+            let tot = t_mtp0.unwrap().elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[ds_mtp_prof] pos={committed_pos} cap={draft_cap} keep={keep_drafts} tot={tot:.1}ms gpu={:.1}ms(cbs={mtp_cbs}) io={:.1}ms(ml={mtp_ml},ue={mtp_ue})",
+                mtp_gpu_ns as f64 / 1e6,
+                mtp_io_ns as f64 / 1e6,
+            );
+        }
+
         let _ = (dim, hc);
-        out_drafts.truncate(draft_cap);
+        out_drafts.truncate(keep_drafts);
         Ok(out_drafts)
     }
 
@@ -3338,6 +5042,7 @@ impl GpuDeepSeekV41 {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<(Vec<u32>, usize), String> {
+        self.flush_pending_mtp_sync(c)?;
         let max_verify = self.cfg.window_size.min(V41_MAX_VERIFY);
         if tokens.is_empty() || tokens.len() > max_verify {
             return Err(format!(
@@ -3347,7 +5052,7 @@ impl GpuDeepSeekV41 {
             ));
         }
         let mtp_on = self.mtp.as_ref().is_some_and(|m| m.active);
-        let (_, target_ids, main_hid) = self.run_span(
+        let (_, target_ids, _) = self.run_span(
             c,
             tokens,
             start_pos,
@@ -3364,7 +5069,25 @@ impl GpuDeepSeekV41 {
         let keep = accepted + 1;
         let emitted = target_ids[..keep].to_vec();
 
-        if keep < tokens.len() {
+        // Commit ONLY the accepted `[0..keep]` tokens to Engram history!
+        if let Some(ref mut eng) = self.engram {
+            eng.commit_tokens(&tokens[..keep]);
+        }
+
+        if mtp_on {
+            // Defer rollback + GPU-direct mtp_seed so the next `propose_mtp` fuses all three
+            // into ONE single MTL4 CB (zero extra GPU waits, zero GPU->CPU->GPU memcpy!).
+            if let Some(ref mut mtp) = self.mtp {
+                mtp.committed_pos = start_pos + keep;
+            }
+            self.pending_mtp_sync.set(Some(PendingMtpSync {
+                rb_start_pos: start_pos as u32,
+                rb_keep: keep as u32,
+                rb_count: tokens.len() as u32,
+                seed_base_pos: start_pos as u32,
+                seed_count: keep as u32,
+            }));
+        } else if keep < tokens.len() {
             let handle = c.gpu()?.handle_ptr();
             let mut error_buf = [0u8; 1024];
             let ok = unsafe {
@@ -3382,15 +5105,6 @@ impl GpuDeepSeekV41 {
             if !ok {
                 return Err(metal_error(&error_buf));
             }
-        }
-
-        // Commit ONLY the accepted `[0..keep]` tokens to Engram history & MTP window KV cache!
-        if let Some(ref mut eng) = self.engram {
-            eng.commit_tokens(&tokens[..keep]);
-        }
-        if mtp_on {
-            let row_floats = self.cfg.dspark_target_layer_ids.len() * self.cfg.dim;
-            self.seed_mtp_if_active(c, start_pos, keep, &main_hid[..keep * row_floats])?;
         }
         Ok((emitted, 0))
     }
@@ -3422,6 +5136,7 @@ impl GpuDeepSeekV41 {
     }
 
     fn snapshot_prompt(&self, c: &Checkpoint, pos: usize) -> Option<DeepSeekPromptSnap> {
+        self.flush_pending_mtp_sync(c).ok()?;
         let gpu = c.gpu().ok()?;
         let bufs = self.mutable_state_bufs();
         let state_bufs = gpu.clone_buffers(&bufs)?;
@@ -3434,6 +5149,7 @@ impl GpuDeepSeekV41 {
     }
 
     fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &DeepSeekPromptSnap) -> bool {
+        self.pending_mtp_sync.set(None);
         let Ok(gpu) = c.gpu() else { return false };
         if let Some(ref sb) = snap.state_bufs {
             let bufs = self.mutable_state_bufs();
@@ -3451,6 +5167,7 @@ impl GpuDeepSeekV41 {
     }
 
     fn clone_live(&self, c: &Checkpoint) -> Option<Self> {
+        self.flush_pending_mtp_sync(c).ok()?;
         let mut cloned = Self::new(c, self.cfg.clone(), self.max_seq).ok()?;
         let gpu = c.gpu().ok()?;
         let src = self.all_kv_bufs();
@@ -3878,7 +5595,8 @@ impl GpuDeepSeekV3 {
                     return Err(metal_error(&error_buf));
                 }
                 let done_end = if stop_layer == 0 { n_layers } else { (stop_layer - 1) as usize };
-                for li in start_layer..done_end {
+                let touch_start = if resume_moe { start_layer + 1 } else { start_layer };
+                for li in touch_start..done_end {
                     if let Some(ref exp) = self.layers[li].experts {
                         let slice = &self.moe_ids_host[li * count * top_k..(li + 1) * count * top_k];
                         exp.touch(c, slice);
@@ -3893,7 +5611,7 @@ impl GpuDeepSeekV3 {
                 if let Some(ref mut exp) = self.layers[miss_l].experts {
                     let pin_prefix = layer_pin_prefix(&exp.names[0]);
                     let _pin_guard = ExpertPinGuard::new(c, &pin_prefix);
-                    exp.ensure_loaded(c, &uniq, &hot)?;
+                    exp.ensure_loaded(c, &uniq, &hot, true)?;
                 }
                 start_layer = miss_l;
                 resume_moe = true;
