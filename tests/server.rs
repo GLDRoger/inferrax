@@ -363,3 +363,208 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 }
+
+fn http_raw(addr: SocketAddr, raw_req: &[u8]) -> (u16, String, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(raw_req).unwrap();
+    s.flush().unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, head.to_owned(), resp_body.to_owned())
+}
+
+#[test]
+fn handles_context_truncation_chunked_transfer_validation_and_malformed_http() {
+    let f = Fixture::new();
+    let mut cfg = ServerConfig::new(f.0.clone());
+    cfg.port = 0;
+    cfg.model_name = "test-model".to_owned();
+    cfg.shared_cache_bytes = 0;
+    cfg.expert_cache_bytes = 0;
+    cfg.max_sequences = 2;
+    cfg.max_model_len = Some(14);
+    cfg.token_budget = 32;
+
+    // SAFETY: fixture directory stays immutable until after server thread joins.
+    let server = unsafe { Server::start(cfg) }.unwrap();
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_handle();
+    let handle = thread::spawn(move || {
+        server.run().unwrap();
+    });
+
+    // 1. Context-limit truncation (`max_model_len=14`, `max_tokens=100`):
+    //    must report `"length"` / `"max_tokens"` / `"incomplete"` (and SSE `response.incomplete`).
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(&json!({"model": "test-model", "prompt": "hello world hello world hello world", "max_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "length", "v={v}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(&json!({"model": "test-model", "prompt": "hello world hello world", "max_tokens": 100, "stream": true, "stream_options": {"include_usage": true}}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains("\"finish_reason\":\"length\""), "body={body}");
+    assert!(body.contains("prompt_tokens_details"), "body={body}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello world"}], "max_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "length", "v={v}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"model": "test-model", "input": "hello world", "max_output_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "incomplete", "v={v}");
+    assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens", "v={v}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"model": "test-model", "input": "hello world", "max_output_tokens": 100, "stream": true}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains("event: response.incomplete"), "expected response.incomplete SSE event:\n{body}");
+    assert!(!body.contains("event: response.completed"), "unexpected response.completed on incomplete:\n{body}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello world"}], "max_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["stop_reason"], "max_tokens", "v={v}");
+
+    // 2. Prompt exceeding max_model_len=14 reports `max_model_len=14`, NOT `15`.
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(&json!({"model": "test-model", "prompt": "hello ".repeat(15), "max_tokens": 4}).to_string()),
+    );
+    assert_eq!(st, 400, "body={body}");
+    assert!(body.contains("max_model_len=14"), "body={body}");
+
+    // 3. Explicit invalid max_tokens (0 / negative) rejected with 400.
+    let (st, _, _) = http_call(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 0}).to_string()),
+    );
+    assert_eq!(st, 400);
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": -3}).to_string()),
+    );
+    assert_eq!(st, 400);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["type"], "error");
+
+    // 4. Chunked transfer encoding with multiple chunks + trailing headers works.
+    let payload = json!({"model": "test-model", "prompt": "hello", "max_tokens": 2}).to_string();
+    let mid = payload.len() / 2;
+    let chunked_req = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+        mid,
+        &payload[..mid],
+        payload.len() - mid,
+        &payload[mid..]
+    );
+    let (st, _, body) = http_raw(addr, chunked_req.as_bytes());
+    assert_eq!(st, 200, "chunked body={body}");
+
+    // 5. Malformed HTTP framing: bad chunk terminator, conflicting Content-Length, `+` Content-Length,
+    //    oversized Expect: 100-continue (must NOT send 100 Continue!), oversized header line.
+    let (st, _, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
+    );
+    assert_eq!(st, 400);
+
+    let (st, _, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+    );
+    assert_eq!(st, 400);
+
+    let (st, _, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: +2\r\n\r\n{}",
+    );
+    assert_eq!(st, 400);
+
+    let (st, head, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 999999999\r\n\r\n",
+    );
+    assert_eq!(st, 413);
+    assert!(!head.contains("100 Continue"), "must reject oversized body before 100 Continue: {head}");
+
+    let mut huge_hdr = b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Big: ".to_vec();
+    huge_hdr.extend(std::iter::repeat_n(b'A', 70 * 1024));
+    huge_hdr.extend_from_slice(b"\r\n\r\n");
+    let (st, _, _) = http_raw(addr, &huge_hdr);
+    assert_eq!(st, 413);
+
+    // 6. `/v1/models/:id` and `/v1/harness` work cleanly.
+    let (st, _, body) = http_call(addr, "GET", "/v1/models/org%2Fcustom-model", None);
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], "org/custom-model");
+
+    let (st, _, body) = http_call(addr, "GET", "/v1/harness", None);
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["harness"], "openai");
+
+    // 7. Abrupt client disconnect mid-stream cleans up cleanly and server keeps serving.
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = json!({"model": "test-model", "prompt": "hello", "max_tokens": 8, "stream": true}).to_string();
+        let raw = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{req}",
+            req.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut tiny = [0u8; 16];
+        let _ = s.read(&mut tiny);
+        // Drop socket immediately mid-stream.
+    }
+    let (st, _, body) = http_call(addr, "GET", "/health", None);
+    assert_eq!(st, 200, "server must stay healthy after abrupt disconnect: {body}");
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}

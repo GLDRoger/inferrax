@@ -469,3 +469,62 @@ fn scheduler_multi_checkpoint_rollback_preserves_earlier_snapshots_and_cancel_ca
     assert!(l6.miss_cached_len >= 5);
     let _ = drain(&mut s);
 }
+
+#[test]
+fn scheduler_max_model_len_error_reports_exact_limit_and_concurrent_checkpoints_work() {
+    let f = Fixture::new(32, &[], false);
+    let c = f.open();
+    let mut s = Scheduler::with_options(&c, None, SchedulerOptions {
+        max_sequences: 2,
+        token_budget: 16,
+        lookahead: 0,
+        max_model_len: Some(6),
+        prefix_cache_entries: 2,
+    }).unwrap();
+
+    // 1. Prompt exceeding max_model_len=6 must report `max_model_len=6`, NOT `max_model_len=7`.
+    let err = s.submit("too_long", vec![0; 7], 1).unwrap_err();
+    assert!(err.contains("max_model_len=6"), "unexpected error: {err}");
+    assert!(!err.contains("max_model_len=7"), "off-by-one reported limit: {err}");
+
+    // Prompt equal to max_model_len=6 succeeds and emits 1 final token.
+    s.submit("exact", vec![0, 1, 0, 1, 0, 1], 4).unwrap();
+    let exact_ev = drain(&mut s);
+    assert_eq!(exact_ev.len(), 1);
+    assert!(exact_ev[0].finished && exact_ev[0].error.is_none());
+
+    // 2. Concurrent checkpoint capture: submit a peer alongside a multi-checkpoint request
+    // so both are in the same tick (`plan.len() == 2`). The semantic checkpoint at pos 3
+    // MUST still be captured and reused on a later rewind!
+    let mut s2 = Scheduler::with_options(&c, None, SchedulerOptions {
+        max_sequences: 2,
+        token_budget: 16,
+        lookahead: 0,
+        max_model_len: Some(32),
+        prefix_cache_entries: 2,
+    }).unwrap();
+    s2.submit("peer", vec![1, 1], 1).unwrap();
+    let p1 = vec![0, 1, 0, 1, 1, 0];
+    s2.submit_with_checkpoints("main", p1, 2, &[3]).unwrap();
+    let _ = drain(&mut s2);
+
+    // Rewind to checkpoint 3 (mutated at index 3) must hit cached_tokens == 3 and match fresh.
+    let p2 = vec![0, 1, 0, 0, 1];
+    let mut fresh = Scheduler::new(&c, 1, 16).unwrap();
+    fresh.submit("ref", p2.clone(), 3).unwrap();
+    let expected: Vec<u32> = drain(&mut fresh).into_iter().filter_map(|e| e.token).collect();
+
+    let lookup = s2.submit_with_checkpoints("t2", p2, 3, &[3]).unwrap();
+    assert_eq!(lookup.cached_tokens, 3, "concurrent checkpoint at pos 3 must be captured");
+    let actual: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(actual, expected);
+
+    // 3. Extra stop IDs registered via `add_stop_ids` halt generation immediately.
+    let mut s3 = Scheduler::new(&c, 1, 8).unwrap();
+    s3.add_stop_ids(&[0]);
+    s3.submit("stop0", vec![0, 1], 10).unwrap();
+    let ev3 = drain(&mut s3);
+    assert_eq!(ev3.len(), 1);
+    assert_eq!(ev3[0].token, Some(0));
+    assert!(ev3[0].finished);
+}

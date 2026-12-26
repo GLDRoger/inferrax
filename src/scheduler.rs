@@ -44,7 +44,7 @@ struct Sequence<'a> {
     fed_tokens: Vec<u32>,
     image_keys: Vec<ImageSpanKey>,
     multimodal: Option<Arc<PromptMultimodal>>,
-    snapshots: Vec<crate::decoder::PromptSnapshot>,
+    snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
     pending_checkpoints: Vec<usize>,
     resume_drafting: usize,
     mtp_acc_ewma: f32,
@@ -64,7 +64,7 @@ struct PrefixEntry<'a> {
     image_keys: Vec<ImageSpanKey>,
     decoder: Decoder<'a>,
     dflash: Option<dflash2::Session>,
-    snapshots: Vec<crate::decoder::PromptSnapshot>,
+    snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
 }
 
 fn multimodal_lcp(
@@ -153,12 +153,14 @@ pub struct Scheduler<'a> {
     sequences: HashMap<Handle, Sequence<'a>>,
     ids: HashMap<String, Handle>,
     deferred: VecDeque<DeferredSubmit>,
+    deferred_results: Vec<(String, Result<CacheLookup, String>)>,
     pending: Vec<Event>,
     stop_ids: Vec<i32>,
     vocab: u32,
     max_sequences: usize,
     max_model_len_override: Option<usize>,
     context_limit: usize,
+    supports_clone_live: bool,
     digits: Option<[i32; 10]>,
     dflash: Option<&'a DFlash2>,
     builtin_mtp: bool,
@@ -240,14 +242,25 @@ impl<'a> Scheduler<'a> {
             return Err("lookahead requires resident Qwen4, Mistral5, or Inkling2 attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
+        let model_type = checkpoint
+            .text()
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let supports_clone_live = matches!(
+            model_type,
+            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text"
+        ) || (model_type == "qwen4_moe_text" && decoder.can_verify());
         let vocab = decoder.vocab_size() as u32;
         let head = decoder.head().to_owned();
-        let context_limit = decoder.context_limit();
-        let limit = context_limit as u64;
+        let limit = (decoder.context_limit() as u64).min((i32::MAX - 1) as u64);
+        let context_limit = limit as usize;
         drop(decoder);
         // Upstream plans store token positions in i32. A larger declared model
-        // context remains usable up to that representable limit.
-        let model_len = limit.min((i32::MAX - 1) as u64) as i64 + 1;
+        // context remains usable up to that representable limit. `model_len` is
+        // `context_limit + 1` because the final processed position may emit one
+        // additional token without feeding it back into the model.
+        let model_len = limit as i64 + 1;
         let core = EngineCore::new(&EngineConfig {
             max_rows: max_sequences,
             max_model_len: model_len,
@@ -277,12 +290,38 @@ impl<'a> Scheduler<'a> {
         Ok(Self {
             checkpoint, core, sequences: HashMap::new(), ids: HashMap::new(),
             deferred: VecDeque::new(),
+            deferred_results: Vec::new(),
             pending: Vec::new(), stop_ids, vocab, max_sequences,
-            max_model_len_override: max_model_len, context_limit, digits: None, dflash, builtin_mtp, head,
+            max_model_len_override: max_model_len, context_limit, supports_clone_live,
+            digits: None, dflash, builtin_mtp, head,
             failure: None, draft_stats: DraftStats::default(),
             prefix_cache_cap, prefix_cache: VecDeque::new(),
             prefix_hits: 0, prefix_misses: 0, prefix_tokens_read: 0,
         })
+    }
+
+    /// Register additional EOS/stop token IDs (e.g. template control tokens such as
+    /// `<|im_start|>`, `<|im_end|>`, or `<|content_model_end_sampling|>`) so generation
+    /// and speculative drafting halt immediately on them.
+    pub fn add_stop_ids(&mut self, ids: &[u32]) {
+        for &token in ids {
+            if token < self.vocab {
+                let id = token as i32;
+                if !self.stop_ids.contains(&id) {
+                    self.stop_ids.push(id);
+                }
+            }
+        }
+    }
+
+    /// Whether `id` is currently waiting in the cold-burst coalescing queue.
+    pub fn is_deferred(&self, id: &str) -> bool {
+        self.deferred.iter().any(|d| d.id == id)
+    }
+
+    /// Drain admission outcomes for previously deferred coalesced requests.
+    pub fn take_deferred_results(&mut self) -> Vec<(String, Result<CacheLookup, String>)> {
+        std::mem::take(&mut self.deferred_results)
     }
 
     pub fn draft_stats(&self) -> DraftStats { self.draft_stats }
@@ -371,6 +410,19 @@ impl<'a> Scheduler<'a> {
         {
             return Err(format!("duplicate request id: {id}"));
         }
+        if tokens.is_empty() {
+            return Err("a prompt must hold at least one token".into());
+        }
+        if tokens.len() > self.context_limit {
+            return Err(format!(
+                "prompt of {} tokens exceeds max_model_len={}",
+                tokens.len(),
+                self.context_limit
+            ));
+        }
+        if max_new == 0 {
+            return Err("max_tokens must be positive".into());
+        }
         if let Some(token) = tokens.iter().find(|&&token| token >= self.vocab) {
             return Err(format!("token {token} outside vocabulary of size {}", self.vocab));
         }
@@ -383,9 +435,8 @@ impl<'a> Scheduler<'a> {
         const COALESCE_MIN_LCP: usize = 512;
         if self.prefix_cache_cap > 0
             && self.max_sequences > 1
+            && self.supports_clone_live
             && tokens.len() > COALESCE_MIN_LCP
-            && max_new > 0
-            && tokens.len() <= self.context_limit
         {
             let best_cached = self.best_cached_match_len(&tokens, &new_image_keys);
             let mut best_leader: Option<(Handle, usize)> = None;
@@ -394,7 +445,14 @@ impl<'a> Scheduler<'a> {
                     continue;
                 }
                 let lcp = multimodal_lcp(&tokens, &new_image_keys, &seq.prompt_tokens, &seq.image_keys);
-                let share = lcp.min(tokens.len().saturating_sub(1));
+                let mut share = lcp.min(tokens.len().saturating_sub(1));
+                if let Some(span) = seq
+                    .image_keys
+                    .iter()
+                    .find(|k| share > k.start && share < k.start + k.n_tokens)
+                {
+                    share = span.start;
+                }
                 if share.saturating_sub(best_cached) >= COALESCE_MIN_LCP && share > seq.computed {
                     if best_leader.is_none_or(|(_, bl)| share > bl) {
                         best_leader = Some((h, share));
@@ -449,7 +507,8 @@ impl<'a> Scheduler<'a> {
     ) -> Result<CacheLookup, String> {
         let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         let max_tokens = i64::try_from(max_new).map_err(|_| "max_new exceeds i64::MAX")?;
-        let mut matched: Option<(PrefixEntry<'a>, bool)> = None;
+        // (entry, was_rewind, was_cloned)
+        let mut matched: Option<(PrefixEntry<'a>, bool, bool)> = None;
         let mut best_miss_lcp = 0usize;
         let mut best_miss_len = 0usize;
         let mut best_miss_entry_idx: Option<usize> = None;
@@ -511,12 +570,24 @@ impl<'a> Scheduler<'a> {
                                 let dflash = self.dflash.and_then(|df| {
                                     df.session().ok().map(|mut s| {
                                         s.skip_context(snap_pos);
+                                        s.observe_tokens(&toks);
                                         s.push_history(&toks);
                                         s
                                     })
                                 });
-                                let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
-                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true))
+                                let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = entry
+                                    .snapshots
+                                    .iter()
+                                    .filter(|s| s.pos() <= snap_pos)
+                                    .cloned()
+                                    .collect();
+                                if !snaps.iter().any(|s| s.pos() == snap_pos) {
+                                    if let Some(s) = cloned_dec.snapshot_prompt() {
+                                        push_snapshot(&mut snaps, Arc::new(s));
+                                    }
+                                }
+                                trim_entry_snapshots(&mut snaps, 6);
+                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true, true))
                             } else {
                                 None
                             }
@@ -528,14 +599,26 @@ impl<'a> Scheduler<'a> {
                                 let mut s = cloned.or_else(|| {
                                     df.session().ok().map(|mut fresh| {
                                         fresh.skip_context(toks.len());
+                                        fresh.observe_tokens(&toks);
                                         fresh
                                     })
                                 })?;
                                 s.push_history(&toks);
                                 Some(s)
                             });
-                            let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
-                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false))
+                            let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = entry
+                                .snapshots
+                                .iter()
+                                .filter(|s| s.pos() <= toks.len())
+                                .cloned()
+                                .collect();
+                            if !snaps.iter().any(|s| s.pos() == toks.len()) {
+                                if let Some(s) = cloned_dec.snapshot_prompt() {
+                                    push_snapshot(&mut snaps, Arc::new(s));
+                                }
+                            }
+                            trim_entry_snapshots(&mut snaps, 6);
+                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false, true))
                         };
                         if let Some(ce) = cloned_entry {
                             if let Some(kept) = self.prefix_cache.remove(idx) {
@@ -557,11 +640,12 @@ impl<'a> Scheduler<'a> {
                                 if let Some(df) = self.dflash {
                                     entry.dflash = df.session().ok().map(|mut s| {
                                         s.skip_context(snap_pos);
+                                        s.observe_tokens(&entry.tokens);
                                         s.push_history(&entry.tokens);
                                         s
                                     });
                                 }
-                                matched = Some((entry, true));
+                                matched = Some((entry, true, false));
                             } else {
                                 self.prefix_cache.push_back(entry);
                             }
@@ -570,18 +654,19 @@ impl<'a> Scheduler<'a> {
                                 if let Some(df) = self.dflash {
                                     entry.dflash = df.session().ok().map(|mut s| {
                                         s.skip_context(entry.tokens.len());
+                                        s.observe_tokens(&entry.tokens);
                                         s.push_history(&entry.tokens);
                                         s
                                     });
                                 }
                             }
-                            matched = Some((entry, false));
+                            matched = Some((entry, false, false));
                         }
                     }
                 }
             }
         }
-        let cached_len = matched.as_ref().map_or(0, |(e, _)| e.tokens.len());
+        let cached_len = matched.as_ref().map_or(0, |(e, _, _)| e.tokens.len());
         if std::env::var_os("EMLX_CACHE_DEBUG").is_some() {
             if cached_len == 0 && best_miss_len > 0 {
                 if let Some(idx) = best_miss_entry_idx {
@@ -597,7 +682,7 @@ impl<'a> Scheduler<'a> {
                         &tokens[lo..hi_t]
                     );
                 }
-            } else if let Some((e, true)) = &matched {
+            } else if let Some((e, true, _)) = &matched {
                 eprintln!(
                     "EMLX_CACHE_DEBUG rollback id={id} restored={} lcp={best_miss_lcp}/{best_miss_len} new_len={} kept_snaps={:?}",
                     e.tokens.len(),
@@ -623,7 +708,7 @@ impl<'a> Scheduler<'a> {
         }]) {
             Ok(h) => h,
             Err(e) => {
-                if let Some((entry, _)) = matched {
+                if let Some((entry, _, false)) = matched {
                     self.prefix_cache.push_back(entry);
                 }
                 return Err(e.to_string());
@@ -631,7 +716,7 @@ impl<'a> Scheduler<'a> {
         };
         let handle = handles[0];
         let (decoder, mut dflash, fed_tokens, snapshots) = match matched {
-            Some((entry, _)) => {
+            Some((entry, _, _)) => {
                 self.prefix_hits += 1;
                 self.prefix_tokens_read += entry.tokens.len();
                 (Some(entry.decoder), entry.dflash, entry.tokens, entry.snapshots)
@@ -648,7 +733,7 @@ impl<'a> Scheduler<'a> {
             session.push_history(suffix_u32);
         }
         let pending_checkpoints = if self.prefix_cache_cap > 0 {
-            select_prefill_checkpoints(checkpoints, cached_len, tokens.len())
+            select_prefill_checkpoints(checkpoints, cached_len, tokens.len(), &new_image_keys)
         } else {
             Vec::new()
         };
@@ -711,23 +796,19 @@ impl<'a> Scheduler<'a> {
             dflash: seq.dflash,
             snapshots: seq.snapshots,
         });
-        // Bound total rolling snapshots across the prefix cache (<= 12 total -> ~380 MiB max
-        // on Mistral 5 GDP) by keeping snapshots on the 2 most recent entries first.
-        let mut budget = 12usize;
-        for (rev_idx, e) in self.prefix_cache.iter_mut().rev().enumerate() {
-            if rev_idx >= 2 || budget == 0 {
-                e.snapshots.clear();
-            } else {
-                trim_entry_snapshots(&mut e.snapshots, budget.min(6));
-                budget = budget.saturating_sub(e.snapshots.len());
-            }
-        }
+        trim_cache_snapshots(&mut self.prefix_cache);
     }
 
     /// Cancel either a waiting or running request immediately. Preserves any valid
     /// already-computed GPU prefix state in the bounded prefix cache so stop-sequence
     /// completions and aborts still hit cache on follow-up turns.
-    fn push_cloned_prefix(&mut self, tokens: Vec<u32>, image_keys: Vec<ImageSpanKey>, decoder: Decoder<'a>) {
+    fn push_cloned_prefix(
+        &mut self,
+        tokens: Vec<u32>,
+        image_keys: Vec<ImageSpanKey>,
+        decoder: Decoder<'a>,
+        mut snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
+    ) {
         if self.prefix_cache_cap == 0 || tokens.is_empty() || decoder.position() != Some(tokens.len()) {
             return;
         }
@@ -735,6 +816,8 @@ impl<'a> Scheduler<'a> {
             .into_iter()
             .filter(|k| k.start + k.n_tokens <= tokens.len())
             .collect();
+        snapshots.retain(|s| s.pos() <= tokens.len());
+        trim_entry_snapshots(&mut snapshots, 6);
         if let Some(pos) = self.prefix_cache.iter().position(|e| e.tokens == tokens && e.image_keys == retained_keys) {
             self.prefix_cache.remove(pos);
         }
@@ -746,8 +829,9 @@ impl<'a> Scheduler<'a> {
             image_keys: retained_keys,
             decoder,
             dflash: None,
-            snapshots: Vec::new(),
+            snapshots,
         });
+        trim_cache_snapshots(&mut self.prefix_cache);
     }
 
     fn drain_ready_deferred(&mut self) {
@@ -759,19 +843,43 @@ impl<'a> Scheduler<'a> {
             let Some(def) = self.deferred.pop_front() else { break };
             let def_keys: Vec<ImageSpanKey> = def.multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
             let cached_now = self.best_cached_match_len(&def.tokens, &def_keys);
-            let still_has_leader = cached_now < def.wait_lcp
-                && self.sequences.values().any(|seq| {
-                    seq.computed < seq.prompt_len
+            let leader_handle = if cached_now < def.wait_lcp {
+                self.sequences.iter().find_map(|(&h, seq)| {
+                    (seq.computed < seq.prompt_len
                         && seq.computed < def.wait_lcp
                         && !seq.prompt_tokens.is_empty()
-                        && multimodal_lcp(&def.tokens, &def_keys, &seq.prompt_tokens, &seq.image_keys) >= def.wait_lcp
-                });
-            if still_has_leader {
+                        && multimodal_lcp(&def.tokens, &def_keys, &seq.prompt_tokens, &seq.image_keys) >= def.wait_lcp)
+                        .then_some(h)
+                })
+            } else {
+                None
+            };
+            if let Some(lh) = leader_handle {
+                if let Some(leader) = self.sequences.get_mut(&lh) {
+                    let splits_image = leader
+                        .image_keys
+                        .iter()
+                        .any(|k| def.wait_lcp > k.start && def.wait_lcp < k.start + k.n_tokens);
+                    if def.wait_lcp < leader.prompt_len
+                        && !splits_image
+                        && !leader.pending_checkpoints.contains(&def.wait_lcp)
+                    {
+                        leader.pending_checkpoints.push(def.wait_lcp);
+                        leader.pending_checkpoints.sort_unstable();
+                    }
+                }
                 self.deferred.push_back(def);
                 continue;
             }
-            if let Err(err) = self.admit_now(&def.id, def.tokens, def.max_new, &def.checkpoints, def.multimodal) {
-                self.pending.push(Event { id: def.id, token: None, finished: true, error: Some(err) });
+            let id = def.id.clone();
+            match self.admit_now(&def.id, def.tokens, def.max_new, &def.checkpoints, def.multimodal) {
+                Ok(lookup) => {
+                    self.deferred_results.push((id, Ok(lookup)));
+                }
+                Err(err) => {
+                    self.deferred_results.push((id.clone(), Err(err.clone())));
+                    self.pending.push(Event { id, token: None, finished: true, error: Some(err) });
+                }
             }
         }
     }
@@ -780,6 +888,7 @@ impl<'a> Scheduler<'a> {
         self.healthy()?;
         if let Some(pos) = self.deferred.iter().position(|d| d.id == id) {
             self.deferred.remove(pos);
+            self.deferred_results.push((id.to_owned(), Err("cancelled".into())));
             self.pending.push(Event { id: id.to_owned(), token: None, finished: true, error: Some("cancelled".into()) });
             return Ok(());
         }
@@ -807,6 +916,9 @@ impl<'a> Scheduler<'a> {
         let result = self.tick_inner();
         if let Err(error) = &result {
             self.failure = Some(error.clone());
+            for def in self.deferred.drain(..) {
+                self.deferred_results.push((def.id, Err(error.clone())));
+            }
         }
         result
     }
@@ -835,17 +947,39 @@ impl<'a> Scheduler<'a> {
         // Bound both row count and total logits (16 MiB of f32 output). A
         // partial prompt never contributes a row, nor is trunk state retried.
         let group_size = (4_194_304 / self.vocab as usize).clamp(1, 8);
+        let prefix_cache_enabled = self.prefix_cache_cap > 0;
+        let needs_checkpoint_split = |sequences: &HashMap<Handle, Sequence<'a>>, plan: &Plan, idx: usize| -> bool {
+            if !prefix_cache_enabled || !plan.drafts(idx).is_empty() {
+                return false;
+            }
+            let Some(seq) = sequences.get(&plan.handles[idx]) else {
+                return false;
+            };
+            let c0 = seq.computed;
+            let c1 = c0.saturating_add(plan.scheduled[idx].max(0) as usize);
+            seq.pending_checkpoints.iter().any(|&cp| cp > c0 && cp < c1)
+        };
         let mut first = 0;
         while first < plan.len() {
             // Keep verification windows intact. Unlike a prompt chunk, every
             // position projects a logit row and the whole window must fit.
+            // Also isolate any prefill chunk crossing a semantic/coalescing
+            // checkpoint so `ordinary_with_checkpoints` always captures it even
+            // under concurrent multi-sequence traffic.
             let verify = !plan.drafts(first).is_empty();
+            let first_has_cp = needs_checkpoint_split(&self.sequences, &plan, first);
             let mut last = first + 1;
             let mut positions = plan.scheduled[first] as usize;
-            while last < plan.len() && last - first < group_size && plan.drafts(last).is_empty() != verify {
-                positions += plan.scheduled[last] as usize;
-                if verify && positions > Qwen4::BATCH_ROWS { break; }
-                last += 1;
+            if !first_has_cp {
+                while last < plan.len()
+                    && last - first < group_size
+                    && plan.drafts(last).is_empty() != verify
+                    && !needs_checkpoint_split(&self.sequences, &plan, last)
+                {
+                    positions += plan.scheduled[last] as usize;
+                    if verify && positions > Qwen4::BATCH_ROWS { break; }
+                    last += 1;
+                }
             }
             // Temporarily own the admitted decoders in plan order so no two
             // rows can borrow the same mutable recurrent state.
@@ -1042,7 +1176,7 @@ impl<'a> Scheduler<'a> {
                         if sequence.computed >= sequence.prompt_len {
                             sequence.prompt_tokens.clear();
                         }
-                        let mut publish_clones: Vec<(Vec<u32>, Vec<ImageSpanKey>, Decoder<'a>)> = Vec::new();
+                        let mut publish_clones: Vec<(Vec<u32>, Vec<ImageSpanKey>, Decoder<'a>, Vec<Arc<crate::decoder::PromptSnapshot>>)> = Vec::new();
                         if self.prefix_cache_cap > 0 {
                             if verify {
                                 sequence.fed_tokens.push(chunk_tokens[0]);
@@ -1053,18 +1187,34 @@ impl<'a> Scheduler<'a> {
                             if !verify {
                                 if !mid_snaps.is_empty() && i == first {
                                     for s in mid_snaps.drain(..) {
-                                        push_snapshot(&mut sequence.snapshots, s);
+                                        push_snapshot(&mut sequence.snapshots, Arc::new(s));
                                     }
                                 }
                                 if !mid_clones.is_empty() && i == first {
                                     for (cp, cloned_dec) in mid_clones.drain(..) {
                                         if sequence.fed_tokens.len() >= cp {
+                                            let snaps = sequence
+                                                .snapshots
+                                                .iter()
+                                                .filter(|s| s.pos() <= cp)
+                                                .cloned()
+                                                .collect();
                                             publish_clones.push((
                                                 sequence.fed_tokens[..cp].to_vec(),
                                                 sequence.image_keys.clone(),
                                                 cloned_dec,
+                                                snaps,
                                             ));
                                         }
+                                    }
+                                }
+                                // Capture snapshot at every multi-chunk prefill boundary and at prompt_len!
+                                if sequence.computed > sequence.prefix_offset
+                                    && sequence.computed <= sequence.prompt_len
+                                    && !sequence.snapshots.iter().any(|s| s.pos() == sequence.computed)
+                                {
+                                    if let Some(s) = decoder.snapshot_prompt() {
+                                        push_snapshot(&mut sequence.snapshots, Arc::new(s));
                                     }
                                 }
                                 // If any deferred peer waits at this exact chunk boundary (`computed`),
@@ -1073,23 +1223,21 @@ impl<'a> Scheduler<'a> {
                                     && sequence.fed_tokens.len() == sequence.computed
                                 {
                                     if let Some(cloned_dec) = decoder.clone_live() {
+                                        let snaps = sequence
+                                            .snapshots
+                                            .iter()
+                                            .filter(|s| s.pos() <= sequence.computed)
+                                            .cloned()
+                                            .collect();
                                         publish_clones.push((
                                             sequence.fed_tokens.clone(),
                                             sequence.image_keys.clone(),
                                             cloned_dec,
+                                            snaps,
                                         ));
                                     }
                                 }
                                 sequence.pending_checkpoints.retain(|&cp| cp > sequence.computed);
-                                // Capture snapshot at every multi-chunk prefill boundary and at prompt_len!
-                                if sequence.computed > sequence.prefix_offset
-                                    && sequence.computed <= sequence.prompt_len
-                                    && !sequence.snapshots.iter().any(|s| s.pos() == sequence.computed)
-                                {
-                                    if let Some(s) = decoder.snapshot_prompt() {
-                                        push_snapshot(&mut sequence.snapshots, s);
-                                    }
-                                }
                                 trim_entry_snapshots(&mut sequence.snapshots, 6);
                             }
                         }
@@ -1176,8 +1324,8 @@ impl<'a> Scheduler<'a> {
                         }
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         sequence.decoder = Some(decoder);
-                        for (ptoks, pkeys, pdec) in publish_clones {
-                            self.push_cloned_prefix(ptoks, pkeys, pdec);
+                        for (ptoks, pkeys, pdec, psnaps) in publish_clones {
+                            self.push_cloned_prefix(ptoks, pkeys, pdec, psnaps);
                         }
                     }
                     Err(error) => {
@@ -1286,6 +1434,12 @@ impl<'a> Scheduler<'a> {
             let sub = &tokens[rel..next_rel];
             let mut res = self.ordinary(&mut [(decoder, sub)], vec![false], capture_layers);
             let (_, cap) = res.pop().ok_or("missing checkpoint sub-chunk output")??;
+            // Maintain strict contiguity at the tail: if this sub-chunk skipped
+            // earlier positions (fast long-context prefill), drop older captures
+            // rather than concatenating across a gap.
+            if cap.len() < sub.len() {
+                captured_all.clear();
+            }
             captured_all.extend(cap);
             if let Some(snap) = decoder.snapshot_prompt() {
                 snaps_out.push(snap);
@@ -1300,6 +1454,9 @@ impl<'a> Scheduler<'a> {
         let tail = &tokens[rel..];
         let mut res = self.ordinary(&mut [(decoder, tail)], vec![emit], capture_layers);
         let (ids, cap) = res.pop().ok_or("missing checkpoint tail output")??;
+        if cap.len() < tail.len() {
+            captured_all.clear();
+        }
         captured_all.extend(cap);
         Ok((ids, captured_all))
     }
@@ -1343,7 +1500,7 @@ impl<'a> Scheduler<'a> {
     }
 }
 
-fn push_snapshot(snaps: &mut Vec<crate::decoder::PromptSnapshot>, snap: crate::decoder::PromptSnapshot) {
+fn push_snapshot(snaps: &mut Vec<Arc<crate::decoder::PromptSnapshot>>, snap: Arc<crate::decoder::PromptSnapshot>) {
     let pos = snap.pos();
     if let Some(existing) = snaps.iter_mut().find(|s| s.pos() == pos) {
         *existing = snap;
@@ -1353,7 +1510,21 @@ fn push_snapshot(snaps: &mut Vec<crate::decoder::PromptSnapshot>, snap: crate::d
     snaps.sort_by_key(|s| s.pos());
 }
 
-fn trim_entry_snapshots(snaps: &mut Vec<crate::decoder::PromptSnapshot>, max_keep: usize) {
+fn trim_cache_snapshots(cache: &mut VecDeque<PrefixEntry<'_>>) {
+    // Bound total rolling snapshots across the prefix cache (<= 12 total -> ~380 MiB max
+    // on Mistral 5 GDP) by keeping snapshots on the 2 most recent entries first.
+    let mut budget = 12usize;
+    for (rev_idx, e) in cache.iter_mut().rev().enumerate() {
+        if rev_idx >= 2 || budget == 0 {
+            e.snapshots.clear();
+        } else {
+            trim_entry_snapshots(&mut e.snapshots, budget.min(6));
+            budget = budget.saturating_sub(e.snapshots.len());
+        }
+    }
+}
+
+fn trim_entry_snapshots(snaps: &mut Vec<Arc<crate::decoder::PromptSnapshot>>, max_keep: usize) {
     if max_keep == 0 {
         snaps.clear();
         return;
@@ -1376,16 +1547,26 @@ fn trim_entry_snapshots(snaps: &mut Vec<crate::decoder::PromptSnapshot>, max_kee
     snaps.insert(0, first);
 }
 
-fn select_prefill_checkpoints(raw: &[usize], cached_len: usize, prompt_len: usize) -> Vec<usize> {
+fn select_prefill_checkpoints(
+    raw: &[usize],
+    cached_len: usize,
+    prompt_len: usize,
+    image_keys: &[ImageSpanKey],
+) -> Vec<usize> {
     if prompt_len <= cached_len + 2 {
         return Vec::new();
     }
+    let inside_image = |pos: usize| {
+        image_keys
+            .iter()
+            .any(|k| pos > k.start && pos < k.start + k.n_tokens)
+    };
     let min_gap = if prompt_len - cached_len >= 1024 { 256 } else { 1 };
     let semantic: Vec<usize> = {
         let mut v: Vec<usize> = raw
             .iter()
             .copied()
-            .filter(|&cp| cp > cached_len && cp < prompt_len)
+            .filter(|&cp| cp > cached_len && cp < prompt_len && !inside_image(cp))
             .collect();
         v.sort_unstable();
         v.dedup();
@@ -1407,7 +1588,7 @@ fn select_prefill_checkpoints(raw: &[usize], cached_len: usize, prompt_len: usiz
     if prompt_len.saturating_sub(periodic_start) >= 8192 {
         let mut p = ((periodic_start / 4096) + 1) * 4096;
         while p + 1024 < prompt_len {
-            if !cands.iter().any(|&c| c.abs_diff(p) < 1024) {
+            if !inside_image(p) && !cands.iter().any(|&c| c.abs_diff(p) < 1024) {
                 cands.push(p);
             }
             p += 4096;
