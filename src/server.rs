@@ -1460,14 +1460,15 @@ impl ChatTokenizer {
                             boundaries.push(ids.len());
                         }
                         "assistant" => {
+                            let body = muse_esc(&msg.content);
+                            let has_follow = !msg.tool_calls.is_empty() || !body.is_empty();
                             if !msg.reasoning.is_empty() {
                                 ids.push(t_start);
                                 ids.extend(self.encode_plain("assistant to=self")?);
                                 ids.push(t_msg);
                                 ids.extend(self.encode_plain(&muse_esc(&msg.reasoning))?);
-                                ids.push(t_eom);
+                                ids.push(if has_follow { t_eom } else { end_tok });
                             }
-                            let body = muse_esc(&msg.content);
                             if !msg.tool_calls.is_empty() {
                                 if !body.is_empty() {
                                     ids.push(t_start);
@@ -1491,7 +1492,7 @@ impl ChatTokenizer {
                                 ids.extend(self.encode_plain("assistant to=user")?);
                                 ids.push(t_msg);
                                 ids.extend(self.encode_plain(&body)?);
-                                ids.push(t_eot);
+                                ids.push(end_tok);
                             }
                             boundaries.push(ids.len());
                         }
@@ -2759,7 +2760,8 @@ impl StreamParser {
                             .replace("<|start|>", "")
                             .replace("<|end_of_text|>", "");
                         self.mode = ParseMode::Text;
-                        if !cleaned.trim().is_empty() {
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() && !(eof && is_incomplete_muse_header(trimmed)) {
                             out.push(OutputChunk::Text(cleaned));
                         }
                         break;
@@ -2971,6 +2973,30 @@ fn render_muse_valid_recipients(tools: &[ToolSpec]) -> String {
     out.push_str(&recipients.join(", "));
     out.push('.');
     out
+}
+
+fn is_incomplete_muse_header(trimmed: &str) -> bool {
+    // Strip partial `<|...` tag tail left when `max_tokens` interrupts a header mid-token.
+    let head = trimmed.split("<|").next().unwrap_or(trimmed).trim();
+    if head.is_empty() {
+        return true;
+    }
+    // Partial or full role prefix (`assistant`, `tool`) before `to=...` / `<|message|>`.
+    if "assistant".starts_with(head) || "tool".starts_with(head) {
+        return true;
+    }
+    let after_role = head
+        .strip_prefix("assistant")
+        .or_else(|| head.strip_prefix("tool"))
+        .map(str::trim_start)
+        .unwrap_or(head);
+    if after_role.is_empty() || "to=".starts_with(after_role) {
+        return true;
+    }
+    if let Some(recip) = after_role.strip_prefix("to=") {
+        return !recip.contains('\n') && !recip.contains(char::is_whitespace);
+    }
+    false
 }
 
 fn extract_muse_recipient(header: &str) -> Option<&str> {
@@ -9285,5 +9311,70 @@ mod tests {
         let a1: Value = serde_json::from_str(&calls2[1].arguments_json).unwrap();
         assert_eq!(a1["tags"], json!(["a", "b"]));
         assert_eq!(a1["exact"], true);
+
+        // Reasoning-only assistant history turn (e.g. truncated while thinking) terminates
+        // with `<|eot|>` before a user turn (NOT `<|eom|>`), and `<|eom|>` before another assistant turn.
+        let trunc_conv = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Solve it.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning: "Half-finished thought".into(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Continue.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+        ];
+        let (trunc_ids, _, _, _) = tok
+            .render_chat_multimodal(&trunc_conv, &[], "high", &RenderOptions::default(), None, &[])
+            .unwrap();
+        let trunc_rendered = tok.tokenizer.decode(&trunc_ids, false).unwrap();
+        assert!(
+            trunc_rendered.contains("<|start|>assistant to=self<|message|>Half-finished thought<|eot|><|start|>user"),
+            "reasoning-only assistant turn before user must close with <|eot|>: {trunc_rendered:?}"
+        );
+
+        // StreamParser EOF mid-MuseHeader (e.g. max_tokens hit before `<|message|>`) suppresses
+        // incomplete header fragments instead of leaking them as visible text.
+        for partial in [
+            " to=self",
+            " to=user<|mes",
+            " to=self<|message|>plan<|eom|><|start|>assistant",
+            " to=self<|message|>plan<|eom|><|start|>assistant to=user",
+            " to=self<|message|>plan<|eom|><|start|>ass",
+        ] {
+            let mut p = StreamParser::new("mgeof".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
+            let mut out = Vec::new();
+            for ch in partial.chars() {
+                p.pending_text.push(ch);
+                assert!(!p.drain(false, &mut out));
+            }
+            assert!(!p.drain(true, &mut out));
+            let (mut th, mut tx, mut tc) = (String::new(), String::new(), Vec::new());
+            collect_chunks(&out, &mut th, &mut tx, &mut tc);
+            assert!(
+                tx.is_empty(),
+                "incomplete MuseHeader {partial:?} leaked text at EOF: {tx:?}"
+            );
+            assert!(tc.is_empty());
+            if partial.contains("plan") {
+                assert_eq!(th, "plan");
+            }
+        }
     }
 }

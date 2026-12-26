@@ -1841,7 +1841,10 @@ pub fn pack_checkpoint(
 
     if let Some(fmt) = opts.quant {
         for name in &all_names {
-            let Some(base) = name.strip_suffix(".weight") else {
+            let Some(base) = name
+                .strip_suffix(".weight")
+                .or_else(|| name.strip_suffix(".weight_packed"))
+            else {
                 continue;
             };
             if !is_prepack_eligible(&ckpt, base, fmt, opts) {
@@ -1851,6 +1854,8 @@ pub fn pack_checkpoint(
             for suffix in [
                 "scales",
                 "biases",
+                "weight_scale",
+                "weight_offset",
                 "weight_scale_2",
                 "tensor_scale",
                 "weight_global_scale",
@@ -2113,11 +2118,15 @@ fn same_existing_path(a: &Path, b: &Path) -> bool {
 }
 
 fn read_dflash_draft_config(draft_dir: &Path) -> Option<Value> {
+    let is_dflash_cfg = |val: &Value| {
+        val.get("dflash_config").is_some_and(Value::is_object)
+            || val.get("model_type").and_then(Value::as_str) == Some("muse_glimmer_assistant")
+    };
     let cfg_p = draft_dir.join("config.json");
     if cfg_p.is_file() {
         if let Ok(bytes) = fs::read(&cfg_p) {
             if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                if val.get("dflash_config").is_some_and(Value::is_object) {
+                if is_dflash_cfg(&val) {
                     return Some(val);
                 }
             }
@@ -2126,7 +2135,7 @@ fn read_dflash_draft_config(draft_dir: &Path) -> Option<Value> {
     if is_rax_path(draft_dir) {
         if let Ok(reader) = unsafe { RaxReader::open(draft_dir) } {
             let cfg = reader.config();
-            if cfg.get("dflash_config").is_some_and(Value::is_object) {
+            if is_dflash_cfg(cfg) {
                 return Some(cfg.clone());
             }
         }
@@ -2176,6 +2185,7 @@ fn detect_draft_meta(ckpt: &Checkpoint, src_dir: &Path, check_dir: bool) -> Opti
                 let lookahead = dflash_cfg
                     .as_ref()
                     .and_then(|v| v.get("block_size"))
+                    .or_else(|| dcfg.get("block_size"))
                     .and_then(Value::as_u64)
                     .map(|b| (b as usize).saturating_sub(1))
                     .filter(|&n| n > 0);
@@ -2276,7 +2286,8 @@ fn pack_tensor_to_quant(
 ) -> Result<QuantMatrix, String> {
     let base = name
         .strip_suffix(".weight")
-        .ok_or_else(|| format!("expected '.weight' suffix on '{name}'"))?;
+        .or_else(|| name.strip_suffix(".weight_packed"))
+        .ok_or_else(|| format!("expected '.weight' or '.weight_packed' suffix on '{name}'"))?;
     // Reuse pre-packed bytes directly when repacking without format change!
     if let Some(existing) = ckpt.existing_rax_quant_matrix(name)? {
         if existing.format() == fmt {
@@ -2286,6 +2297,13 @@ fn pack_tensor_to_quant(
         return QuantMatrix::from_f32(fmt, existing.rows(), existing.cols(), &deq);
     }
     let m = ckpt.inspect_matrix(base)?;
+    if m.fractional_q4.is_some() {
+        let mut deq = Vec::with_capacity(m.rows * m.width);
+        for r in 0..m.rows {
+            ckpt.row_into(base, r, &mut deq)?;
+        }
+        return QuantMatrix::from_f32(fmt, m.rows, m.width, &deq);
+    }
     if let Some(nq) = m.native_quant {
         let qm = QuantMatrix::from_raw_planes(
             nq.format,
@@ -2310,7 +2328,10 @@ fn estimate_tensor_bytes(
     target_fmt: Option<QuantFormat>,
 ) -> Result<u64, String> {
     if let Some(fmt) = target_fmt {
-        if let Some(base) = name.strip_suffix(".weight") {
+        if let Some(base) = name
+            .strip_suffix(".weight")
+            .or_else(|| name.strip_suffix(".weight_packed"))
+        {
             let m = ckpt.inspect_matrix(base)?;
             return Ok(fmt.layout(m.rows, m.width)?.total_bytes as u64);
         }

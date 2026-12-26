@@ -190,11 +190,19 @@ pub(crate) struct SwiGlu<'a> {
 struct Prepared<'a> {
     matrix: Matrix<'a>,
     cached: Option<Rc<Payload>>,
+    transient: Option<Packed>,
 }
 
 impl Prepared<'_> {
     fn view(&self) -> Matrix<'_> {
         let mut m = self.matrix;
+        if let Some(pk) = &self.transient {
+            m.packed = Some(pk);
+            if let Some(q) = pk.quant {
+                m.quant = Some(q);
+            }
+            return m;
+        }
         if let Some(bytes) = &self.cached {
             m.packed = bytes.packed();
             // Direct Metal buffers may have lane-transposed nibbles. A split
@@ -1516,7 +1524,8 @@ impl Checkpoint {
                     scales: &sc_bf16,
                     biases: &bi_bf16,
                 };
-                if let Some(buffer) = self.gpu()?.pack(matrix.width, matrix.data, Some(aff), budget) {
+                if let Some(mut buffer) = self.gpu()?.pack(matrix.width, matrix.data, Some(aff), budget) {
+                    buffer.fractional_q4_group = out_group as u32;
                     return Ok(Some((buffer, None)));
                 }
             }
@@ -1744,12 +1753,26 @@ impl Checkpoint {
     }
 
     fn prepare_matrix(&self, base: &str, expert: Option<usize>) -> Result<Prepared<'_>, String> {
-        let matrix = self.projection_matrix(base, expert)?;
+        let mut matrix = self.projection_matrix(base, expert)?;
         let cached = match (&self.experts, expert) {
             (Some(cache), Some(i)) => cache.borrow_mut().get(base, i)?,
             _ => None,
         };
-        Ok(Prepared { matrix, cached })
+        let transient = if cached.is_none()
+            && matrix.packed.is_none()
+            && (matrix.fractional_q4.is_some() || matrix.native_quant.is_some())
+        {
+            let (pk, qmeta) = self
+                .pack_matrix_to_gpu(matrix, base, usize::MAX)?
+                .ok_or_else(|| format!("{base}: failed to pack transient Metal projection"))?;
+            if let Some(qm) = qmeta {
+                matrix.quant = Some(qm);
+            }
+            Some(pk)
+        } else {
+            None
+        };
+        Ok(Prepared { matrix, cached, transient })
     }
 
     /// Resolve each selected plane once, even when several rows share it.
@@ -1798,7 +1821,8 @@ impl Checkpoint {
 
     pub(crate) fn greedy_head(&self, base: &str, vocab: usize, inputs: &[&[f32]]) -> Result<Vec<u32>, String> {
         if inputs.is_empty() { return Ok(Vec::new()); }
-        let m = self.projection_matrix(base, None)?;
+        let weight = self.prepare_matrix(base, None)?;
+        let m = weight.view();
         if m.rows != vocab || m.rows == 0 || inputs.len() > 4_194_304 / m.rows {
             return Err(format!("{base}: invalid vocabulary projection size"));
         }
@@ -2703,10 +2727,9 @@ impl Checkpoint {
     pub fn is_dflash2_dir(path: &Path) -> bool {
         if crate::rax::is_rax_path(path) {
             if let Ok(reader) = unsafe { crate::rax::RaxReader::open(path) } {
-                return reader
-                    .config()
-                    .get("dflash_config")
-                    .is_some_and(Value::is_object);
+                let cfg = reader.config();
+                return cfg.get("dflash_config").is_some_and(Value::is_object)
+                    || cfg.get("model_type").and_then(Value::as_str) == Some("muse_glimmer_assistant");
             }
             return false;
         }
@@ -2765,22 +2788,25 @@ impl Checkpoint {
             if self.prism.as_ref().is_some_and(|p| p.applies(&format!("{base}.weight"))) {
                 return Err(format!("{base}: fused SiLU cannot bypass a Prism rotation"));
             }
-            let m = self.projection_matrix(base, None)?;
-            if m.rows > 4_194_304 || total_rows + count * m.rows > 16_777_216 {
+            let weight = self.prepare_matrix(base, None)?;
+            if weight.matrix.rows > 4_194_304 || total_rows + count * weight.matrix.rows > 16_777_216 {
                 return Err(format!("{base}: oversized projection output"));
             }
-            Some((m, scale))
+            Some((weight, scale))
         } else { None };
         let mut projections = Vec::with_capacity(jobs.len() + count);
         for (i, (x, weight)) in prepared.iter().enumerate() {
             let m = weight.view();
             projections.push(Projection { x: Input::Host(x), packed: m.packed, rows: m.rows,
                 dtype: m.dtype, data: m.data, affine: m.affine });
-            if let Some((m, scale)) = tail.filter(|_| i >= first) {
-                projections.push(Projection {
-                    x: Input::ScaledSilu { width: m.width, scale }, packed: m.packed, rows: m.rows,
-                    dtype: m.dtype, data: m.data, affine: m.affine,
-                });
+            if let Some((ref tw, scale)) = tail {
+                if i >= first {
+                    let tm = tw.view();
+                    projections.push(Projection {
+                        x: Input::ScaledSilu { width: tm.width, scale }, packed: tm.packed, rows: tm.rows,
+                        dtype: tm.dtype, data: tm.data, affine: tm.affine,
+                    });
+                }
             }
         }
         let mut outputs = self.gpu()?.apply_many(&projections).map_err(|e| {

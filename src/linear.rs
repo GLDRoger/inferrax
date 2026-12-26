@@ -58,6 +58,7 @@ pub(crate) struct Packed {
     pub gpu_addr: u64,
     pub quant: Option<(crate::quant::QuantFormat, f32)>,
     pub expanded_g64: bool,
+    pub fractional_q4_group: u32,
     owned: bool,
 }
 
@@ -136,6 +137,7 @@ impl ExpertBuffer {
             gpu_addr: slab.gpu_addr.saturating_add(offset as u64),
             quant: None,
             expanded_g64: false,
+            fractional_q4_group: 0,
             owned: false,
         };
         Self { packed, contents: ptr, slab: Some((slab, slab_id, free)) }
@@ -531,6 +533,7 @@ impl Linear {
             gpu_addr: 0,
             quant: Some((fmt, tensor_scale)),
             expanded_g64: false,
+            fractional_q4_group: 0,
             owned: true,
         })
     }
@@ -624,7 +627,7 @@ impl Linear {
         let handle = unsafe { emlx_expert_storage(self.handle.as_ptr(), weights, params, bytes, &mut data) };
         let handle = NonNull::new(handle)?;
         let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-        let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64: false, owned: true };
+        let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64: false, fractional_q4_group: 0, owned: true };
         Some(ExpertBuffer { packed, contents: NonNull::new(data)?, slab: None })
     }
 
@@ -670,7 +673,7 @@ impl Linear {
             s_slice.as_ptr(), b_slice.as_ptr(), s_slice.len(), budget, &mut bytes, lanes) };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64, owned: true }
+            Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64, fractional_q4_group: 0, owned: true }
         })
     }
 
@@ -687,7 +690,7 @@ impl Linear {
         };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes: data.len(), offset, gpu_addr, quant: None, expanded_g64: false, owned: true }
+            Packed { handle, bytes: data.len(), offset, gpu_addr, quant: None, expanded_g64: false, fractional_q4_group: 0, owned: true }
         })
     }
 
@@ -838,6 +841,28 @@ impl Linear {
                     lane_tile: 0,
                     quant_fmt: 1 + (fmt as u32),
                     tensor_scale,
+                }
+            } else if let Some(group) = job
+                .packed
+                .and_then(|p| (p.fractional_q4_group > 0).then_some(p.fractional_q4_group as usize))
+            {
+                if !cols.is_multiple_of(group) || !(cols * 4).is_multiple_of(32) {
+                    return Err(format!(
+                        "projection {index}: invalid fractional_q4 width {cols} for group {group}"
+                    ));
+                }
+                Layout {
+                    cols: u32::try_from(cols)
+                        .map_err(|_| format!("projection {index}: fractional_q4 cols overflow"))?,
+                    bits: 4,
+                    group: group as u32,
+                    format: 2, // BF16 scales/biases repacked from fractional_q4
+                    weight_stride: cols / 2,
+                    param_stride: (cols / group) * 2,
+                    silu_scale: 0.0,
+                    lane_tile: 0,
+                    quant_fmt: 0,
+                    tensor_scale: 1.0,
                 }
             } else {
                 let mut layout = Layout::checked(

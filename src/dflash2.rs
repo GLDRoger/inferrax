@@ -1041,6 +1041,9 @@ impl DFlash2 {
             .or_else(|| cfg.get("rope_parameters").and_then(|r| r.get("rope_theta")))
             .and_then(Value::as_f64)
             .unwrap_or(10_000_000.0) as f32;
+        // Draft logit scaling/softcapping follows the draft config directly (default 1.0 / 0.0,
+        // matching Meta's `packed_quant_config.json` ("output_multiplier 1.0 and no final logit
+        // softcapping"), SGLang `dflash_utils.py`, and HF `DFlashTokenCandidateGenerator`).
         let output_multiplier = dcfg
             .get("output_multiplier")
             .or_else(|| cfg.get("output_multiplier"))
@@ -1048,6 +1051,7 @@ impl DFlash2 {
             .unwrap_or(1.0) as f32;
         let softcap = dcfg
             .get("final_logit_softcapping")
+            .or_else(|| cfg.get("final_logit_softcapping"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0) as f32;
         let softcap_after = dcfg
@@ -1490,6 +1494,14 @@ impl DFlash2 {
         15
     }
 
+    pub fn output_multiplier(&self) -> f32 {
+        self.output_multiplier
+    }
+
+    pub fn final_logit_softcapping(&self) -> f32 {
+        self.softcap
+    }
+
     pub fn stats(&self) -> DFlash2Stats {
         DFlash2Stats {
             calls: self.calls.get(),
@@ -1649,9 +1661,24 @@ impl DFlash2 {
             Some(t) => Some(t.projection_matrix(self.head_base, None)?),
             None => None,
         };
-        let native_head = match &head_m {
-            Some(m) => Some(NativeProjection::matrix(m)?),
-            None => None,
+        let _transient_head;
+        let native_head = match (target, &head_m) {
+            (Some(t), Some(m))
+                if m.packed.is_none()
+                    && (m.fractional_q4.is_some() || m.native_quant.is_some()) =>
+            {
+                let (pk, np) = t.pack_transient_projection(self.head_base)?;
+                _transient_head = Some(pk);
+                Some(np)
+            }
+            (_, Some(m)) => {
+                _transient_head = None;
+                Some(NativeProjection::matrix(m)?)
+            }
+            _ => {
+                _transient_head = None;
+                None
+            }
         };
         let head_ptr = native_head.as_ref().map_or(ptr::null(), |h| h as *const NativeProjection);
         let head_prefix = if native_head.is_some() && self.vocab_size >= 163_840 { 65_536u32 } else { 0u32 };

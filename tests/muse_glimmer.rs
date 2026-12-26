@@ -1,3 +1,4 @@
+use inferrax::rax::{PackOptions, pack_checkpoint};
 use inferrax::scheduler::{Event, Scheduler, SchedulerOptions};
 use inferrax::{Checkpoint, DFlash2, KvCacheMode, QuantFormat, greedy_token};
 use serde_json::{Map, Value, json};
@@ -525,11 +526,23 @@ fn build_synthetic_target(
     max_pos: usize,
     seed: u64,
 ) -> MuseOracle {
+    build_synthetic_target_dims(dir, layout, num_layers, 4, 2, 128, sliding_window, max_pos, seed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_target_dims(
+    dir: &Path,
+    layout: TargetQuantLayout,
+    num_layers: usize,
+    nq: usize,
+    nk: usize,
+    hd: usize,
+    sliding_window: usize,
+    max_pos: usize,
+    seed: u64,
+) -> MuseOracle {
     let hidden = 256usize;
     let inter = 512usize;
-    let nq = 4usize;
-    let nk = 2usize;
-    let hd = 128usize;
     let q_dim = nq * hd;
     let kv_dim = nk * hd;
     let vocab = 64usize;
@@ -1371,4 +1384,222 @@ fn muse_glimmer_dflash2_and_dflash1_all_formats_end_to_end() {
         let out_b = run_scheduler_to_completion(&mut sched);
         assert_eq!(out_b["b"], nodraft_b, "{tag}: prefix-cached DFlash2 sequence B diverged from no-draft");
     }
+}
+
+/// 6. High-GQA target (`nq = 16, nk = 1, hd = 128`, matching the real 30B `gqa = 16` ratio!)
+///    achieves FP32 CPU oracle parity AND bit-exact linear + branching-tree verify parity across
+///    both FP16 and INT8 KV caches.
+#[test]
+fn muse_glimmer_high_gqa16_oracle_and_tree_verify() {
+    let dir = TempDir::new("gqa16");
+    let oracle = build_synthetic_target_dims(
+        &dir.0,
+        TargetQuantLayout::Bf16Hf,
+        4,
+        16,
+        1,
+        128,
+        12,
+        1024,
+        42424,
+    );
+    let prompt: Vec<u32> = (0..18).map(|i| ((i * 9 + 1) % 60) as u32).collect();
+    let tail = [7u32, 19, 3, 28, 11];
+    let full: Vec<u32> = prompt.iter().chain(&tail).copied().collect();
+    let cpu_logits = cpu_muse_glimmer_forward(&oracle, &full);
+
+    for (kv_mode, tol) in [(KvCacheMode::Fp16, 4.0e-2f32), (KvCacheMode::Int8, 1.5e-1f32)] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_kv_cache(kv_mode);
+
+        let mut dec = ckpt.decoder().unwrap();
+        let pre = dec.prefill(&prompt).unwrap();
+        let d_pre = max_abs_diff(&pre, &cpu_logits[prompt.len() - 1]);
+        assert!(d_pre <= tol, "gqa16 ({kv_mode:?}) prefill diff={d_pre} > {tol}");
+        for (i, &tok) in tail.iter().enumerate() {
+            let lg = dec.step(tok).unwrap();
+            let d = max_abs_diff(&lg, &cpu_logits[prompt.len() + i]);
+            assert!(d <= tol, "gqa16 ({kv_mode:?}) step {i} diff={d} > {tol}");
+        }
+
+        // Verify linear (16 tokens) + branching-tree (non-sequential accepted path) bit-exactness!
+        let serial = serial_generate(&ckpt, &prompt, 18);
+        let mut dec_t = ckpt.decoder().unwrap();
+        let t0 = greedy_token(&dec_t.prefill(&prompt).unwrap()).unwrap();
+        assert_eq!(t0, serial[0]);
+        let mut out = vec![t0];
+        let bad = |x: u32, off: u32| (x + off) % 60;
+        let tree_toks = vec![
+            out[0],
+            bad(serial[1], 1),
+            serial[1],
+            bad(serial[2], 1),
+            bad(serial[2], 2),
+            serial[2],
+            serial[3],
+        ];
+        let tree_pars: Vec<i8> = vec![-1, 0, 0, 2, 2, 2, 5];
+        let em = dec_t.verify_tree_greedy(&tree_toks, &tree_pars).unwrap();
+        assert_eq!(em.len(), 4);
+        assert_eq!(&em[..], &serial[1..5]);
+        out.extend_from_slice(&em);
+        while out.len() < serial.len() {
+            let next = greedy_token(&dec_t.step(*out.last().unwrap()).unwrap()).unwrap();
+            out.push(next);
+        }
+        assert_eq!(out, serial, "gqa16 ({kv_mode:?}) tree verify diverged from serial");
+    }
+}
+
+/// 7. DFlash2 (`block_size = 16`) and v1.0 DFlash1 (`has_conv = false`) across CLI default
+///    `QuantFormat::MxFp4`, `MxFp8`, and `Bf16` + `bench_step_ms()` under `shared_cache_bytes = 0`
+///    + draft `output_multiplier` / `final_logit_softcapping` defaults & overrides.
+#[test]
+fn muse_glimmer_dflash2_mxfp4_mxfp8_bf16_formats_and_bench() {
+    let tdir_fq4 = TempDir::new("target_df_fq4");
+    let tdir_nv = TempDir::new("target_df_nv");
+    let ddir_v15 = TempDir::new("draft_df_v15");
+    let ddir_v10 = TempDir::new("draft_df_v10");
+
+    let _ = build_synthetic_target(&tdir_fq4.0, TargetQuantLayout::FractionalQ4, 4, 16, 1024, 61001);
+    let _ = build_synthetic_target(&tdir_nv.0, TargetQuantLayout::ModelOptNvFp4, 4, 16, 1024, 62002);
+    build_synthetic_draft(&ddir_v15.0, DraftLayout::Bf16DFlash2, 63003);
+    build_synthetic_draft(&ddir_v10.0, DraftLayout::V1DFlash1Assistant, 64004);
+
+    let prompt: Vec<u32> = (0..20).map(|i| ((i * 7 + 5) % 58) as u32).collect();
+
+    for (tdir, ddir, tag) in [
+        (&tdir_fq4.0, &ddir_v15.0, "fq4_v15"),
+        (&tdir_nv.0, &ddir_v10.0, "nvfp4_v10"),
+    ] {
+        // Test with `shared_cache_bytes = 0` to exercise transient head packing in both
+        // `DFlash2::propose*` and `DFlash2::bench_step_ms()`!
+        let mut ckpt = unsafe { Checkpoint::open(tdir) }.unwrap();
+        ckpt.set_shared_cache_bytes(0);
+        let mut sched_ref = Scheduler::new(&ckpt, 1, 256).unwrap();
+        sched_ref.submit("r", prompt.clone(), 16).unwrap();
+        let ref_ids = run_scheduler_to_completion(&mut sched_ref).remove("r").unwrap();
+
+        for qfmt in [QuantFormat::MxFp4, QuantFormat::MxFp8, QuantFormat::Bf16] {
+            let draft = unsafe { DFlash2::open_with_format(ddir, &ckpt, qfmt) }.unwrap();
+            assert_eq!(draft.block_size(), 16);
+            // Matches Meta's `packed_quant_config.json` ("output_multiplier 1.0 and no final logit softcapping").
+            assert!((draft.output_multiplier() - 1.0).abs() < 1e-6);
+            assert!((draft.final_logit_softcapping() - 0.0).abs() < 1e-6);
+
+            // `bench_step_ms` must succeed even when `shared_cache_bytes == 0` on fractional_q4 & NVFP4!
+            let mut bsession = draft.session().unwrap();
+            let ms = draft.bench_step_ms(&mut bsession, Some(&ckpt), 16, 4, 2).unwrap();
+            assert!(ms > 0.0 && ms.is_finite(), "{tag} ({qfmt:?}) bench_step_ms invalid: {ms}");
+
+            let opts = SchedulerOptions {
+                max_sequences: 1,
+                token_budget: 256,
+                lookahead: 15,
+                max_model_len: None,
+                prefix_cache_entries: 0,
+            };
+            let mut sched = Scheduler::with_options(&ckpt, Some(&draft), opts).unwrap();
+            sched.submit("s", prompt.clone(), 16).unwrap();
+            let got = run_scheduler_to_completion(&mut sched).remove("s").unwrap();
+            assert_eq!(got, ref_ids, "{tag} ({qfmt:?}): DFlash2 diverged from no-draft");
+        }
+    }
+
+    // Verify explicit `output_multiplier` / `final_logit_softcapping` in draft config are respected.
+    let ddir_override = TempDir::new("draft_df_override");
+    build_synthetic_draft(&ddir_override.0, DraftLayout::V1DFlash1Assistant, 65005);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(ddir_override.0.join("config.json")).unwrap()).unwrap();
+    cfg["output_multiplier"] = json!(0.25);
+    cfg["final_logit_softcapping"] = json!(20.0);
+    fs::write(ddir_override.0.join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let ckpt = unsafe { Checkpoint::open(&tdir_fq4.0) }.unwrap();
+    let draft_ov = unsafe { DFlash2::open_with_format(&ddir_override.0, &ckpt, QuantFormat::Int4Affine) }.unwrap();
+    assert!((draft_ov.output_multiplier() - 0.25).abs() < 1e-6);
+    assert!((draft_ov.final_logit_softcapping() - 20.0).abs() < 1e-6);
+}
+
+/// 8. `Checkpoint::linear()` on `fractional_q4` & `ModelOpt NVFP4` (both resident & `shared_budget=0`)
+///    AND `.rax` pack/load roundtrip on `fractional_q4`, `ModelOpt NVFP4` (0 orphaned `weight_scale`
+///    tensors), and `.rax`-packed v1.0 `muse_glimmer_assistant` (`is_dflash2_dir == true`).
+#[test]
+fn muse_glimmer_checkpoint_linear_and_rax_roundtrip() {
+    let x: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.013 - 1.5) * 0.1).collect();
+
+    for (tag, layout, seed) in [
+        ("fq4", TargetQuantLayout::FractionalQ4, 71001u64),
+        ("nvfp4", TargetQuantLayout::ModelOptNvFp4, 72002u64),
+    ] {
+        let dir = TempDir::new(&format!("lin_rax_{tag}"));
+        let oracle = build_synthetic_target(&dir.0, layout, 4, 16, 1024, seed);
+        let expected_q = matvec(&oracle.layers[0].q, oracle.nq * oracle.hd, oracle.hidden, &x);
+        let expected_head = matvec(&oracle.lm_head, oracle.vocab, oracle.hidden, &x);
+
+        // Test `Checkpoint::linear()` BOTH when resident AND when `shared_cache_bytes == 0`!
+        for budget in [usize::MAX / 2, 0usize] {
+            let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+            ckpt.set_shared_cache_bytes(budget);
+            let got_q = ckpt.linear("model.language_model.layers.0.self_attn.q_proj", &x).unwrap();
+            let got_head = ckpt.linear("lm_head", &x).unwrap();
+            let dq = max_abs_diff(&got_q, &expected_q);
+            let dh = max_abs_diff(&got_head, &expected_head);
+            assert!(dq < 2.0e-3, "{tag} budget={budget} linear(q_proj) diff={dq}");
+            assert!(dh < 2.0e-3, "{tag} budget={budget} linear(lm_head) diff={dh}");
+        }
+
+        // Pack into single-file `.rax` with `--quant mxfp4`, check zero orphaned scale/offset tensors,
+        // reopen via `Checkpoint::open`, and verify live GPU inference!
+        let rax_dir = TempDir::new(&format!("rax_out_{tag}"));
+        let rax_path = rax_dir.0.join(format!("muse_{tag}.rax"));
+        let opts = PackOptions {
+            quant: Some(QuantFormat::MxFp4),
+            quant_lm_head: true,
+            ..PackOptions::default()
+        };
+        let report = pack_checkpoint(&dir.0, &rax_path, &opts, None).unwrap();
+        assert!(report.prepacked_tensors >= 32, "{tag}: expected >= 32 prepacked tensors, got {}", report.prepacked_tensors);
+
+        let rax_ckpt = unsafe { Checkpoint::open(&rax_path) }.unwrap();
+        for (name, _, _) in rax_ckpt.tensors() {
+            if name.contains(".layers.") || name.starts_with("lm_head.") {
+                assert!(
+                    !name.ends_with(".weight_scale")
+                        && !name.ends_with(".weight_offset")
+                        && !name.ends_with(".weight_scale_2"),
+                    "{tag}: orphaned companion tensor in .rax: {name}"
+                );
+            }
+        }
+        let mut dec = rax_ckpt.decoder().unwrap();
+        let prompt = [1u32, 5, 9, 13, 17, 21];
+        let lg = dec.prefill(&prompt).unwrap();
+        assert_eq!(lg.len(), oracle.vocab);
+        assert!(lg.iter().all(|v| v.is_finite()));
+        let next = dec.step(greedy_token(&lg).unwrap()).unwrap();
+        assert!(next.iter().all(|v| v.is_finite()));
+    }
+
+    // Pack v1.0 `muse_glimmer_assistant` into `.rax` -> verify `is_dflash2_dir == true` and live run!
+    let tdir = TempDir::new("rax_v10_target");
+    let ddir = TempDir::new("rax_v10_draft");
+    let rax_d_dir = TempDir::new("rax_v10_draft_out");
+    let _ = build_synthetic_target(&tdir.0, TargetQuantLayout::Bf16StandaloneText, 4, 16, 1024, 73003);
+    build_synthetic_draft(&ddir.0, DraftLayout::V1DFlash1Assistant, 74004);
+    let rax_draft_path = rax_d_dir.0.join("v10_assistant.rax");
+    let _ = pack_checkpoint(&ddir.0, &rax_draft_path, &PackOptions::default(), None).unwrap();
+    assert!(
+        Checkpoint::is_dflash2_dir(&rax_draft_path),
+        "Checkpoint::is_dflash2_dir must detect .rax-packed v1.0 muse_glimmer_assistant"
+    );
+    let ckpt = unsafe { Checkpoint::open(&tdir.0) }.unwrap();
+    let draft = unsafe { DFlash2::open_with_format(&rax_draft_path, &ckpt, QuantFormat::Int4Affine) }.unwrap();
+    let prompt = vec![2u32, 4, 6, 8, 10, 12, 14, 16];
+    let mut s_ref = Scheduler::new(&ckpt, 1, 128).unwrap();
+    s_ref.submit("r", prompt.clone(), 12).unwrap();
+    let ref_out = run_scheduler_to_completion(&mut s_ref).remove("r").unwrap();
+
+    let mut s_df = Scheduler::with_dflash2(&ckpt, &draft, 1, 128, 15).unwrap();
+    s_df.submit("d", prompt, 12).unwrap();
+    let df_out = run_scheduler_to_completion(&mut s_df).remove("d").unwrap();
+    assert_eq!(df_out, ref_out, ".rax-packed v1.0 muse_glimmer_assistant diverged from serial");
 }
