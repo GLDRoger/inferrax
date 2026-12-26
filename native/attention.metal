@@ -1674,16 +1674,16 @@ kernel void gqa_scores(constant AttentionShape &s [[buffer(0)]], device const fl
     if (*stop) return;
     uint length = s.pos + pos.y + 1, row = pos.x;
     if (row >= s.heads * length) return;
-    q += pos.y * 2 * s.heads * s.dk;
-    scores += pos.y * s.heads * length;
+    q += ulong(pos.y) * 2 * s.heads * s.dk;
+    scores += ulong(pos.y) * s.heads * length;
     uint h = row / length, time = row % length;
-    uint base = (2 * time * s.nk + h / (s.heads / s.nk)) * s.dk;
+    ulong base = (2ul * time * s.nk + h / (s.heads / s.nk)) * s.dk;
     float sum = 0;
     if (s.gate == 2u) {
         device const half *kvh = reinterpret_cast<device const half *>(kv);
-        for (uint i = lane; i < s.dk; i += 32) sum += q[2 * h * s.dk + i] * float(kvh[base + i]);
+        for (uint i = lane; i < s.dk; i += 32) sum += q[ulong(2 * h) * s.dk + i] * float(kvh[base + i]);
     } else {
-        for (uint i = lane; i < s.dk; i += 32) sum += q[2 * h * s.dk + i] * kv[base + i];
+        for (uint i = lane; i < s.dk; i += 32) sum += q[ulong(2 * h) * s.dk + i] * kv[base + i];
     }
     float score = simd_sum(sum) * rsqrt(float(s.dk));
     if (lane == 0) scores[row] = score;
@@ -1694,7 +1694,7 @@ kernel void gqa_softmax(constant AttentionShape &s [[buffer(0)]], device float *
                         uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (*stop) return;
     uint length = s.pos + pos.y + 1;
-    device float *p = scores + (pos.y * s.heads + pos.x) * length;
+    device float *p = scores + (ulong(pos.y) * s.heads + pos.x) * length;
     float m = -INFINITY;
     for (uint t = lane; t < length; t += 32) m = max(m, p[t]);
     m = simd_max(m);
@@ -1715,19 +1715,20 @@ kernel void gqa_mix(constant AttentionShape &s [[buffer(0)]], device const float
     if (*stop) return;
     uint row = pos.x, length = s.pos + pos.y + 1;
     if (row >= s.heads * s.dk) return;
-    scores += pos.y * s.heads * length;
-    q += pos.y * 2 * s.heads * s.dk;
-    out += pos.y * s.heads * s.dk;
+    scores += ulong(pos.y) * s.heads * length;
+    q += ulong(pos.y) * 2 * s.heads * s.dk;
+    out += ulong(pos.y) * s.heads * s.dk;
     uint h = row / s.dk;
-    uint base = (s.nk + h / (s.heads / s.nk)) * s.dk + row % s.dk;
+    ulong base = ulong(s.nk + h / (s.heads / s.nk)) * s.dk + row % s.dk;
+    ulong kv_stride = 2ul * s.nk * s.dk;
     float y = 0;
     if (s.gate == 2u) {
         device const half *kvh = reinterpret_cast<device const half *>(kv);
-        for (uint t = 0; t < length; ++t) y += scores[h * length + t] * float(kvh[2 * t * s.nk * s.dk + base]);
+        for (uint t = 0; t < length; ++t) y += scores[ulong(h) * length + t] * float(kvh[ulong(t) * kv_stride + base]);
     } else {
-        for (uint t = 0; t < length; ++t) y += scores[h * length + t] * kv[2 * t * s.nk * s.dk + base];
+        for (uint t = 0; t < length; ++t) y += scores[ulong(h) * length + t] * kv[ulong(t) * kv_stride + base];
     }
-    out[row] = y * logistic(q[(2 * h + 1) * s.dk + row % s.dk]);
+    out[row] = y * logistic(q[ulong(2 * h + 1) * s.dk + row % s.dk]);
 }
 
 // Fused exact 2-pass GQA (scores + softmax + mix + sigmoid gate) in threadgroup
@@ -1743,15 +1744,15 @@ inline void gqa_fused_impl(constant AttentionShape &s, device const float *kv,
     uint length = s.pos + tok + 1;
     bool kv_fp16 = (s.gate == 2u);
     device const half *kvh = reinterpret_cast<device const half *>(kv);
-    q += tok * 2 * s.heads * s.dk;
-    out += tok * s.heads * s.dk;
-    if (tid < s.dk) tg_q[tid] = q[2 * h * s.dk + tid];
+    q += ulong(tok) * 2 * s.heads * s.dk;
+    out += ulong(tok) * s.heads * s.dk;
+    if (tid < s.dk) tg_q[tid] = q[ulong(2 * h) * s.dk + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint kv_h = h / (s.heads / s.nk);
     float inv_sqrt_dk = rsqrt(float(s.dk));
     for (uint time = sg; time < length; time += 8) {
-        uint base = (2 * time * s.nk + kv_h) * s.dk;
+        ulong base = (2ul * time * s.nk + kv_h) * s.dk;
         float sum = 0.0f;
         if (kv_fp16) {
             for (uint i = lane; i < s.dk; i += 32) sum += tg_q[i] * float(kvh[base + i]);
@@ -1779,36 +1780,36 @@ inline void gqa_fused_impl(constant AttentionShape &s, device const float *kv,
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < s.dk) {
-        uint v_base = (s.nk + kv_h) * s.dk + tid;
-        uint kv_stride = 2 * s.nk * s.dk;
+        ulong v_base = ulong(s.nk + kv_h) * s.dk + tid;
+        ulong kv_stride = 2ul * s.nk * s.dk;
         float y = 0.0f;
         uint t = 0;
         if (kv_fp16) {
             for (; t + 3 < length; t += 4) {
-                float v0 = float(kvh[(t + 0) * kv_stride + v_base]);
-                float v1 = float(kvh[(t + 1) * kv_stride + v_base]);
-                float v2 = float(kvh[(t + 2) * kv_stride + v_base]);
-                float v3 = float(kvh[(t + 3) * kv_stride + v_base]);
+                float v0 = float(kvh[ulong(t + 0) * kv_stride + v_base]);
+                float v1 = float(kvh[ulong(t + 1) * kv_stride + v_base]);
+                float v2 = float(kvh[ulong(t + 2) * kv_stride + v_base]);
+                float v3 = float(kvh[ulong(t + 3) * kv_stride + v_base]);
                 y += tg_scores[t + 0] * v0;
                 y += tg_scores[t + 1] * v1;
                 y += tg_scores[t + 2] * v2;
                 y += tg_scores[t + 3] * v3;
             }
-            for (; t < length; ++t) y += tg_scores[t] * float(kvh[t * kv_stride + v_base]);
+            for (; t < length; ++t) y += tg_scores[t] * float(kvh[ulong(t) * kv_stride + v_base]);
         } else {
             for (; t + 3 < length; t += 4) {
-                float v0 = kv[(t + 0) * kv_stride + v_base];
-                float v1 = kv[(t + 1) * kv_stride + v_base];
-                float v2 = kv[(t + 2) * kv_stride + v_base];
-                float v3 = kv[(t + 3) * kv_stride + v_base];
+                float v0 = kv[ulong(t + 0) * kv_stride + v_base];
+                float v1 = kv[ulong(t + 1) * kv_stride + v_base];
+                float v2 = kv[ulong(t + 2) * kv_stride + v_base];
+                float v3 = kv[ulong(t + 3) * kv_stride + v_base];
                 y += tg_scores[t + 0] * v0;
                 y += tg_scores[t + 1] * v1;
                 y += tg_scores[t + 2] * v2;
                 y += tg_scores[t + 3] * v3;
             }
-            for (; t < length; ++t) y += tg_scores[t] * kv[t * kv_stride + v_base];
+            for (; t < length; ++t) y += tg_scores[t] * kv[ulong(t) * kv_stride + v_base];
         }
-        out[h * s.dk + tid] = y * logistic(q[(2 * h + 1) * s.dk + tid]);
+        out[ulong(h) * s.dk + tid] = y * logistic(q[ulong(2 * h + 1) * s.dk + tid]);
     }
 }
 
@@ -1991,8 +1992,8 @@ inline void gqa_flash_split_h_impl(constant AttentionShape &s,
     ulong p_stride = ulong(dk + 4u);
 
     uint max_len = s.pos + tok_base + ntok;
-    uint t0 = (max_len * sp) / splits;
-    uint t1 = (max_len * (sp + 1u)) / splits;
+    uint t0 = uint((ulong(max_len) * sp) / splits);
+    uint t1 = uint((ulong(max_len) * (sp + 1u)) / splits);
 
     if (t0 >= t1) {
         if (lane == 0) {
@@ -2217,8 +2218,8 @@ inline void gqa_flash_split_impl(constant AttentionShape &s,
     ulong p_stride = ulong(dk + 4u);
 
     uint max_len = s.pos + tok_base + ntok;
-    uint t0 = (max_len * sp) / splits;
-    uint t1 = (max_len * (sp + 1u)) / splits;
+    uint t0 = uint((ulong(max_len) * sp) / splits);
+    uint t1 = uint((ulong(max_len) * (sp + 1u)) / splits);
 
     if (t0 >= t1) {
         if (lane == 0) {
@@ -2875,39 +2876,39 @@ kernel void gqa_fused512(constant AttentionShape &s [[buffer(0)]],
 
         // Direct V-mix for short contexts (<= 64): zero tg_mem round-trips & 4 fewer barriers.
         if (length <= 64) {
-            uint v_base = (s.nk + kv_h) * 256 + tid;
-            uint kv_stride = 2 * s.nk * 256;
+            ulong v_base = ulong(s.nk + kv_h) * 256ul + tid;
+            ulong kv_stride = 2ul * s.nk * 256ul;
             float y0 = 0.0f, y1 = 0.0f;
             uint t = 0;
             if (kv_fp16) {
                 for (; t + 3 < length; t += 4) {
-                    float v0 = float(kvh[(t + 0) * kv_stride + v_base]);
-                    float v1 = float(kvh[(t + 1) * kv_stride + v_base]);
-                    float v2 = float(kvh[(t + 2) * kv_stride + v_base]);
-                    float v3 = float(kvh[(t + 3) * kv_stride + v_base]);
+                    float v0 = float(kvh[ulong(t + 0) * kv_stride + v_base]);
+                    float v1 = float(kvh[ulong(t + 1) * kv_stride + v_base]);
+                    float v2 = float(kvh[ulong(t + 2) * kv_stride + v_base]);
+                    float v3 = float(kvh[ulong(t + 3) * kv_stride + v_base]);
                     y0 += tg_s0[t + 0] * v0; y0 += tg_s0[t + 1] * v1;
                     y0 += tg_s0[t + 2] * v2; y0 += tg_s0[t + 3] * v3;
                     y1 += tg_s1[t + 0] * v0; y1 += tg_s1[t + 1] * v1;
                     y1 += tg_s1[t + 2] * v2; y1 += tg_s1[t + 3] * v3;
                 }
                 for (; t < length; ++t) {
-                    float v = float(kvh[t * kv_stride + v_base]);
+                    float v = float(kvh[ulong(t) * kv_stride + v_base]);
                     y0 += tg_s0[t] * v;
                     y1 += tg_s1[t] * v;
                 }
             } else {
                 for (; t + 3 < length; t += 4) {
-                    float v0 = kv[(t + 0) * kv_stride + v_base];
-                    float v1 = kv[(t + 1) * kv_stride + v_base];
-                    float v2 = kv[(t + 2) * kv_stride + v_base];
-                    float v3 = kv[(t + 3) * kv_stride + v_base];
+                    float v0 = kv[ulong(t + 0) * kv_stride + v_base];
+                    float v1 = kv[ulong(t + 1) * kv_stride + v_base];
+                    float v2 = kv[ulong(t + 2) * kv_stride + v_base];
+                    float v3 = kv[ulong(t + 3) * kv_stride + v_base];
                     y0 += tg_s0[t + 0] * v0; y0 += tg_s0[t + 1] * v1;
                     y0 += tg_s0[t + 2] * v2; y0 += tg_s0[t + 3] * v3;
                     y1 += tg_s1[t + 0] * v0; y1 += tg_s1[t + 1] * v1;
                     y1 += tg_s1[t + 2] * v2; y1 += tg_s1[t + 3] * v3;
                 }
                 for (; t < length; ++t) {
-                    float v = kv[t * kv_stride + v_base];
+                    float v = kv[ulong(t) * kv_stride + v_base];
                     y0 += tg_s0[t] * v;
                     y1 += tg_s1[t] * v;
                 }
@@ -2917,13 +2918,13 @@ kernel void gqa_fused512(constant AttentionShape &s [[buffer(0)]],
             return;
         }
         // 8-SIMD parallel-T V-mix with coalesced float4 loads (2 float4s/lane = 256 floats/SIMD).
-        uint v_off4 = (s.nk + kv_h) * 64;
+        ulong v_off4 = ulong(s.nk + kv_h) * 64ul;
         float4 y0a = float4(0.0f), y0b = float4(0.0f);
         float4 y1a = float4(0.0f), y1b = float4(0.0f);
         uint t = sg;
         for (; t + 8 < length; t += 16) {
-            uint b0 = t * kv_stride4 + v_off4;
-            uint b1 = (t + 8) * kv_stride4 + v_off4;
+            ulong b0 = ulong(t) * kv_stride4 + v_off4;
+            ulong b1 = ulong(t + 8) * kv_stride4 + v_off4;
             float4 va0 = kv_fp16 ? float4(kvh4[b0 + lane]) : kv4[b0 + lane];
             float4 vb0 = kv_fp16 ? float4(kvh4[b0 + 32 + lane]) : kv4[b0 + 32 + lane];
             float4 va1 = kv_fp16 ? float4(kvh4[b1 + lane]) : kv4[b1 + lane];
@@ -2936,7 +2937,7 @@ kernel void gqa_fused512(constant AttentionShape &s [[buffer(0)]],
             y1a += w1_1 * va1; y1b += w1_1 * vb1;
         }
         if (t < length) {
-            uint b0 = t * kv_stride4 + v_off4;
+            ulong b0 = ulong(t) * kv_stride4 + v_off4;
             float4 va0 = kv_fp16 ? float4(kvh4[b0 + lane]) : kv4[b0 + lane];
             float4 vb0 = kv_fp16 ? float4(kvh4[b0 + 32 + lane]) : kv4[b0 + 32 + lane];
             float w0_0 = tg_s0[t], w1_0 = tg_s1[t];
@@ -3184,8 +3185,8 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
     float inv_sqrt_dk = rsqrt(float(dk));
     if (dk == 256 || dk == 128) {
         uint dk4 = dk / 4;
-        uint kv_stride4 = 2 * s.nk * dk4;
-        uint k_off4 = kv_h * dk4;
+        ulong kv_stride4 = 2ul * s.nk * dk4;
+        ulong k_off4 = ulong(kv_h) * dk4;
         device const float4 *kv4 = reinterpret_cast<device const float4 *>(kv);
         device const half4 *kvh4 = reinterpret_cast<device const half4 *>(kv);
         threadgroup const float4 *q4 = reinterpret_cast<threadgroup const float4 *>(tg_q);
@@ -3193,7 +3194,7 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
         for (uint time = sg; time < length; time += 8) {
             float sum = 0.0f;
             if (time < s.pos) {
-                uint base4 = time * kv_stride4 + k_off4;
+                ulong base4 = ulong(time) * kv_stride4 + k_off4;
                 if (kv_fp16) {
                     for (uint i = lane; i < dk4; i += 32) sum += dot(q4[i], float4(kvh4[base4 + i]));
                 } else {
@@ -3209,7 +3210,7 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
         for (uint time = sg; time < length; time += 8) {
             float sum = 0.0f;
             if (time < s.pos) {
-                uint base = (2 * time * s.nk + kv_h) * dk;
+                ulong base = (2ul * time * s.nk + kv_h) * dk;
                 if (kv_fp16) {
                     for (uint i = lane; i < dk; i += 32) sum += tg_q[i] * float(kvh[base + i]);
                 } else {
@@ -3241,34 +3242,34 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
 
     if (length <= 64) {
         if (tid < dk) {
-            uint v_base = (s.nk + kv_h) * dk + tid;
-            uint kv_stride = 2 * s.nk * dk;
+            ulong v_base = ulong(s.nk + kv_h) * dk + tid;
+            ulong kv_stride = 2ul * s.nk * dk;
             float y = 0.0f;
             uint t = 0;
             if (kv_fp16) {
                 for (; t + 3 < s.pos; t += 4) {
-                    float v0 = float(kvh[(t + 0) * kv_stride + v_base]);
-                    float v1 = float(kvh[(t + 1) * kv_stride + v_base]);
-                    float v2 = float(kvh[(t + 2) * kv_stride + v_base]);
-                    float v3 = float(kvh[(t + 3) * kv_stride + v_base]);
+                    float v0 = float(kvh[ulong(t + 0) * kv_stride + v_base]);
+                    float v1 = float(kvh[ulong(t + 1) * kv_stride + v_base]);
+                    float v2 = float(kvh[ulong(t + 2) * kv_stride + v_base]);
+                    float v3 = float(kvh[ulong(t + 3) * kv_stride + v_base]);
                     y += tg_scores[t + 0] * v0;
                     y += tg_scores[t + 1] * v1;
                     y += tg_scores[t + 2] * v2;
                     y += tg_scores[t + 3] * v3;
                 }
-                for (; t < s.pos; ++t) y += tg_scores[t] * float(kvh[t * kv_stride + v_base]);
+                for (; t < s.pos; ++t) y += tg_scores[t] * float(kvh[ulong(t) * kv_stride + v_base]);
             } else {
                 for (; t + 3 < s.pos; t += 4) {
-                    float v0 = kv[(t + 0) * kv_stride + v_base];
-                    float v1 = kv[(t + 1) * kv_stride + v_base];
-                    float v2 = kv[(t + 2) * kv_stride + v_base];
-                    float v3 = kv[(t + 3) * kv_stride + v_base];
+                    float v0 = kv[ulong(t + 0) * kv_stride + v_base];
+                    float v1 = kv[ulong(t + 1) * kv_stride + v_base];
+                    float v2 = kv[ulong(t + 2) * kv_stride + v_base];
+                    float v3 = kv[ulong(t + 3) * kv_stride + v_base];
                     y += tg_scores[t + 0] * v0;
                     y += tg_scores[t + 1] * v1;
                     y += tg_scores[t + 2] * v2;
                     y += tg_scores[t + 3] * v3;
                 }
-                for (; t < s.pos; ++t) y += tg_scores[t] * kv[t * kv_stride + v_base];
+                for (; t < s.pos; ++t) y += tg_scores[t] * kv[ulong(t) * kv_stride + v_base];
             }
             y += tg_scores[s.pos] * v_raw;
             out[h * dk + tid] = y * logistic(g_raw);
@@ -3278,8 +3279,8 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
 
     // 8-SIMD parallel-T float4 V-mix for longer contexts (65..=512).
     uint dk4 = dk / 4;
-    uint kv_stride4 = 2 * s.nk * dk4;
-    uint v_off4 = (s.nk + kv_h) * dk4;
+    ulong kv_stride4 = 2ul * s.nk * dk4;
+    ulong v_off4 = ulong(s.nk + kv_h) * dk4;
     device const float4 *kv4 = reinterpret_cast<device const float4 *>(kv);
     device const half4 *kvh4 = reinterpret_cast<device const half4 *>(kv);
     device const float4 *vnew4 = reinterpret_cast<device const float4 *>(v + kv_h * dk);
@@ -3287,7 +3288,7 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
     for (uint i = lane; i < dk4; i += 32) {
         float4 acc = float4(0.0f);
         for (uint t = sg; t < length; t += 8) {
-            float4 vv = (t < s.pos) ? (kv_fp16 ? float4(kvh4[t * kv_stride4 + v_off4 + i]) : kv4[t * kv_stride4 + v_off4 + i]) : vnew4[i];
+            float4 vv = (t < s.pos) ? (kv_fp16 ? float4(kvh4[ulong(t) * kv_stride4 + v_off4 + i]) : kv4[ulong(t) * kv_stride4 + v_off4 + i]) : vnew4[i];
             acc += tg_scores[t] * vv;
         }
         red4[sg * dk4 + i] = acc;

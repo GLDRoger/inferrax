@@ -1012,7 +1012,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
                 uint32_t gqa_wh = (sequences == 1 && count >= 2 && count <= 16 && linear->nax_scratch != nil &&
-                                   s.dk == 256u && jobs[last].layout.cols == s.heads * 256u) ? 1u : 0u;
+                                   s.dk == 256u && jobs[last].layout.cols == s.heads * 256u &&
+                                   count * (size_t)jobs[last].layout.cols * sizeof(uint16_t) <= out_xsum_off &&
+                                   out_xsum_off + count * (size_t)(jobs[last].layout.cols / 64u) * sizeof(float) <= 327680u &&
+                                   linear->nax_scratch.length >= 327680u) ? 1u : 0u;
                 out_xh_ready = (gqa_wh != 0u);
                 [encoder setComputePipelineState:linear->pipelines[GqaFlashReduce]];
                 [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
@@ -1079,7 +1082,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 [encoder setBytes:&tree_val length:sizeof(tree_val) atIndex:14];
                 if (kernel == DeltaAllHeadTree) {
                     uint32_t d_wh = (sequences == 1 && count >= 2 && count <= 16 && linear->nax_scratch != nil &&
-                                     jobs[last].layout.cols == s.heads * 128u) ? 1u : 0u;
+                                     jobs[last].layout.cols == s.heads * 128u &&
+                                     count * (size_t)jobs[last].layout.cols * sizeof(uint16_t) <= out_xsum_off &&
+                                     out_xsum_off + count * (size_t)(jobs[last].layout.cols / 64u) * sizeof(float) <= 327680u &&
+                                     linear->nax_scratch.length >= 327680u) ? 1u : 0u;
                     out_xh_ready = (d_wh != 0u);
                     [encoder setBuffer:d_wh ? linear->nax_scratch : linear->staging offset:0 atIndex:15];
                     [encoder setBuffer:d_wh ? linear->nax_scratch : linear->staging offset:d_wh ? out_xsum_off : 0 atIndex:16];
@@ -1087,7 +1093,10 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
                 }
             } else if (kernel == GqaFlashReduce) {
                 uint32_t gqa_wh = (sequences == 1 && count >= 2 && count <= 16 && linear->nax_scratch != nil &&
-                                   s.dk == 256u && jobs[last].layout.cols == s.heads * 256u) ? 1u : 0u;
+                                   s.dk == 256u && jobs[last].layout.cols == s.heads * 256u &&
+                                   count * (size_t)jobs[last].layout.cols * sizeof(uint16_t) <= out_xsum_off &&
+                                   out_xsum_off + count * (size_t)(jobs[last].layout.cols / 64u) * sizeof(float) <= 327680u &&
+                                   linear->nax_scratch.length >= 327680u) ? 1u : 0u;
                 out_xh_ready = (gqa_wh != 0u);
                 [encoder setBuffer:gqa_wh ? linear->nax_scratch : linear->staging offset:0 atIndex:11];
                 [encoder setBuffer:gqa_wh ? linear->nax_scratch : linear->staging offset:gqa_wh ? out_xsum_off : 0 atIndex:12];

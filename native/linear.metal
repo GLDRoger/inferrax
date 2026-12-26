@@ -32,7 +32,7 @@ kernel void greedy_tiles(device const uint *logits [[buffer(0)]],
     uint best = 0, token = vocab;
     uint start = group.x * 512;
     for (uint id = start + lane; id < min(start + 512, vocab); id += 32) {
-        uint bits = logits[group.y * vocab + id];
+        uint bits = logits[ulong(group.y) * vocab + id];
         uint absbits = bits & 0x7fffffffu;
         uint key = absbits >= 0x7f800000u ? 0xffffffffu :
                    (bits > 0x80000000u ? ~bits : (absbits | 0x80000000u));
@@ -40,7 +40,7 @@ kernel void greedy_tiles(device const uint *logits [[buffer(0)]],
     }
     uint peak = simd_max(best);
     uint winner = simd_min(best == peak ? token : vocab);
-    if (lane == 0) tiles[group.y * grid.x + group.x] = uint2(peak, winner);
+    if (lane == 0) tiles[ulong(group.y) * grid.x + group.x] = uint2(peak, winner);
 }
 
 // Whole gate/up grids are contiguous in [input, hidden] order. The down
@@ -476,7 +476,7 @@ inline void lane_dot_at(device const float *x, thread const uint (&inputs)[N], t
             }
             #pragma clang loop unroll(full)
             for (uint i = 0; i < N; ++i) {
-                uint index = inputs[i] * cols + col + j * 32 + lane;
+                ulong index = ulong(inputs[i]) * cols + col + j * 32 + lane;
                 float a = x[index], b = x[index + 32];
                 for (uint r = 0; r < R; ++r) {
                     sum[i][r] += weight[r].x * a;
@@ -601,7 +601,7 @@ inline void seq4_tile(device const float *x, device const uint *words, device fl
     seq4_dot<R, N, S>(x, tile, s.cols, lane, sum);
     if (lane == 0) {
         for (uint i = 0; i < N; ++i)
-            for (uint r = 0; r < R; ++r) y[i * rows + r] = finish_row(sum[i][r], s.silu_scale);
+            for (uint r = 0; r < R; ++r) y[ulong(i) * rows + r] = finish_row(sum[i][r], s.silu_scale);
     }
 }
 
@@ -623,8 +623,8 @@ kernel void affine_lanes(device const float *x [[buffer(0)]],
                          uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
     uint row = pos.x / 32, rows = grid.x / 32, first = pos.y * PairTile;
-    x += first * s.cols;
-    y += first * rows + row;
+    x += ulong(first) * s.cols;
+    y += ulong(first) * rows + row;
     words += ulong(row) * (s.cols / 8);
     scales += ulong(row) * (s.cols / 64);
     biases += ulong(row) * (s.cols / 64);
@@ -658,8 +658,8 @@ kernel void affine_pairs(device const float *x [[buffer(0)]],
                          uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
     uint row = pos.x / 32 * 2, rows = grid.x / 32 * 2, first = pos.y * PairTile;
-    x += first * s.cols;
-    y += first * rows + row;
+    x += ulong(first) * s.cols;
+    y += ulong(first) * rows + row;
     words += ulong(row) * (s.cols / 8);
     scales += ulong(row) * (s.cols / 64);
     biases += ulong(row) * (s.cols / 64);
@@ -743,8 +743,8 @@ kernel void affine_pairs_half(device const half *x_h [[buffer(0)]],
                               uint3 pos [[thread_position_in_grid]], uint3 grid [[threads_per_grid]],
                               uint lane [[thread_index_in_simdgroup]]) {
     uint row = pos.x / 32 * 2, rows = grid.x / 32 * 2, first = pos.y * PairTile;
-    x_h += first * s.cols;
-    y += first * rows + row;
+    x_h += ulong(first) * s.cols;
+    y += ulong(first) * rows + row;
     words += ulong(row) * (s.cols / 8);
     scales += ulong(row) * (s.cols / 64);
     biases += ulong(row) * (s.cols / 64);
@@ -825,7 +825,7 @@ inline void lane_tile_4_lowreg(device const float *x, device const uint *words, 
     lane_dot_4_lowreg<N>(x, words, scales, biases, s.cols, lane, sum);
     if (lane == 0) {
         for (uint i = 0; i < N; ++i)
-            for (uint r = 0; r < 4; ++r) y[i * rows + r] = finish_row(sum[i][r], s.silu_scale);
+            for (uint r = 0; r < 4; ++r) y[ulong(i) * rows + r] = finish_row(sum[i][r], s.silu_scale);
     }
 }
 
@@ -3003,10 +3003,10 @@ kernel void expert_grid(device const float *x [[buffer(0)]],
     device const uint *w = s.planes[s.expert[position.y]];
     Seq4Row tile[1] = {expert_row(w, row, s.cols, s.rows)};
     float sum[1][1] = {};
-    seq4_dot<1, 1>(x + position.y * s.cols, tile, s.cols, lane, sum);
+    seq4_dot<1, 1>(x + ulong(position.y) * s.cols, tile, s.cols, lane, sum);
     if (lane == 0) {
         float v = sum[0][0];
-        uint index = position.y * s.rows + row;
+        ulong index = ulong(position.y) * s.rows + row;
         if (s.activate) {
             float gate = y[index];
             float hidden = finish_row(gate, 1.0f) * v;
@@ -3030,9 +3030,9 @@ kernel void affine_gemv(device const float *x [[buffer(0)]],
     uint row = position.x / 32;
     x += ulong(position.y) * s.cols;
     y += ulong(position.y) * (grid.x / 32);
-    device const uint *words = reinterpret_cast<device const uint *>(weights + row * s.weight_stride);
-    device const uchar *scale = scales + row * s.param_stride;
-    device const uchar *bias = biases + row * s.param_stride;
+    device const uint *words = reinterpret_cast<device const uint *>(weights + ulong(row) * s.weight_stride);
+    device const uchar *scale = scales + ulong(row) * s.param_stride;
+    device const uchar *bias = biases + ulong(row) * s.param_stride;
     float sum = 0;
     if (s.group == 64 && s.format == 2 && s.cols % 256 == 0 && (s.bits == 3 || s.bits == 4 || s.bits == 8)) {
         auto a = reinterpret_cast<device const ushort *>(scale);
@@ -3042,7 +3042,7 @@ kernel void affine_gemv(device const float *x [[buffer(0)]],
             Seq4Row r[1] = {{words, a, b}};
             seq4_dot<1, 1, 1>(x, r, s.cols, lane, sum1);
         } else if (s.bits == 8) {
-            Seq8Row r[1] = {{reinterpret_cast<device const uint2 *>(weights + row * s.weight_stride), a, b}};
+            Seq8Row r[1] = {{reinterpret_cast<device const uint2 *>(weights + ulong(row) * s.weight_stride), a, b}};
             seq8_dot<1, 1, 1>(x, r, s.cols, lane, sum1);
         } else {
             Seq3Row r[1] = {{words, a, b}};

@@ -1679,4 +1679,59 @@ mod tests {
         let unaligned = Affine { group: 5, ..params };
         assert!(linear.apply(&x[..10], 1, Dtype::U32, &[0; 5], Some(unaligned)).is_err());
     }
+
+    #[test]
+    fn same_matrix_distinguishes_packed_offsets_in_shared_slab() {
+        let linear = Linear::new().unwrap();
+        let slab = linear.alloc_slab(16384).unwrap();
+        let free: FreeSlabSlices = Arc::new(Mutex::new(Vec::new()));
+        let (rows, cols) = (4usize, 64usize);
+        let bytes = rows * cols * 4;
+        let mut a = ExpertBuffer::from_slab(slab.clone(), 0, 0, bytes, free.clone());
+        let mut b = ExpertBuffer::from_slab(slab, 0, 4096, bytes, free);
+        let wa: Vec<f32> = (0..rows * cols).map(|i| if i % cols == 0 { 2.0 } else { 0.0 }).collect();
+        let wb: Vec<f32> = (0..rows * cols).map(|i| if i % cols == 0 { -5.0 } else { 0.0 }).collect();
+        let wa_bytes: Vec<u8> = wa.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wb_bytes: Vec<u8> = wb.iter().flat_map(|v| v.to_le_bytes()).collect();
+        a.bytes_mut().copy_from_slice(&wa_bytes);
+        b.bytes_mut().copy_from_slice(&wb_bytes);
+
+        let x = vec![3.0f32; cols];
+        let y = linear.apply_many(&[
+            Projection { x: Input::Host(&x), packed: Some(a.packed()), rows, dtype: Dtype::F32, data: &wa_bytes, affine: None },
+            Projection { x: Input::Host(&x), packed: Some(b.packed()), rows, dtype: Dtype::F32, data: &wb_bytes, affine: None },
+        ]).unwrap();
+        assert_eq!(y[0], vec![6.0; rows]);
+        assert_eq!(y[1], vec![-15.0; rows], "same_matrix merged distinct packed_offsets in shared slab");
+    }
+
+    #[test]
+    fn quant_projection_after_nonzero_staging_cursor_flushes_cleanly() {
+        let linear = Linear::new().unwrap();
+        // First job is a staged F32 matrix using ~31 MiB of staging, pushing cursor near 32 MiB.
+        let (d_rows, d_cols) = (1980usize, 4096usize);
+        let mut dense_w = vec![0u8; d_rows * d_cols * 4];
+        dense_w[0..4].copy_from_slice(&2.0f32.to_le_bytes());
+        let mut dx = vec![0.0f32; d_cols];
+        dx[0] = 3.0;
+
+        // Second job is a direct QuantFormat::Int8Row matrix whose output exceeds remaining staging cursor.
+        let (q_rows, q_cols) = (256_000usize, 64usize);
+        let q_w: Vec<f32> = (0..q_rows * q_cols)
+            .map(|i| if i % q_cols == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let qm = crate::quant::QuantMatrix::from_f32(crate::quant::QuantFormat::Int8Row, q_rows, q_cols, &q_w).unwrap();
+        let mut packed = linear.pack(q_cols, qm.as_bytes(), None, qm.as_bytes().len()).unwrap();
+        packed.quant = Some((qm.format(), qm.tensor_scale()));
+        let mut qx = vec![0.0f32; q_cols];
+        qx[0] = 4.0;
+
+        let y = linear.apply_many(&[
+            Projection { x: Input::Host(&dx), packed: None, rows: d_rows, dtype: Dtype::F32, data: &dense_w, affine: None },
+            Projection { x: Input::Host(&qx), packed: Some(&packed), rows: q_rows, dtype: Dtype::U8, data: qm.as_bytes(), affine: None },
+        ]).unwrap();
+        assert_eq!(y[0][0], 6.0);
+        assert!((y[1][0] - 4.0).abs() < 0.1, "quant job after nonzero cursor got corrupted: {}", y[1][0]);
+        assert!((y[1][q_rows - 1] - 4.0).abs() < 0.1, "quant job tail corrupted: {}", y[1][q_rows - 1]);
+    }
 }

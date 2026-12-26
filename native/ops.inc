@@ -202,8 +202,14 @@ static inline void ops_det_kv_splits(uint32_t base_pos, uint32_t count, uint32_t
             *out_splits = 4u + ((k_hi - 256u + 255u) >> 8);
         } else if (k_hi <= 32768u) {
             *out_splits = 35u + ((k_hi - 8192u + 511u) >> 9);
+        } else if (k_hi <= 65536u) {
+            *out_splits = 83u + ((k_hi - 32768u + 2047u) >> 11);
+        } else if (k_hi <= 131072u) {
+            *out_splits = 99u + ((k_hi - 65536u + 4095u) >> 12);
+        } else if (k_hi <= 524288u) {
+            *out_splits = 115u + ((k_hi - 131072u + 65535u) >> 16);
         } else {
-            *out_splits = 83u + ((k_hi - 32768u + 1023u) >> 10);
+            *out_splits = 121u + ((k_hi - 524288u + 262143u) >> 18);
         }
         if (*out_splits == 0u) *out_splits = 1u;
     }
@@ -1031,6 +1037,7 @@ void emlx_ops_buf_zero(void *handle, void *buf_handle, size_t bytes) {
     if (!handle || !buf_handle || bytes == 0) return;
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        linear_drain_mtl4_repair(linear);
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buf_handle;
         size_t len = MIN(bytes, buf.length);
         if (buf.storageMode == MTLStorageModeShared) {
@@ -1050,6 +1057,7 @@ void emlx_ops_buf_zero_many(void *handle, void *const *bufs, const size_t *bytes
     if (!handle || !bufs || !bytes || count == 0) return;
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        linear_drain_mtl4_repair(linear);
         id<MTLCommandBuffer> cb = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         for (size_t i = 0; i < count; ++i) {
@@ -1156,7 +1164,11 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             }
             if ((c->flags & 2u) != 0u) { HZ_IN(4); HZ_IN(5); }
             HZ_OUT(3);
-            if (c->proj.layout.quant_fmt != 0u && c->count >= 8u) force = true;
+            if (c->proj.layout.quant_fmt != 0u) {
+                uint32_t qfmt = c->proj.layout.quant_fmt - 1u;
+                uint32_t min_m = (qfmt == QuantFmtMxFp8 || qfmt == QuantFmtNvFp8) ? 2u : 8u;
+                if (c->count >= min_m) force = true;
+            }
             break;
         case OpsOpProjectMulti: {
             uint32_t np = c->aux_u32 & 0xFFu;
@@ -1172,9 +1184,11 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
                         HZ_IN_PTR(extra_bufs[bi + 2u].buf);
                         HZ_OUT_PTR(extra_bufs[bi + 3u].buf);
                     }
-                    if (c->count >= 8u && extra_projs && (size_t)start_idx + k < extra_count &&
+                    if (extra_projs && (size_t)start_idx + k < extra_count &&
                         extra_projs[start_idx + k].layout.quant_fmt != 0u) {
-                        force = true;
+                        uint32_t qfmt = extra_projs[start_idx + k].layout.quant_fmt - 1u;
+                        uint32_t min_m = (qfmt == QuantFmtMxFp8 || qfmt == QuantFmtNvFp8) ? 2u : 8u;
+                        if (c->count >= min_m) force = true;
                     }
                 }
                 if (c->count >= 1u && c->count <= 16u && c->b[1].buf && c->b[2].buf) { HZ_OUT(1); HZ_OUT(2); }
@@ -1187,9 +1201,11 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
                 else if (c->count >= 1u && c->count <= 16u && c->b[1].buf && c->b[2].buf) { HZ_OUT(1); HZ_OUT(2); }
                 for (uint32_t k = 0u; k < np && k < 6u; ++k) {
                     HZ_OUT(3u + k);
-                    if (c->count >= 8u && extra_projs && (size_t)start_idx + k < extra_count &&
+                    if (extra_projs && (size_t)start_idx + k < extra_count &&
                         extra_projs[start_idx + k].layout.quant_fmt != 0u) {
-                        force = true;
+                        uint32_t qfmt = extra_projs[start_idx + k].layout.quant_fmt - 1u;
+                        uint32_t min_m = (qfmt == QuantFmtMxFp8 || qfmt == QuantFmtNvFp8) ? 2u : 8u;
+                        if (c->count >= min_m) force = true;
                     }
                 }
             }
@@ -1484,6 +1500,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
         double prof_gpu_ms[34] = {0};
         uint32_t prof_cnt[34] = {0};
 
+        linear_drain_mtl4_repair(linear);
         bool use_mtl4 = false;
         id<MTLCommandBuffer> cb = nil;
         id<MTLComputeCommandEncoder> enc = nil;
@@ -1493,7 +1510,6 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
             if (@available(macOS 26.0, *)) {
                 m4 = (EmlxMtl4State *)linear->mtl4;
                 if (cmd_count * 512u < m4->u_cap) {
-                    mtl4_drain_repair(m4);
                     m4->u_cursor = 0;
                     m4->overflow = false;
                     if (mtl4_begin_cb(m4, 0)) {
@@ -1532,6 +1548,23 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
         id<MTLBuffer> prepped_xh_buf = nil;
         size_t prepped_xh_off = 0;
 
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#define OPS_FAIL(msg) do { \
+    if (enc) { [enc endEncoding]; enc = nil; } \
+    if (use_mtl4) { \
+        if (@available(macOS 26.0, *)) { [m4->cb[0] endCommandBuffer]; } \
+    } \
+    report(error, capacity, (msg)); \
+    return false; \
+} while (0)
+#else
+#define OPS_FAIL(msg) do { \
+    if (enc) { [enc endEncoding]; enc = nil; } \
+    report(error, capacity, (msg)); \
+    return false; \
+} while (0)
+#endif
+
         for (size_t ci = 0; ci < cmd_count; ++ci) {
             const OpsCmd *c = &cmds[ci];
             if (c->op != OpsOpProject) {
@@ -1553,9 +1586,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> src = ops_buf(c->b[0]);
                     id<MTLBuffer> dst = ops_buf(c->b[1]);
                     if (!src || !dst) {
-                        [enc endEncoding];
-                        report(error, capacity, @"OpsCopyBuf missing buffer");
-                        return false;
+                        OPS_FAIL(@"OpsCopyBuf missing buffer");
                     }
                     if (c->bytes == 0u) break;
                     if ((c->bytes & 15u) == 0u && (c->b[0].off & 15u) == 0u && (c->b[1].off & 15u) == 0u) {
@@ -1647,9 +1678,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     if (!ops_encode_proj(linear, st, enc, &c->proj,
                                          xf, c->b[0].off, xh, c->b[1].off, xs, c->b[2].off,
                                          y, c->b[3].off, c->count, use_nax, xh_prepped)) {
-                        [enc endEncoding];
-                        report(error, capacity, @"OpsProject dispatch failed");
-                        return false;
+                        OPS_FAIL(@"OpsProject dispatch failed");
                     }
                     break;
                 }
@@ -1660,9 +1689,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     uint32_t bstart = (uint32_t)c->bytes;
                     if (np == 0u || np > 8u || !extra_projs || (size_t)start_idx + np > extra_count ||
                         (has_eb && (!extra_bufs || (size_t)bstart + np * 4u > extra_buf_count))) {
-                        [enc endEncoding];
-                        report(error, capacity, @"OpsProjectMulti invalid projection slice");
-                        return false;
+                        OPS_FAIL(@"OpsProjectMulti invalid projection slice");
                     }
                     id<MTLBuffer> xf_def = ops_buf(c->b[0]);
                     id<MTLBuffer> xh = ops_buf(c->b[1]);
@@ -1949,10 +1976,25 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             }
                             break;
                         }
+                        if ((c->flags & 4u) != 0u) {
+                            OPS_FAIL(@"OpsProjectMulti fused conv requires fused affine4 decode path");
+                        }
+                        if (has_eb) {
+                            for (uint32_t k = 0u; k < np; ++k) {
+                                if (extra_bufs[bstart + k * 4u + 1u].buf != NULL) {
+                                    OPS_FAIL(@"OpsProjectMulti fused RMSNorm requires fused affine4 decode path");
+                                }
+                            }
+                        }
                         bool prev_quant_scratch = false;
                         for (uint32_t k = 0u; k < np; ++k) {
                             const Projection *pj = &extra_projs[start_idx + k];
-                            bool uses_qscratch = (pj->layout.quant_fmt != 0u && c->count >= 8u);
+                            bool uses_qscratch = false;
+                            if (pj->layout.quant_fmt != 0u) {
+                                uint32_t qfmt = pj->layout.quant_fmt - 1u;
+                                uint32_t min_m = (qfmt == QuantFmtMxFp8 || qfmt == QuantFmtNvFp8) ? 2u : 8u;
+                                uses_qscratch = (c->count >= min_m);
+                            }
                             if (is_conc && uses_qscratch && prev_quant_scratch) {
                                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             }
@@ -1963,9 +2005,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             if (!ops_encode_proj(linear, st, enc, pj,
                                                  xb, xb_s.off, xh, c->b[1].off, xs, c->b[2].off,
                                                  yb, yb_s.off, c->count, use_nax, false)) {
-                                [enc endEncoding];
-                                report(error, capacity, @"OpsProjectMulti fallback dispatch failed");
-                                return false;
+                                OPS_FAIL(@"OpsProjectMulti fallback dispatch failed");
                             }
                             if (uses_qscratch) prev_quant_scratch = true;
                         }
@@ -2090,14 +2130,20 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> q    = ops_buf(c->b[2]);
                     id<MTLBuffer> out0 = ops_buf(c->b[3]);
                     uint32_t ar_S = c->p.attn_res.n_blocks + c->p.attn_res.has_partial;
+                    if (ar_S == 0u || ar_S > 64u || c->p.attn_res.n_queries == 0u || c->p.attn_res.n_queries > 4u) {
+                        OPS_FAIL(@"OpsAttnResidual invalid block or query count");
+                    }
                     bool use_reg = (st->attn_residual_reg != nil && ar_S >= 1u && ar_S <= 5u &&
                                     (c->p.attn_res.dim & 3u) == 0u && (c->p.attn_res.dim >> 2) <= 768u &&
                                     c->p.attn_res.n_queries >= 1u && c->p.attn_res.n_queries <= 4u &&
                                     out0 != nil && out0.gpuAddress != 0);
-                    bool use_fast = use_reg || (st->attn_residual_fast != nil && c->p.attn_res.count <= 16u &&
+                    bool use_fast = use_reg || (st->attn_residual_fast != nil && ar_S >= 1u && ar_S <= 64u &&
                                      (c->p.attn_res.dim & 3u) == 0u && c->p.attn_res.n_queries <= 4u &&
                                      out0 != nil && out0.gpuAddress != 0 &&
-                                     ((c->flags & 3u) != 0u || c->p.attn_res.n_queries > 1u));
+                                     ((c->flags & 3u) != 0u || (c->p.attn_res.count <= 16u && c->p.attn_res.n_queries > 1u)));
+                    if (!use_fast && (c->flags & 3u) != 0u) {
+                        OPS_FAIL(@"OpsAttnResidual fused norm or multi-out requires attn_residual_fast (dim%4==0)");
+                    }
                     if (use_fast) {
                         OpsAttnResFastParams fp = {0};
                         fp.count = c->p.attn_res.count;
@@ -2148,9 +2194,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     uint32_t nc = c->aux_u32 & 0xFFu;
                     uint32_t pstart = c->aux_u32 >> 8;
                     if (nc == 0u || nc > 3u || !extra_projs || (size_t)pstart + nc > extra_count) {
-                        [enc endEncoding];
-                        report(error, capacity, @"OpsMsgCtrlDownBatch invalid slice");
-                        return false;
+                        OPS_FAIL(@"OpsMsgCtrlDownBatch invalid slice");
                     }
                     OpsMsgCtrlDownParams mp = {0};
                     mp.n_ctrls = nc;
@@ -2166,9 +2210,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         id<MTLBuffer> wb = nil;
                         size_t w_off = 0;
                         if (!xb || !mb || !hb || !ops_bind_bf16_raw(&extra_projs[pstart + k], &wb, &w_off)) {
-                            [enc endEncoding];
-                            report(error, capacity, @"OpsMsgCtrlDownBatch missing buffer");
-                            return false;
+                            OPS_FAIL(@"OpsMsgCtrlDownBatch missing buffer");
                         }
                         [enc useResource:xb usage:MTLResourceUsageRead];
                         [enc useResource:mb usage:MTLResourceUsageRead];
@@ -2191,9 +2233,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     uint32_t nc = c->aux_u32 & 0xFFu;
                     uint32_t pstart = c->aux_u32 >> 8;
                     if (nc == 0u || nc > 3u || !extra_projs || (size_t)pstart + nc * 2u > extra_count) {
-                        [enc endEncoding];
-                        report(error, capacity, @"OpsMsgGateBatch invalid slice");
-                        return false;
+                        OPS_FAIL(@"OpsMsgGateBatch invalid slice");
                     }
                     OpsMsgGateBatchParams mp = {0};
                     mp.n_ctrls = nc;
@@ -2210,9 +2250,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         if (!xb || !mb || !hb || !ob ||
                             !ops_bind_bf16_raw(&extra_projs[pstart + k * 2u + 0u], &fwb, &fw_off) ||
                             !ops_bind_bf16_raw(&extra_projs[pstart + k * 2u + 1u], &gwb, &gw_off)) {
-                            [enc endEncoding];
-                            report(error, capacity, @"OpsMsgGateBatch missing buffer");
-                            return false;
+                            OPS_FAIL(@"OpsMsgGateBatch missing buffer");
                         }
                         [enc useResource:xb usage:MTLResourceUsageRead];
                         [enc useResource:mb usage:MTLResourceUsageRead];
@@ -2384,6 +2422,10 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                            c->b[11].off + need_o <= po.length);
                     }
 
+                    if (tm != nil && !can_split_batch) {
+                        OPS_FAIL(@"OpsAttnFlash tree mode requires split-batch path");
+                    }
+
                     if (can_split_batch) {
                         static int no_split_nax_opt = -1;
                         if (no_split_nax_opt < 0) no_split_nax_opt = (getenv("EMLX_OPS_NO_SPLIT_NAX") != NULL) ? 1 : 0;
@@ -2543,7 +2585,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         [enc setBuffer:ob offset:0 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(ap.nq, ap.count, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    } else if (ap.count >= 16u && (ap.head_dim == 64u || ap.head_dim == 128u) &&
+                    } else if (!bidir && ap.count >= 16u && (ap.head_dim == 64u || ap.head_dim == 128u) &&
                                ap.d_rel <= 16u && st->attn_flash_nax) {
                         uint32_t gqa = ap.nq / ap.nk;
                         bool use_hd128_fp16 = (ap.head_dim == 128u && ap.kv_int8 == 0u && st->attn_flash_nax_hd128_fp16 != nil);
@@ -2648,7 +2690,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     bool use_moe_nax = (st->moe_gather_x != nil &&
                                         st->moe_grouped_gate_up_nax != nil && st->moe_grouped_down_nax != nil
                                         && mp.count >= 64u && (mp.hidden % 64u) == 0u && (mp.inter % 32u) == 0u
-                                        && mp.fmt <= 2u);
+                                        && mp.fmt <= 2u && (mp.fuse_flags & 3u) == 0u);
                     bool prep_xh = (!use_moe_nax && grid_buckets > 0u && sslots && bkts && sout &&
                                     mp.count < 64u && (mp.hidden & 3u) == 0u &&
                                     c->b[10].buf != NULL && st->moe_prep_x_half != nil);
@@ -3161,9 +3203,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         if (!lg || !ops_encode_proj(linear, st, enc, &c->proj,
                                                     xf, c->b[0].off, nil, 0, nil, 0,
                                                     lg, c->b[3].off, 1u, false, false)) {
-                            [enc endEncoding];
-                            report(error, capacity, @"OpsLmHeadGreedy fallback projection failed");
-                            return false;
+                            OPS_FAIL(@"OpsLmHeadGreedy fallback projection failed");
                         }
                         if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         [enc setComputePipelineState:st->logit_softcap_greedy];
@@ -3332,9 +3372,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         }
                     } else {
                         if (!lfb) {
-                            [enc endEncoding];
-                            report(error, capacity, @"OpsLmHeadBatch fallback requires logits buffer");
-                            return false;
+                            OPS_FAIL(@"OpsLmHeadBatch fallback requires logits buffer");
                         }
                         uint32_t tiles = (bp.unpadded_vocab + 511u) / 512u;
                         for (uint32_t t = 0u; t < bp.count; ++t) {
@@ -3342,9 +3380,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                                  xf, c->b[0].off + (size_t)t * bp.cols * 4u,
                                                  nil, 0, nil, 0,
                                                  lfb, c->b[6].off, 1u, false, false)) {
-                                [enc endEncoding];
-                                report(error, capacity, @"OpsLmHeadBatch fallback projection failed");
-                                return false;
+                                OPS_FAIL(@"OpsLmHeadBatch fallback projection failed");
                             }
                             if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             if (bp.write_f16 != 0u) {
@@ -3374,9 +3410,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     OpsDsparkStepParams dp = c->p.dspark;
                     uint32_t bstart = (uint32_t)c->bytes;
                     if (!extra_bufs || (size_t)bstart + 5u >= extra_buf_count) {
-                        [enc endEncoding];
-                        report(error, capacity, @"OpsDsparkStep missing extra buffers");
-                        return false;
+                        OPS_FAIL(@"OpsDsparkStep missing extra buffers");
                     }
                     // 1) RNN step: state_in -> (state_out, latent_out)
                     [enc setComputePipelineState:st->dspark_rnn_step];
@@ -3480,9 +3514,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     break;
                 }
                 default:
-                    [enc endEncoding];
-                    report(error, capacity, @"Unknown OpsCmd opcode");
-                    return false;
+                    OPS_FAIL(@"Unknown OpsCmd opcode");
             }
             if (step_prof) {
                 [enc endEncoding];
@@ -3496,6 +3528,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                 prof_cnt[cat] += 1u;
             }
         }
+#undef OPS_FAIL
 
         if (step_prof) {
             static const char *kCatNames[33] = {

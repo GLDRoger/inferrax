@@ -312,6 +312,9 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
 #[inline]
 pub fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
     let lsb = (bits >> 16) & 1;
     ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
 }
@@ -2149,5 +2152,52 @@ mod tests {
         let gpu = engine.upload(&qm).unwrap();
         assert!(engine.matmul(&gpu, &vec![f32::INFINITY; 64], 1).is_err());
         assert!(engine.matmul(&gpu, &vec![0.0; 32], 1).is_err());
+    }
+
+    #[test]
+    fn quant_nax_int8_and_int4_i32_unaligned_n_match_cpu_oracle() {
+        let engine = QuantEngine::new().unwrap();
+        // N=66 (N % 4 != 0!), K=256 (aligned for both Int8Row & Int4Row), M=64 exercises
+        // quant_nax_int8_i32_64x64 and quant_nax_int8_int4_i32_64x64 misaligned float4 store fix.
+        let (rows, cols, m) = (66usize, 256usize, 64usize);
+        let dispatch = if engine.has_metal41() { QuantDispatch::Nax } else { QuantDispatch::Auto };
+        let w = deterministic_data(rows * cols, 0x99887766, 0.2, true);
+        let x = deterministic_data(m * cols, 0x55443322, 0.5, false);
+        for fmt in [QuantFormat::Int8Row, QuantFormat::Int4Row] {
+            let qm = QuantMatrix::from_f32(fmt, rows, cols, &w).unwrap();
+            let gpu = engine.upload(&qm).unwrap();
+            let ref_y = cpu_matmul(&x, &qm.dequantize_f32(), m, rows, cols);
+            let got_y = engine.matmul_with_dispatch(&gpu, &x, m, dispatch).unwrap();
+            assert!(got_y.iter().all(|v| v.is_finite()), "{fmt:?} N={rows} non-finite output");
+            let err = rel_rmse(&got_y, &ref_y);
+            assert!(err < 0.02, "{fmt:?} N={rows} M={m} K={cols} rel_rmse={err:.5}");
+        }
+    }
+
+    #[test]
+    fn quant_swiglu_io_f16_clamps_out_of_range_inputs_without_inf_nan() {
+        let engine = QuantEngine::new().unwrap();
+        let (rows, cols, m) = (64usize, 64usize, 2usize);
+        let wg = deterministic_data(rows * cols, 0x10102020, 0.001, true);
+        let wu = deterministic_data(rows * cols, 0x30304040, 0.001, true);
+        let qg = QuantMatrix::from_f32(QuantFormat::Fp16, rows, cols, &wg).unwrap();
+        let qu = QuantMatrix::from_f32(QuantFormat::Fp16, rows, cols, &wu).unwrap();
+        let gg = engine.upload(&qg).unwrap();
+        let gu = engine.upload(&qu).unwrap();
+        let mut x = vec![0.1f32; m * cols];
+        x[0] = 100_000.0;
+        x[1] = -100_000.0;
+        let out = engine.swiglu(&gg, &gu, &x, m, true).unwrap();
+        assert!(out.iter().all(|v| v.is_finite()), "swiglu io_f16 overflowed to Inf/NaN: {out:?}");
+    }
+
+    #[test]
+    fn f32_to_bf16_preserves_nan_and_infinities() {
+        for bits in [0x7fff_ffffu32, 0xffff_ffffu32, 0x7f80_0001u32, 0x7fc0_0000u32] {
+            let b = f32_to_bf16(f32::from_bits(bits));
+            assert!(bf16_to_f32(b).is_nan(), "f32 bits {bits:#x} turned into non-NaN bf16 {b:#x}");
+        }
+        assert_eq!(bf16_to_f32(f32_to_bf16(f32::INFINITY)), f32::INFINITY);
+        assert_eq!(bf16_to_f32(f32_to_bf16(f32::NEG_INFINITY)), f32::NEG_INFINITY);
     }
 }

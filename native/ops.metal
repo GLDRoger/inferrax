@@ -1356,7 +1356,7 @@ kernel void ops_affine4_greedy_head(device const float *x [[buffer(0)]],
     uint lane_in_g = lane & 7u;
     uint g_in_iter = lane >> 3;
     uint tile_start = tgid * 512u;
-    float best_v = -1e30f;
+    float best_v = -INFINITY;
     uint best_i = 0xFFFFFFFFu;
 
     for (uint pair = 0u; pair < 32u; ++pair) {
@@ -1445,7 +1445,7 @@ kernel void ops_affine4_greedy_head(device const float *x [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float v = (lane < 8u) ? sm_v[lane] : -1e30f;
+        float v = (lane < 8u) ? sm_v[lane] : -INFINITY;
         uint id = (lane < 8u) ? sm_i[lane] : 0xFFFFFFFFu;
         for (uint off = 4u; off > 0u; off >>= 1) {
             float ov = simd_shuffle_down(v, off);
@@ -2299,13 +2299,13 @@ kernel void ops_attn_residual(device const float *blocks [[buffer(0)]],
                               uint tid [[thread_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sm_sq[20][8];
-    threadgroup float sm_d[4][20][8];
-    threadgroup float inv_s[20];
-    threadgroup float w_qs[4][20];
+    threadgroup float sm_sq[64][8];
+    threadgroup float sm_d[4][64][8];
+    threadgroup float inv_s[64];
+    threadgroup float w_qs[4][64];
     if (t >= p.count) return;
     uint S = p.n_blocks + p.has_partial;
-    if (S == 0u || S > 20u || p.n_queries > 4u) return;
+    if (S == 0u || S > 64u || p.n_queries > 4u) return;
     ulong block_stride = ulong(p.count) * p.dim;
     ulong tok_off = ulong(t) * p.dim;
     float scale = rsqrt(float(p.dim));
@@ -2572,15 +2572,15 @@ kernel void ops_attn_residual_fast(device const float *blocks [[buffer(0)]],
                                    uint tid [[thread_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]],
                                    uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sm_sq[20][8];
-    threadgroup float sm_d[20][8];
-    threadgroup float inv_s[20];
-    threadgroup float w_s[20];
+    threadgroup float sm_sq[64][8];
+    threadgroup float sm_d[64][8];
+    threadgroup float inv_s[64];
+    threadgroup float w_s[64];
     uint t = tgid.x;
     uint q = tgid.y;
     if (t >= p.count || q >= p.n_queries) return;
     uint S = p.n_blocks + p.has_partial;
-    if (S == 0u || S > 20u) return;
+    if (S == 0u || S > 64u) return;
     ulong block_stride = ulong(p.count) * p.dim;
     ulong tok_off = ulong(t) * p.dim;
     float scale = rsqrt(float(p.dim));
@@ -3994,9 +3994,18 @@ static inline void ops_det_kv_block(uint s, uint k_base_blk, uint sliding, threa
     } else if (s < 83u) {
         lo = 8192u + ((s - 35u) << 9);
         hi = lo + 512u;
+    } else if (s < 99u) {
+        lo = 32768u + ((s - 83u) << 11);
+        hi = lo + 2048u;
+    } else if (s < 115u) {
+        lo = 65536u + ((s - 99u) << 12);
+        hi = lo + 4096u;
+    } else if (s < 121u) {
+        lo = 131072u + ((s - 115u) << 16);
+        hi = lo + 65536u;
     } else {
-        lo = 32768u + ((s - 83u) << 10);
-        hi = lo + 1024u;
+        lo = 524288u + ((s - 121u) << 18);
+        hi = lo + 262144u;
     }
 }
 
@@ -4064,6 +4073,7 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
     uint min_klo = 0xFFFFFFFFu;
     uint max_klo = 0u;
     uint min_fast_end = 0xFFFFFFFFu;
+    uint min_qpos = 0xFFFFFFFFu;
     uint max_qpos = 0u;
     bool any_qact = false;
     #pragma clang loop unroll(full)
@@ -4087,6 +4097,7 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
             min_klo = min(min_klo, kl);
             max_klo = max(max_klo, kl);
             min_fast_end = min(min_fast_end, fe);
+            min_qpos = min(min_qpos, qp);
             max_qpos = max(max_qpos, qp);
             qv[qi] = (lane < hd4) ? (q4[(ulong(t) * p.nq + h) * hd4 + lane] * q_scale) : float4(0.0f);
             rq[qi] = (p.d_rel > 0u && lane < p.d_rel) ? (rel_q[(ulong(t) * p.nq + h) * p.d_rel + lane] * kLog2E) : 0.0f;
@@ -4601,7 +4612,7 @@ static inline void ops_attn_split_batch_impl(device const float *q_buf,
     } else if (any_qact) {
         // Generic prefix path (head_dim != 128) with exp2() online softmax.
         uint pref_start = max(b_lo, min_klo);
-        bool any_rel_pref = (p.d_rel > 0u && pref_start < pref_end && max_qpos < pref_end + p.rel_extent);
+        bool any_rel_pref = (p.d_rel > 0u && pref_start < pref_end && min_qpos < pref_end + p.rel_extent);
         for (uint kp = pref_start; kp < pref_end; ++kp) {
             uint slot = (p.sliding > 0u) ? (pow2_cap ? (kp & cap_mask) : (kp % p.kv_cap)) : kp;
             ulong koff4 = (ulong(slot) * p.nk + kh) * hd4;
@@ -11951,7 +11962,7 @@ static inline void ops_attn_split_nax_impl(device const float *q_buf,
         if (has_rel && rel_t && p.d_rel == 16u && tid < 64u) {
             uint di = tid >> 2;
             uint c4 = tid & 3u;
-            tg_rp[tid] = half4(rp4[ulong(di) * 4ul + c4]);
+            tg_rp[tid] = (di < p.rel_extent) ? half4(rp4[ulong(di) * 4ul + c4]) : half4(0.0h);
         }
         for (uint j0 = 0u; j0 < cnt; ) {
             uint pos0 = p.base_pos + j0;
@@ -12166,8 +12177,8 @@ kernel void ops_logit_softcap_greedy(device float *logits [[buffer(0)]],
     threadgroup float sm_v[8];
     threadgroup uint sm_i[8];
     uint start = tgid * 512u;
-    float best_v = -1e30f;
-    uint best_i = 0u;
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
     for (uint j = 0u; j < 2u; ++j) {
         uint idx = start + j * 256u + tid;
         if (idx < p.unpadded_vocab) {
@@ -12197,7 +12208,7 @@ kernel void ops_logit_softcap_greedy(device float *logits [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float v = (lane < 8u) ? sm_v[lane] : -1e30f;
+        float v = (lane < 8u) ? sm_v[lane] : -INFINITY;
         uint id = (lane < 8u) ? sm_i[lane] : 0xFFFFFFFFu;
         for (uint off = 4u; off > 0u; off >>= 1) {
             float ov = simd_shuffle_down(v, off);
@@ -12472,8 +12483,8 @@ kernel void ops_affine4_batch_head(device const half *x_h [[buffer(0)]],
     threadgroup half4 *xt4 = reinterpret_cast<threadgroup half4 *>(x_tg);
     uint tile_start = tgid * 512u;
 
-    float bv0 = -1e30f, bv1 = -1e30f, bv2 = -1e30f, bv3 = -1e30f;
-    float bv4 = -1e30f, bv5 = -1e30f, bv6 = -1e30f, bv7 = -1e30f;
+    float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
+    float bv4 = -INFINITY, bv5 = -INFINITY, bv6 = -INFINITY, bv7 = -INFINITY;
     uint bi0 = 0xFFFFFFFFu, bi1 = 0xFFFFFFFFu, bi2 = 0xFFFFFFFFu, bi3 = 0xFFFFFFFFu;
     uint bi4 = 0xFFFFFFFFu, bi5 = 0xFFFFFFFFu, bi6 = 0xFFFFFFFFu, bi7 = 0xFFFFFFFFu;
 
@@ -12565,7 +12576,7 @@ kernel void ops_affine4_batch_head(device const half *x_h [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < n) {
-        float v = (lane < 8u) ? sm_v[sg][lane] : -1e30f;
+        float v = (lane < 8u) ? sm_v[sg][lane] : -INFINITY;
         uint id = (lane < 8u) ? sm_i[sg][lane] : 0xFFFFFFFFu;
         for (uint off = 4u; off > 0u; off >>= 1) {
             float ov = simd_shuffle_down(v, off);
@@ -12619,7 +12630,7 @@ static inline void ops_aff4_bh_u4nax_impl(device half *x_h,
     device const ushort4 *sc4 = reinterpret_cast<device const ushort4 *>(s_base);
     device const ushort4 *bi4 = reinterpret_cast<device const ushort4 *>(b_base);
 
-    float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float bv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     uint  bi[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
     uint tile_start = tgid * 512u;
     int c = int(tid);
@@ -12897,7 +12908,7 @@ kernel void ops_dspark_fold_argmax(device const half *base_logits [[buffer(0)]],
     threadgroup float sm_v[8];
     threadgroup uint sm_i[8];
     if (p.rank > 512u || (p.rank & 3u) != 0u) return;
-    if (tid < p.rank) lat_tg[tid] = half(latent[tid]);
+    for (uint i = tid; i < p.rank; i += 256u) lat_tg[i] = half(latent[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint r4 = p.rank >> 2;
@@ -12906,7 +12917,7 @@ kernel void ops_dspark_fold_argmax(device const half *base_logits [[buffer(0)]],
     device const half *bl = base_logits + ulong(p.step) * p.unpadded_vocab;
 
     uint tile_start = tgid * 512u;
-    float best_v = -1e30f;
+    float best_v = -INFINITY;
     uint best_i = 0xFFFFFFFFu;
     if (r4 <= 16u) {
         // 100% SIMD utilization for rank <= 64 (16 contiguous lanes/row = 64B coalesced reads, 2 rows/SIMD/iter!).
@@ -12963,7 +12974,7 @@ kernel void ops_dspark_fold_argmax(device const half *base_logits [[buffer(0)]],
     if (lane == 0u) { sm_v[sg] = best_v; sm_i[sg] = best_i; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float v = (lane < 8u) ? sm_v[lane] : -1e30f;
+        float v = (lane < 8u) ? sm_v[lane] : -INFINITY;
         uint id = (lane < 8u) ? sm_i[lane] : 0xFFFFFFFFu;
         for (uint off = 4u; off > 0u; off >>= 1) {
             float ov = simd_shuffle_down(v, off);
@@ -12987,7 +12998,7 @@ kernel void ops_argmax_reduce_to_tok(device const uint *win_ids [[buffer(0)]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sm_v[8];
     threadgroup uint sm_i[8];
-    float best_v = -1e30f;
+    float best_v = -INFINITY;
     uint best_i = 0xFFFFFFFFu;
     for (uint i = tid; i < p.n_tiles; i += 256u) {
         float v = win_vals[i];
@@ -13002,7 +13013,7 @@ kernel void ops_argmax_reduce_to_tok(device const uint *win_ids [[buffer(0)]],
     if (lane == 0u) { sm_v[sg] = best_v; sm_i[sg] = best_i; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float v = (lane < 8u) ? sm_v[lane] : -1e30f;
+        float v = (lane < 8u) ? sm_v[lane] : -INFINITY;
         uint id = (lane < 8u) ? sm_i[lane] : 0xFFFFFFFFu;
         for (uint off = 4u; off > 0u; off >>= 1) {
             float ov = simd_shuffle_down(v, off);

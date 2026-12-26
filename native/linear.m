@@ -213,6 +213,18 @@ static void report(char *error, size_t capacity, NSString *message) {
 }
 @end
 
+static inline void linear_drain_mtl4_repair(EmlxLinear *linear) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (linear && linear->mtl4) {
+        if (@available(macOS 26.0, *)) {
+            mtl4_drain_repair((EmlxMtl4State *)linear->mtl4);
+        }
+    }
+#else
+    (void)linear;
+#endif
+}
+
 static inline id<MTLCommandBuffer> sync_command_buffer(id<MTLCommandQueue> queue) {
     return [queue commandBufferWithUnretainedReferences] ?: [queue commandBuffer];
 }
@@ -1583,7 +1595,7 @@ static bool same_matrix(const Projection *a, const Projection *b) {
     // Compare fields, not struct padding or matrix contents. Equal bytes in
     // different allocations are not a shared checkpoint entry.
     return a->data == b->data && a->scales == b->scales && a->biases == b->biases &&
-        a->packed == b->packed && a->rows == b->rows &&
+        a->packed == b->packed && a->packed_offset == b->packed_offset && a->rows == b->rows &&
         x.cols == y.cols && x.bits == y.bits && x.group == y.group && x.format == y.format &&
         x.weight_stride == y.weight_stride && x.param_stride == y.param_stride &&
         x.silu_scale == y.silu_scale && x.quant_fmt == y.quant_fmt &&
@@ -1610,7 +1622,11 @@ static size_t group_inputs(const Projection *jobs, size_t jobCount, size_t index
     // The identical choice in preflight and submission guarantees progress
     // when a singleton fits but the widest possible group does not.
     Slice trial = {0};
-    while (inputs > 1 && !plan(jobs[index].layout, 1, inputs, 0, limit, &trial)) --inputs;
+    if (jobs[index].layout.quant_fmt != 0u) {
+        while (inputs > 1 && !plan_direct(&jobs[index], inputs, 0, limit, &trial)) --inputs;
+    } else {
+        while (inputs > 1 && !plan(jobs[index].layout, 1, inputs, 0, limit, &trial)) --inputs;
+    }
     return inputs;
 }
 
@@ -1633,8 +1649,19 @@ static bool submit_batches(EmlxLinear *linear, const Projection *jobs, size_t jo
                 Layout s = job->layout;
                 if (!first) inputs = group_inputs(jobs, jobCount, jobIndex, shared, limit);
                 Slice slice = {0};
-                size_t count = first == 0 && plan_direct(job, inputs, cursor, limit, &slice)
-                    ? job->rows : fitting_rows(s, job->rows - first, inputs, cursor, limit, &slice);
+                size_t count = 0;
+                if (s.quant_fmt != 0u) {
+                    if (first != 0 || !plan_direct(job, inputs, cursor, limit, &slice)) {
+                        if (cursor > 0) break;
+                        [encoder endEncoding];
+                        report(error, capacity, @"Quantized projection exceeds the 32 MiB staging or Metal buffer limit");
+                        return false;
+                    }
+                    count = job->rows;
+                } else {
+                    count = first == 0 && plan_direct(job, inputs, cursor, limit, &slice)
+                        ? job->rows : fitting_rows(s, job->rows - first, inputs, cursor, limit, &slice);
+                }
                 if (!count) break;
                 if (inputs == 1 && copyCount && jobIndex && jobs[jobIndex - 1].layout.silu_scale > 0) {
                     // A serial encoder orders these dispatches. If only the
@@ -1685,7 +1712,10 @@ static bool apply_group(void *handle, const Projection *jobs, size_t jobCount, b
         for (size_t i = 0; i < jobCount;) {
             size_t inputs = group_inputs(jobs, jobCount, i, shared, limit);
             Slice slice = {0};
-            if (!plan(jobs[i].layout, 1, inputs, 0, limit, &slice)) {
+            bool fits = (jobs[i].layout.quant_fmt != 0u)
+                ? plan_direct(&jobs[i], inputs, 0, limit, &slice)
+                : plan(jobs[i].layout, 1, inputs, 0, limit, &slice);
+            if (!fits) {
                 report(error, capacity, @"Linear input plus one row exceeds the 32 MiB staging or Metal buffer limit");
                 return false;
             }
@@ -1780,15 +1810,21 @@ uint64_t emlx_linear_waits(void *handle) {
 
 static id<MTLBuffer> pool_take(EmlxLinear *linear, size_t bytes) {
     if (linear && linear->priv_pool) {
+        id<MTLBuffer> recycled = nil;
         @synchronized(linear->priv_pool) {
             NSMutableArray<id<MTLBuffer>> *arr = linear->priv_pool->bufs;
             for (NSUInteger i = arr.count; i > 0; --i) {
                 id<MTLBuffer> b = arr[i - 1];
                 if (b.length == bytes) {
+                    recycled = b;
                     [arr removeObjectAtIndex:i - 1];
-                    return b;
+                    break;
                 }
             }
+        }
+        if (recycled) {
+            linear_drain_mtl4_repair(linear);
+            return recycled;
         }
     }
     return [linear->queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -1832,6 +1868,7 @@ void *emlx_clone_buffers(void *handle, void *const *bufs, size_t count) {
     @autoreleasepool {
         if (!handle || !bufs || count == 0) return NULL;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        linear_drain_mtl4_repair(linear);
         id<MTLDevice> dev = linear->queue.device;
         NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
@@ -1868,6 +1905,7 @@ bool emlx_restore_buffers(void *handle, void *snapshot, void *const *dst_bufs, s
     @autoreleasepool {
         if (!handle || !snapshot || !dst_bufs || count == 0) return false;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        linear_drain_mtl4_repair(linear);
         NSArray<id<MTLBuffer>> *copies = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
         if (copies.count != count) return false;
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
@@ -1907,6 +1945,7 @@ bool emlx_clone_buffers_raw(void *handle, void *const *src_bufs, void **dst_bufs
     @autoreleasepool {
         if (!handle || !src_bufs || !dst_bufs || count == 0) return false;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        linear_drain_mtl4_repair(linear);
         id<MTLDevice> dev = linear->queue.device;
         NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
@@ -1920,7 +1959,7 @@ bool emlx_clone_buffers_raw(void *handle, void *const *src_bufs, void **dst_bufs
             }
             id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
             MTLResourceOptions opts = (src.storageMode == MTLStorageModePrivate)
-                ? (MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked)
+                ? MTLResourceStorageModePrivate
                 : MTLResourceStorageModeShared;
             id<MTLBuffer> dst = [dev newBufferWithLength:src.length options:opts];
             if (!dst) {

@@ -328,8 +328,9 @@ impl ExpertCache {
             key == avoid_key
                 || key.strip_prefix(avoid_prefix).is_some_and(|rest| rest.starts_with('.'))
         };
+        let pinned = self.pinned_prefix.clone();
         let mut tried = Vec::new();
-        for pass in 0..3 {
+        for pass in 0..4 {
             loop {
                 let mut candidate: Option<usize> = None;
                 'scan: for seg in 0..2 {
@@ -341,6 +342,16 @@ impl ExpertCache {
                         let Some(sid) = entry.slab_id else { continue };
                         if bytes > self.slabs[sid].bytes || tried.contains(&sid) {
                             continue;
+                        }
+                        if pass < 3 {
+                            if let Some(pin) = pinned.as_deref() {
+                                let has_pinned = self.entries.iter().any(|e| {
+                                    e.as_ref().is_some_and(|e| e.slab_id == Some(sid) && e.key.starts_with(pin))
+                                });
+                                if has_pinned {
+                                    continue;
+                                }
+                            }
                         }
                         if pass == 0 {
                             let has_layer = self.entries.iter().any(|e| {
@@ -702,37 +713,46 @@ impl ExpertCache {
     // order. No read, wait or payload clone is needed for these hits.
     pub(crate) fn touch_selected(&mut self, names: &[String; 3], ids: &[u32]) -> Result<(), String> {
         let fast = names.each_ref().map(|name| self.ready_slots.get(name).map(|b| &**b));
-        let mut seen = [false; 256];
-        let mut slots = [[0; 3]; 256];
-        let mut count = 0;
+        let mut seen = [0u64; 8];
+        let mut slots = Vec::with_capacity(ids.len().min(64));
         if let [Some(p0), Some(p1), Some(p2)] = fast {
             for &id in ids {
                 let id = id as usize;
-                let used = seen.get_mut(id).ok_or("invalid resident expert ID")?;
-                if std::mem::replace(used, true) { continue; }
+                if id >= MAX_RESIDENT_EXPERTS { return Err("invalid resident expert ID".into()); }
+                let word = &mut seen[id >> 6];
+                let bit = 1u64 << (id & 63);
+                if (*word & bit) != 0 { continue; }
+                *word |= bit;
                 let (s0, s1, s2) = (p0[id], p1[id], p2[id]);
                 if s0 == u32::MAX || s1 == u32::MAX || s2 == u32::MAX {
                     return Err("missing resident expert plane".into());
                 }
-                slots[count] = [s0 as usize, s1 as usize, s2 as usize];
-                count += 1;
+                slots.push([s0 as usize, s1 as usize, s2 as usize]);
             }
         } else {
             let planes = names.each_ref().map(|name| self.index.get(name));
             for &id in ids {
                 let id = id as usize;
-                let used = seen.get_mut(id).ok_or("invalid resident expert ID")?;
-                if std::mem::replace(used, true) { continue; }
-                for (dest, plane) in slots[count].iter_mut().zip(planes) {
+                if id >= MAX_RESIDENT_EXPERTS { return Err("invalid resident expert ID".into()); }
+                let word = &mut seen[id >> 6];
+                let bit = 1u64 << (id & 63);
+                if (*word & bit) != 0 { continue; }
+                *word |= bit;
+                let mut triple = [0usize; 3];
+                for (dest, plane) in triple.iter_mut().zip(planes) {
                     *dest = *plane.and_then(|index| index.get(&id)).ok_or("missing resident expert plane")?;
                     if !matches!(self.entries[*dest].as_ref().unwrap().state, State::Ready(_)) {
                         return Err("unpublished resident expert plane".into());
                     }
                 }
-                count += 1;
+                slots.push(triple);
             }
         }
-        for &slot in slots[..count].as_flattened() { self.touch(slot); }
+        for [s0, s1, s2] in slots {
+            self.touch(s0);
+            self.touch(s1);
+            self.touch(s2);
+        }
         Ok(())
     }
 
@@ -1472,6 +1492,48 @@ mod tests {
             );
         }
         assert!(cache.slab_enabled());
+    }
+
+    #[test]
+    fn reclaim_slab_for_respects_pinned_prefix() {
+        let gpu = Linear::new().unwrap();
+        let file = input(&vec![5u8; 40 << 20]);
+        // Budget = 128 MiB -> slab_bytes = 64 MiB.
+        // Place pinned layer 0 (40 MiB) in slab 0 (oldest LRU!) and unpinned layer 1 (40 MiB) in slab 1.
+        let mut cache = ExpertCache::new(vec![file], 128 << 20).unwrap();
+        cache.preflight_slab(&gpu).unwrap();
+        let r40 = vec![(0, 0..(32 << 20)), (0, (32 << 20)..(36 << 20)), (0, (36 << 20)..(40 << 20))];
+        cache.schedule("layers.0.switch_mlp.w1", 0, r40.clone(), Some((&gpu, false))).unwrap();
+        let _ = cache.get("layers.0.switch_mlp.w1", 0).unwrap().unwrap();
+        cache.schedule("layers.1.switch_mlp.w1", 0, r40, Some((&gpu, false))).unwrap();
+        let _ = cache.get("layers.1.switch_mlp.w1", 0).unwrap().unwrap();
+        assert_eq!(cache.slabs.len(), 2);
+
+        cache.set_pinned_prefix(Some("layers.0.switch_mlp"));
+        // Even though slab 0 is the oldest LRU slab, it holds pinned layer 0 and MUST NOT be reclaimed!
+        let reclaimed = cache.reclaim_slab_for("layers.9.switch_mlp.w2", 32 << 20).unwrap();
+        assert!(reclaimed.is_some());
+        assert!(
+            cache.contains("layers.0.switch_mlp.w1", 0),
+            "reclaim_slab_for evicted pinned layers.0.switch_mlp.w1[0]"
+        );
+        assert!(
+            !cache.contains("layers.1.switch_mlp.w1", 0),
+            "reclaim_slab_for should have reclaimed unpinned slab 1"
+        );
+        cache.set_pinned_prefix(None);
+    }
+
+    #[test]
+    fn touch_selected_supports_up_to_max_resident_experts() {
+        let names = ["gate", "up", "down"].map(str::to_owned);
+        let mut cache = ExpertCache::new(vec![input(b"abcd")], 64).unwrap();
+        for name in &names {
+            cache.prefetch(name, 300, vec![(0, 0..1)]).unwrap();
+            cache.get(name, 300).unwrap().unwrap();
+        }
+        cache.touch_selected(&names, &[300, 300]).unwrap();
+        assert!(cache.touch_selected(&names, &[MAX_RESIDENT_EXPERTS as u32]).is_err());
     }
 
     #[test]

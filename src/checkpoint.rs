@@ -975,6 +975,11 @@ impl Checkpoint {
         };
         let scales = self.entry(&format!("{base}.scales"))?;
         let group = if fmt == QuantFormat::NvFp4 { 16 } else { 32 };
+        if cols == 0 || !cols.is_multiple_of(group) {
+            return Err(format!(
+                "invalid {mode} column width for {base}: cols={cols} is not a positive multiple of {group}"
+            ));
+        }
         let mut expected = t.shape.clone();
         *expected.last_mut().unwrap() = cols / group;
         if scales.shape != expected || scales.dtype != Dtype::U8 {
@@ -1073,7 +1078,51 @@ impl Checkpoint {
             return Ok(slice.len());
         }
         let bytes = row_bytes(m.data, m.rows, row);
-        if let Some(q) = m.affine {
+        if let Some(nq) = m.native_quant {
+            let s_bytes = row_bytes(nq.scales, m.rows, row);
+            dst.resize(start + m.width, 0.0);
+            let out = &mut dst[start..];
+            match nq.format {
+                QuantFormat::NvFp4 => {
+                    let groups = m.width / 16;
+                    for g in 0..groups {
+                        let s = crate::quant::fp8_e4m3_to_f32(s_bytes[g]) * nq.tensor_scale;
+                        let chunk = &bytes[g * 8..(g + 1) * 8];
+                        let gout = &mut out[g * 16..(g + 1) * 16];
+                        for (pair, &pk) in gout.chunks_exact_mut(2).zip(chunk) {
+                            pair[0] = crate::quant::fp4_e2m1_to_f32(pk & 0x0f) * s;
+                            pair[1] = crate::quant::fp4_e2m1_to_f32(pk >> 4) * s;
+                        }
+                    }
+                }
+                QuantFormat::MxFp4 => {
+                    let groups = m.width / 32;
+                    for g in 0..groups {
+                        let s = crate::quant::ue8m0_to_f32(s_bytes[g]);
+                        let chunk = &bytes[g * 16..(g + 1) * 16];
+                        let gout = &mut out[g * 32..(g + 1) * 32];
+                        for (pair, &pk) in gout.chunks_exact_mut(2).zip(chunk) {
+                            pair[0] = crate::quant::fp4_e2m1_to_f32(pk & 0x0f) * s;
+                            pair[1] = crate::quant::fp4_e2m1_to_f32(pk >> 4) * s;
+                        }
+                    }
+                }
+                QuantFormat::MxFp8 => {
+                    let groups = m.width / 32;
+                    for g in 0..groups {
+                        let s = crate::quant::ue8m0_to_f32(s_bytes[g]);
+                        let chunk = &bytes[g * 32..(g + 1) * 32];
+                        let gout = &mut out[g * 32..(g + 1) * 32];
+                        for (o, &b) in gout.iter_mut().zip(chunk) {
+                            *o = crate::quant::fp8_e4m3_to_f32(b) * s;
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!("unsupported native quant row format {:?} for {base}", other));
+                }
+            }
+        } else if let Some(q) = m.affine {
             if q.bits == 4 && q.group == 64 && q.dtype == Dtype::BF16 && m.width.is_multiple_of(64) {
                 let s_bytes = row_bytes(q.scales, m.rows, row);
                 let b_bytes = row_bytes(q.biases, m.rows, row);
@@ -1696,6 +1745,11 @@ impl Checkpoint {
         if n_experts > crate::experts::MAX_RESIDENT_EXPERTS {
             return Err(format!("expert count {n_experts} exceeds {}", crate::experts::MAX_RESIDENT_EXPERTS));
         }
+        for &id_u32 in unique_ids {
+            if (id_u32 as usize) >= n_experts {
+                return Err(format!("expert {id_u32} out of bounds ({n_experts})"));
+            }
+        }
         for attempt in 0..2 {
             let mut missing: Vec<(usize, usize)> = Vec::new();
             {
@@ -1776,6 +1830,11 @@ impl Checkpoint {
         };
         if !cache.borrow().slab_enabled() {
             return Err("expert cache slabs unavailable".into());
+        }
+        for &id_u32 in unique_ids {
+            if (id_u32 as usize) >= 256 {
+                return Err(format!("expert {id_u32} out of bounds (256)"));
+            }
         }
         // Pass 1: promote already-resident planes of this layer to the protected LRU tail
         // BEFORE scheduling missing planes so evictions from probationary head never evict
@@ -1932,6 +1991,14 @@ impl Checkpoint {
             let need = unique_ids.len().saturating_mul(2).saturating_mul(expected_bytes as usize);
             if need > ro.budget() {
                 return Ok(false);
+            }
+        }
+        for &id_u32 in unique_ids {
+            if (id_u32 as usize) >= crate::experts::MAX_RESIDENT_EXPERTS {
+                return Err(format!(
+                    "expert {id_u32} out of bounds ({})",
+                    crate::experts::MAX_RESIDENT_EXPERTS
+                ));
             }
         }
         for attempt in 0..2 {
@@ -2156,9 +2223,15 @@ impl Checkpoint {
         if cache.borrow().contains(base, index) { return Ok(()); }
         let w = self.entry(&format!("{base}.weight"))?;
         let s = self.entry(&format!("{base}.scales"))?;
+        if w.shape.len() != 3 || s.shape.len() != 3 || w.shape[0] == 0 || s.shape[0] != w.shape[0] {
+            return Err(format!("{base}: invalid stacked MXFP4 expert shape {:?} / {:?}", w.shape, s.shape));
+        }
         let n = w.shape[0];
         if index >= n {
             return Err(format!("{base}: expert {index} out of bounds ({n})"));
+        }
+        if !w.range.len().is_multiple_of(n) || !s.range.len().is_multiple_of(n) {
+            return Err(format!("{base}: MXFP4 expert tensor byte length not divisible by {n}"));
         }
         let w_per = w.range.len() / n;
         let s_per = s.range.len() / n;
@@ -2176,6 +2249,14 @@ impl Checkpoint {
         expected_bytes: u32,
     ) -> Result<bool, String> {
         let Some(cache) = &self.experts else { return Ok(false) };
+        for &id_u32 in unique_ids {
+            if (id_u32 as usize) >= crate::experts::MAX_RESIDENT_EXPERTS {
+                return Err(format!(
+                    "expert {id_u32} out of bounds ({})",
+                    crate::experts::MAX_RESIDENT_EXPERTS
+                ));
+            }
+        }
         {
             let ro = cache.borrow();
             if !ro.slab_enabled() { return Ok(false); }
@@ -2496,4 +2577,60 @@ impl Checkpoint {
 fn row_bytes(bytes: &[u8], rows: usize, row: usize) -> &[u8] {
     let stride = bytes.len() / rows;
     &bytes[row * stride..(row + 1) * stride]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_temp_ckpt(config: Value, header: Value, payload: &[u8]) -> (PathBuf, Checkpoint) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "emlx-ckpt-unit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let mut h = header.to_string();
+        while !h.len().is_multiple_of(8) {
+            h.push(' ');
+        }
+        let mut st = h.len().to_le_bytes().to_vec();
+        st.extend_from_slice(h.as_bytes());
+        st.extend_from_slice(payload);
+        std::fs::write(dir.join("model.safetensors"), st).unwrap();
+        // SAFETY: temporary shard is immutable for the lifetime of Checkpoint.
+        let mut ckpt = unsafe { Checkpoint::open(&dir) }.unwrap();
+        ckpt.set_expert_cache_bytes(64 << 20).unwrap();
+        (dir, ckpt)
+    }
+
+    #[test]
+    fn rejects_malformed_mxfp4_expert_and_out_of_range_expert_ids() {
+        let cfg = json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 1, "hidden_size": 64, "vocab_size": 4},
+            "quantization": {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+        });
+        // Malformed 2D weight/scales (not 3D stacked experts!) + out-of-range expert IDs.
+        let payload = vec![0u8; 136];
+        let header = json!({
+            "bad.weight": {"dtype": "U32", "shape": [4, 8], "data_offsets": [0, 128]},
+            "bad.scales": {"dtype": "U8", "shape": [4, 2], "data_offsets": [128, 136]}
+        });
+        let (dir, ckpt) = make_temp_ckpt(cfg, header, &payload);
+        assert!(ckpt.prefetch_mxfp4_expert("bad", 0).is_err());
+
+        let names3 = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let names2 = ["a".to_owned(), "b".to_owned()];
+        assert!(ckpt.ensure_experts_resident(&names3, &[256], &[], [256; 3]).is_err());
+        assert!(ckpt.ensure_experts_resident_vec(&names3, 16, &[16], &[], [256; 3]).is_err());
+        assert!(ckpt.ensure_experts_resident_2(&names2, &[crate::experts::MAX_RESIDENT_EXPERTS as u32], 256).is_err());
+        assert!(ckpt.ensure_mxfp4_experts_resident_2(&names2, &[crate::experts::MAX_RESIDENT_EXPERTS as u32], 256).is_err());
+        drop(ckpt);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

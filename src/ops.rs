@@ -3158,4 +3158,549 @@ mod tests {
             assert_eq!(max_c1_diff, 0.0, "fmt={fmt} count=1 vs count=16 not bit-exact: {max_c1_diff:.3e}");
         }
     }
+
+    #[test]
+    fn ops_attn_flash_bidir_count16_matches_cpu_oracle() {
+        let gpu = Linear::new().expect("Metal device");
+        let (nq, nk, hd, count) = (4usize, 2usize, 128usize, 20usize);
+        let q_all = det_vec(count * nq * hd, 301, 0.4);
+        let k_all = det_vec(count * nk * hd, 302, 0.4);
+        let v_all = det_vec(count * nk * hd, 303, 0.4);
+        let scale = (hd as f32).sqrt().recip();
+
+        // Full bidirectional CPU oracle: every query attends to ALL keys 0..count (including future keys!).
+        let mut ref_out = vec![0.0f32; count * nq * hd];
+        for t in 0..count {
+            for h in 0..nq {
+                let kh = h / (nq / nk);
+                let qv = &q_all[(t * nq + h) * hd..(t * nq + h + 1) * hd];
+                let mut scores = Vec::with_capacity(count);
+                let mut mx = f32::NEG_INFINITY;
+                for kp in 0..count {
+                    let kv = &k_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                    let s: f32 = qv.iter().zip(kv.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    mx = mx.max(s);
+                    scores.push(s);
+                }
+                let mut denom = 0.0f32;
+                let mut acc = vec![0.0f32; hd];
+                for (kp, &s) in scores.iter().enumerate() {
+                    let w = (s - mx).exp();
+                    denom += w;
+                    let vv = &v_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                    for d in 0..hd {
+                        acc[d] += w * vv[d];
+                    }
+                }
+                for d in 0..hd {
+                    ref_out[(t * nq + h) * hd + d] = acc[d] / denom;
+                }
+            }
+        }
+
+        let q_b = upload_f32(&gpu, &q_all);
+        let k_b = upload_f32(&gpu, &k_all);
+        let v_b = upload_f32(&gpu, &v_all);
+        let kc = OpsBuffer::new(&gpu, count * nk * hd * 2, false).unwrap();
+        let vc = OpsBuffer::new(&gpu, count * nk * hd * 2, false).unwrap();
+        let out_b = OpsBuffer::new(&gpu, count * nq * hd * 4, true).unwrap();
+
+        let p = OpsAttnParams {
+            count: count as u32,
+            base_pos: 0,
+            nq: nq as u32,
+            nk: nk as u32,
+            head_dim: hd as u32,
+            kv_cap: count as u32,
+            sliding: 0,
+            d_rel: 0,
+            rel_extent: 0,
+            has_sink: 2, // bit 1 = bidirectional attention (must NOT take causal NAX path)
+            has_gate: 0,
+            kv_int8: 0,
+            scale,
+            splits: 1,
+            k_clip_thresh: 0.0,
+            v_norm_eps: 0.0,
+        };
+        let mut tape = OpsTape::default();
+        tape.kv_write(k_b.as_buf(), v_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None, p);
+        tape.attn_flash(q_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None, None, None, None, None, out_b.as_buf(), None, None, p);
+        tape.execute(&gpu, &[]).unwrap();
+
+        let diff = max_abs_diff(out_b.as_slice::<f32>(ref_out.len()), &ref_out);
+        assert!(diff < 2e-3, "bidir attn_flash count>=16 diverged from CPU oracle: diff={diff}");
+    }
+
+    #[test]
+    fn ops_attn_split_batch_hd64_rel_extent_boundary_matches_cpu_oracle() {
+        let gpu = Linear::new().expect("Metal device");
+        // Prefix split 0 covers [0, 64), base_pos=124, count=8 -> max_qpos=131 >= 64+64=128 while min_qpos=124 < 128!
+        let (nq, nk, hd, d_rel, rel_extent) = (4usize, 2usize, 64usize, 16usize, 64usize);
+        let (base_pos, count) = (124usize, 8usize);
+        let total = base_pos + count;
+        let q_all = det_vec(count * nq * hd, 311, 0.3);
+        let k_all = det_vec(total * nk * hd, 312, 0.3);
+        let v_all = det_vec(total * nk * hd, 313, 0.3);
+        let rq_all = det_vec(count * nq * d_rel, 314, 0.8);
+        let rel_proj = det_vec(d_rel * rel_extent, 315, 0.8);
+        let scale = (hd as f32).sqrt().recip();
+
+        let mut ref_out = vec![0.0f32; count * nq * hd];
+        for t in 0..count {
+            let qpos = base_pos + t;
+            for h in 0..nq {
+                let kh = h / (nq / nk);
+                let qv = &q_all[(t * nq + h) * hd..(t * nq + h + 1) * hd];
+                let rqv = &rq_all[(t * nq + h) * d_rel..(t * nq + h + 1) * d_rel];
+                let mut scores = Vec::with_capacity(qpos + 1);
+                let mut mx = f32::NEG_INFINITY;
+                for kp in 0..=qpos {
+                    let kv = &k_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                    let mut s: f32 = qv.iter().zip(kv.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    let dist = qpos - kp;
+                    if dist < rel_extent {
+                        for r in 0..d_rel {
+                            s += rqv[r] * rel_proj[r * rel_extent + dist];
+                        }
+                    }
+                    mx = mx.max(s);
+                    scores.push(s);
+                }
+                let mut denom = 0.0f32;
+                let mut acc = vec![0.0f32; hd];
+                for (kp, &s) in scores.iter().enumerate() {
+                    let w = (s - mx).exp();
+                    denom += w;
+                    let vv = &v_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                    for d in 0..hd {
+                        acc[d] += w * vv[d];
+                    }
+                }
+                for d in 0..hd {
+                    ref_out[(t * nq + h) * hd + d] = acc[d] / denom;
+                }
+            }
+        }
+
+        let q_b = upload_f32(&gpu, &q_all);
+        let k_b = upload_f32(&gpu, &k_all);
+        let v_b = upload_f32(&gpu, &v_all);
+        let rq_b = upload_f32(&gpu, &rq_all);
+        let rp_b = upload_f32(&gpu, &rel_proj);
+        let kc = OpsBuffer::new(&gpu, total * nk * hd * 2, false).unwrap();
+        let vc = OpsBuffer::new(&gpu, total * nk * hd * 2, false).unwrap();
+        let part_ml = OpsBuffer::new(&gpu, count * nq * 16 * 8, false).unwrap();
+        let part_o = OpsBuffer::new(&gpu, count * nq * 16 * hd * 4, false).unwrap();
+        let out_b = OpsBuffer::new(&gpu, count * nq * hd * 4, true).unwrap();
+
+        let p_kv = OpsAttnParams {
+            count: total as u32, base_pos: 0, nq: nq as u32, nk: nk as u32,
+            head_dim: hd as u32, kv_cap: total as u32, sliding: 0,
+            d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+            has_sink: 0, has_gate: 0, kv_int8: 0, scale, splits: 1,
+            k_clip_thresh: 0.0, v_norm_eps: 0.0,
+        };
+        let p_attn = OpsAttnParams { count: count as u32, base_pos: base_pos as u32, ..p_kv };
+        let mut tape = OpsTape::default();
+        tape.kv_write(k_b.as_buf(), v_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None, p_kv);
+        tape.attn_flash(
+            q_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None,
+            Some(rq_b.as_buf()), Some(rp_b.as_buf()), None, None,
+            out_b.as_buf(), Some(part_ml.as_buf()), Some(part_o.as_buf()), p_attn,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+
+        let diff = max_abs_diff(out_b.as_slice::<f32>(ref_out.len()), &ref_out);
+        assert!(diff < 2e-3, "hd=64 split_batch rel_extent boundary mismatch: diff={diff}");
+    }
+
+    #[test]
+    fn ops_attn_split_nax_small_rel_extent_matches_cpu_oracle() {
+        let gpu = Linear::new().expect("Metal device");
+        // hd=128, d_rel=16, rel_extent=4 (< 16!), rel_t=true (has_sink=4) exercises section-2 tg_rp guard.
+        let (nq, nk, hd, d_rel, rel_extent) = (6usize, 2usize, 128usize, 16usize, 4usize);
+        let (base_pos, count) = (16usize, 8usize);
+        let total = base_pos + count;
+        let q_all = det_vec(count * nq * hd, 321, 0.3);
+        let k_all = det_vec(total * nk * hd, 322, 0.3);
+        let v_all = det_vec(total * nk * hd, 323, 0.3);
+        let rq_all = det_vec(count * nq * d_rel, 324, 0.7);
+        // rel_t layout: [rel_extent, d_rel] = 4 * 16 = 64 floats (tight buffer!)
+        let rel_proj_t = det_vec(rel_extent * d_rel, 325, 0.7);
+        let scale = (hd as f32).sqrt().recip();
+
+        let mut ref_out = vec![0.0f32; count * nq * hd];
+        for t in 0..count {
+            let qpos = base_pos + t;
+            for h in 0..nq {
+                let kh = h / (nq / nk);
+                let qv = &q_all[(t * nq + h) * hd..(t * nq + h + 1) * hd];
+                let rqv = &rq_all[(t * nq + h) * d_rel..(t * nq + h + 1) * d_rel];
+                let mut scores = Vec::with_capacity(qpos + 1);
+                let mut mx = f32::NEG_INFINITY;
+                for kp in 0..=qpos {
+                    let kv = &k_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                    let mut s: f32 = qv.iter().zip(kv.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    let dist = qpos - kp;
+                    if dist < rel_extent {
+                        for r in 0..d_rel {
+                            s += rqv[r] * rel_proj_t[dist * d_rel + r];
+                        }
+                    }
+                    mx = mx.max(s);
+                    scores.push(s);
+                }
+                let mut denom = 0.0f32;
+                let mut acc = vec![0.0f32; hd];
+                for (kp, &s) in scores.iter().enumerate() {
+                    let w = (s - mx).exp();
+                    denom += w;
+                    let vv = &v_all[(kp * nk + kh) * hd..(kp * nk + kh + 1) * hd];
+                    for d in 0..hd {
+                        acc[d] += w * vv[d];
+                    }
+                }
+                for d in 0..hd {
+                    ref_out[(t * nq + h) * hd + d] = acc[d] / denom;
+                }
+            }
+        }
+
+        let q_b = upload_f32(&gpu, &q_all);
+        let k_b = upload_f32(&gpu, &k_all);
+        let v_b = upload_f32(&gpu, &v_all);
+        let rq_b = upload_f32(&gpu, &rq_all);
+        let rp_b = upload_f32(&gpu, &rel_proj_t);
+        let kc = OpsBuffer::new(&gpu, total * nk * hd * 2, false).unwrap();
+        let vc = OpsBuffer::new(&gpu, total * nk * hd * 2, false).unwrap();
+        let part_ml = OpsBuffer::new(&gpu, count * nq * 16 * 8, false).unwrap();
+        let part_o = OpsBuffer::new(&gpu, count * nq * 16 * hd * 4, false).unwrap();
+        let out_b = OpsBuffer::new(&gpu, count * nq * hd * 4, true).unwrap();
+
+        let p_kv = OpsAttnParams {
+            count: total as u32, base_pos: 0, nq: nq as u32, nk: nk as u32,
+            head_dim: hd as u32, kv_cap: total as u32, sliding: 0,
+            d_rel: d_rel as u32, rel_extent: rel_extent as u32,
+            has_sink: 4, has_gate: 0, kv_int8: 0, scale, splits: 1,
+            k_clip_thresh: 0.0, v_norm_eps: 0.0,
+        };
+        let p_attn = OpsAttnParams { count: count as u32, base_pos: base_pos as u32, ..p_kv };
+        let mut tape = OpsTape::default();
+        tape.kv_write(k_b.as_buf(), v_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None, p_kv);
+        tape.attn_flash(
+            q_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None,
+            Some(rq_b.as_buf()), Some(rp_b.as_buf()), None, None,
+            out_b.as_buf(), Some(part_ml.as_buf()), Some(part_o.as_buf()), p_attn,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+
+        let diff = max_abs_diff(out_b.as_slice::<f32>(ref_out.len()), &ref_out);
+        assert!(diff < 2e-3, "split_nax small rel_extent (<16) mismatch: diff={diff}");
+    }
+
+    #[test]
+    fn ops_dspark_fold_argmax_rank_gt_256_matches_cpu_oracle() {
+        let gpu = Linear::new().expect("Metal device");
+        // rank = 384 (> 256, <= 512): threads 0..255 must loop to load lat_tg[256..384]!
+        let (rank, hidden, vocab) = (384usize, 16usize, 64usize);
+        let cols = 2 * rank + 2 * hidden;
+        let state_in = OpsBuffer::new(&gpu, rank * 4, true).unwrap();
+        let mut tok_seq = OpsBuffer::new(&gpu, 8, true).unwrap();
+        tok_seq.as_mut_slice::<u32>(2).copy_from_slice(&[0u32, 0u32]);
+        let markov_w1 = OpsBuffer::new(&gpu, vocab * rank * 2, true).unwrap();
+        let draft_h = OpsBuffer::new(&gpu, hidden * 4, true).unwrap();
+        let f_rnn = OpsBuffer::new(&gpu, hidden * 4, true).unwrap();
+        let rnn_w = OpsBuffer::new(&gpu, 3 * rank * cols * 2, true).unwrap();
+        // Zero weights + positive bias on o_raw[256..384] -> latent_out[0..256]=0, latent_out[256..384]=tanh(2.0)>0.96!
+        let mut rnn_b = vec![0.0f32; 3 * rank];
+        for r in 256..rank {
+            rnn_b[2 * rank + r] = 2.0;
+        }
+        let rnn_b_buf = upload_f32(&gpu, &rnn_b);
+        let state_out = OpsBuffer::new(&gpu, rank * 4, true).unwrap();
+        let latent_out = OpsBuffer::new(&gpu, rank * 4, true).unwrap();
+        let base_logits = OpsBuffer::new(&gpu, vocab * 2, true).unwrap();
+        let mut fold_w = OpsBuffer::new(&gpu, vocab * rank, true).unwrap();
+        {
+            let fw = fold_w.as_mut_slice::<i8>(vocab * rank);
+            fw.fill(0);
+            // Make ONLY token 42 have positive weights in indices 256..384!
+            for r in 256..rank {
+                fw[42 * rank + r] = 10;
+                fw[7 * rank + r] = -10;
+            }
+        }
+        let fold_scale = upload_f32(&gpu, &vec![0.1f32; vocab]);
+        let fold_bias = upload_f32(&gpu, &vec![0.0f32; vocab]);
+        let win_ids = OpsBuffer::new(&gpu, 4, true).unwrap();
+        let win_vals = OpsBuffer::new(&gpu, 4, true).unwrap();
+
+        let mut tape = OpsTape::default();
+        tape.dspark_step(
+            state_in.as_buf(), tok_seq.as_buf(), markov_w1.as_buf(), draft_h.as_buf(),
+            f_rnn.as_buf(), rnn_w.as_buf(), rnn_b_buf.as_buf(), state_out.as_buf(),
+            latent_out.as_buf(), base_logits.as_buf(), fold_w.as_buf(),
+            fold_scale.as_buf(), fold_bias.as_buf(), win_ids.as_buf(), win_vals.as_buf(),
+            0, rank, hidden, vocab, 0.0,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+        assert_eq!(tok_seq.as_slice::<u32>(2)[1], 42, "rank=384 (>256) latent upper half was not loaded into lat_tg");
+    }
+
+    #[test]
+    fn ops_logit_softcap_greedy_handles_very_negative_logits_and_partial_tile() {
+        let gpu = Linear::new().expect("Metal device");
+        let vocab = 300usize; // partial 512-element tile
+        let mut logits = vec![-2.0e30f32; vocab];
+        logits[299] = -1.5e30f32;
+        let lg_b = upload_f32(&gpu, &logits);
+        let win_ids = OpsBuffer::new(&gpu, 4, true).unwrap();
+        let win_vals = OpsBuffer::new(&gpu, 4, true).unwrap();
+
+        let mut tape = OpsTape::default();
+        tape.logit_softcap_greedy(lg_b.as_buf(), win_ids.as_buf(), win_vals.as_buf(), vocab, vocab, 0.0);
+        tape.execute(&gpu, &[]).unwrap();
+
+        assert_eq!(win_ids.as_slice::<u32>(1)[0], 299);
+        assert_eq!(win_vals.as_slice::<f32>(1)[0], -1.5e30f32);
+    }
+
+    #[test]
+    fn ops_attn_residual_large_count_and_deep_blocks_match_cpu_oracle() {
+        let gpu = Linear::new().expect("Metal device");
+        for &(count, n_blocks, has_partial, dim, nq) in &[
+            (24usize, 5usize, true, 64usize, 3usize),  // count > 16, S = 6 (> 5 so attn_residual_reg skipped!)
+            (4usize, 23usize, true, 64usize, 2usize),  // S = 24 (> 20!)
+        ] {
+            let s_total = n_blocks + usize::from(has_partial);
+            let blocks = det_vec(n_blocks * count * dim, 331 + s_total as u32, 0.5);
+            let partial = det_vec(count * dim, 332 + s_total as u32, 0.5);
+            let queries = det_vec(nq * dim, 333 + s_total as u32, 0.4);
+            let gammas: Vec<Vec<f32>> = (0..nq).map(|q| det_vec(dim, 340 + q as u32, 0.8)).collect();
+            let eps = 1e-6f32;
+            let norm_eps = 1e-5f32;
+
+            // CPU oracle: AttnResidual + per-query RMSNorm
+            let mut ref_outs = vec![vec![0.0f32; count * dim]; nq];
+            let scale = (dim as f32).sqrt().recip();
+            for t in 0..count {
+                let mut inv_s = vec![0.0f32; s_total];
+                for s in 0..s_total {
+                    let src = if s < n_blocks {
+                        &blocks[(s * count + t) * dim..(s * count + t + 1) * dim]
+                    } else {
+                        &partial[t * dim..(t + 1) * dim]
+                    };
+                    let sq: f32 = src.iter().map(|v| v * v).sum();
+                    inv_s[s] = (sq / dim as f32 + eps).sqrt().recip();
+                }
+                for q in 0..nq {
+                    let qv = &queries[q * dim..(q + 1) * dim];
+                    let mut logits = vec![0.0f32; s_total];
+                    let mut mx = f32::NEG_INFINITY;
+                    for s in 0..s_total {
+                        let src = if s < n_blocks {
+                            &blocks[(s * count + t) * dim..(s * count + t + 1) * dim]
+                        } else {
+                            &partial[t * dim..(t + 1) * dim]
+                        };
+                        let d: f32 = qv.iter().zip(src.iter()).map(|(a, b)| a * b).sum();
+                        logits[s] = d * inv_s[s] * scale;
+                        mx = mx.max(logits[s]);
+                    }
+                    let exps: Vec<f32> = logits.iter().map(|&v| (v - mx).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    let mut acc = vec![0.0f32; dim];
+                    for s in 0..s_total {
+                        let w = exps[s] / denom;
+                        let src = if s < n_blocks {
+                            &blocks[(s * count + t) * dim..(s * count + t + 1) * dim]
+                        } else {
+                            &partial[t * dim..(t + 1) * dim]
+                        };
+                        for d in 0..dim {
+                            acc[d] += w * src[d];
+                        }
+                    }
+                    let osq: f32 = acc.iter().map(|v| v * v).sum();
+                    let oinv = (osq / dim as f32 + norm_eps).sqrt().recip();
+                    for d in 0..dim {
+                        ref_outs[q][t * dim + d] = acc[d] * oinv * gammas[q][d];
+                    }
+                }
+            }
+
+            let blk_b = upload_f32(&gpu, &blocks);
+            let part_b = upload_f32(&gpu, &partial);
+            let q_b = upload_f32(&gpu, &queries);
+            let g_bufs: Vec<OpsBuffer> = gammas.iter().map(|g| upload_f32(&gpu, g)).collect();
+            let o_bufs: Vec<OpsBuffer> = (0..nq).map(|_| OpsBuffer::new(&gpu, count * dim * 4, true).unwrap()).collect();
+            let o_refs: Vec<OpsBuf> = o_bufs.iter().map(OpsBuffer::as_buf).collect();
+            let g_refs: Vec<OpsBuf> = g_bufs.iter().map(OpsBuffer::as_buf).collect();
+
+            let mut tape = OpsTape::default();
+            tape.attn_residual_norm(
+                blk_b.as_buf(), Some(part_b.as_buf()), q_b.as_buf(),
+                &o_refs, Some(&g_refs), count, dim, n_blocks, false, false, eps, norm_eps,
+            );
+            tape.execute(&gpu, &[]).unwrap();
+
+            for q in 0..nq {
+                let diff = max_abs_diff(o_bufs[q].as_slice::<f32>(count * dim), &ref_outs[q]);
+                assert!(diff < 2e-5, "attn_residual_norm count={count} S={s_total} q={q} diff={diff}");
+            }
+        }
+    }
+
+    #[test]
+    fn ops_execute_error_recovers_cleanly_on_metal4() {
+        let gpu = Linear::new().expect("Metal device");
+        // 1) Force an early error inside emlx_ops_execute (CopyBuf with NULL buffer).
+        let mut bad_tape = OpsTape::default();
+        bad_tape.copy_buf(OpsBuf::NULL, OpsBuf::NULL, 64);
+        assert!(bad_tape.execute(&gpu, &[]).is_err());
+
+        // 2) Force OpsAttnResidual invalid S=0 and S=65 rejection, verifying clean error + recovery.
+        let dummy = OpsBuffer::new(&gpu, 256, true).unwrap();
+        let mut bad_ar0 = OpsTape::default();
+        bad_ar0.attn_residual(dummy.as_buf(), None, dummy.as_buf(), dummy.as_buf(), 1, 64, 0, 1, false, false, 1e-6);
+        assert!(bad_ar0.execute(&gpu, &[]).is_err());
+
+        let mut bad_ar65 = OpsTape::default();
+        bad_ar65.attn_residual(dummy.as_buf(), Some(dummy.as_buf()), dummy.as_buf(), dummy.as_buf(), 1, 64, 64, 1, false, false, 1e-6);
+        assert!(bad_ar65.execute(&gpu, &[]).is_err());
+
+        // 3) Force OpsProjectMulti fallback with fused RMSNorm (count=20 > 16 disables fused decode path).
+        let x20 = OpsBuffer::new(&gpu, 20 * 64 * 4, true).unwrap();
+        let y20 = OpsBuffer::new(&gpu, 20 * 64 * 4, true).unwrap();
+        let g64 = OpsBuffer::new(&gpu, 64 * 4, true).unwrap();
+        let xh = OpsBuffer::new(&gpu, 20 * 64 * 2, false).unwrap();
+        let xs = OpsBuffer::new(&gpu, 20 * 4, false).unwrap();
+        let dummy_proj: NativeProjection = unsafe { std::mem::zeroed() };
+        let mut bad_pm = OpsTape::default();
+        bad_pm.project_multi_fused(
+            &[(dummy_proj, x20.as_buf(), Some(g64.as_buf()), None, y20.as_buf())],
+            xh.as_buf(), xs.as_buf(), 20, 1e-6, None,
+        );
+        assert!(bad_pm.execute(&gpu, &[]).is_err());
+
+        // 4) Immediately execute a valid tape on the SAME Linear handle: MTL4 command buffer
+        //    must have been cleanly ended on every prior error exit!
+        let a = upload_f32(&gpu, &[1.0, 2.0, 3.0, 4.0]);
+        let b = upload_f32(&gpu, &[10.0, 20.0, 30.0, 40.0]);
+        let mut good_tape = OpsTape::default();
+        good_tape.add_resid(a.as_buf(), b.as_buf(), 4);
+        good_tape.execute(&gpu, &[]).unwrap();
+        assert_eq!(a.as_slice::<f32>(4), &[11.0, 22.0, 33.0, 44.0]);
+
+        // 5) Private buffer clone + zero + copy roundtrip exercises clone_buffers_raw (tracked) & zero_many.
+        let priv_src = OpsBuffer::new(&gpu, 16, false).unwrap();
+        let priv_dst = OpsBuffer::new(&gpu, 16, false).unwrap();
+        let out_sh = OpsBuffer::new(&gpu, 16, true).unwrap();
+        let mut t2 = OpsTape::default();
+        t2.copy_buf(a.as_buf(), priv_src.as_buf(), 16);
+        t2.execute(&gpu, &[]).unwrap();
+        let cloned = gpu.clone_buffers_raw(&[priv_src.raw()]).unwrap();
+        let cloned_buf = OpsBuf::from_raw(cloned[0], 0);
+        let mut t3 = OpsTape::default();
+        t3.copy_buf(cloned_buf, out_sh.as_buf(), 16);
+        t3.execute(&gpu, &[]).unwrap();
+        assert_eq!(out_sh.as_slice::<f32>(4), &[11.0, 22.0, 33.0, 44.0]);
+        OpsBuffer::zero_many(&gpu, &[&priv_src, &priv_dst]);
+        let mut t4 = OpsTape::default();
+        t4.copy_buf(priv_src.as_buf(), out_sh.as_buf(), 16);
+        t4.execute(&gpu, &[]).unwrap();
+        assert_eq!(out_sh.as_slice::<f32>(4), &[0.0, 0.0, 0.0, 0.0]);
+        // Release cloned raw Metal buffer handle.
+        unsafe { emlx_ops_buf_release(cloned[0]); }
+    }
+
+    #[test]
+    fn ops_attn_flash_tree_above_78k_context_uses_split_batch_within_128_splits() {
+        let gpu = Linear::new().expect("Metal device");
+        // base_pos = 80_000 (> 78_848 where old 1024-key schedule hit det_splits = 130 > 128!).
+        let (nq, nk, hd, base_pos, count) = (2usize, 1usize, 64usize, 80_000usize, 4usize);
+        let total = base_pos + count;
+        let scale = (hd as f32).sqrt().recip();
+
+        let kc = OpsBuffer::new(&gpu, total * nk * hd * 2, false).unwrap();
+        let vc = OpsBuffer::new(&gpu, total * nk * hd * 2, false).unwrap();
+        kc.zero(&gpu);
+        vc.zero(&gpu);
+
+        // Tree with root=0, branch A: 1 (child of 0), branch B: 2 (child of 0), 3 (child of 2).
+        // Nodes 1 and 2 are siblings at depth 1 (ancestors: 1->{0,1}, 2->{0,2}, 3->{0,2,3}).
+        let mut tm = OpsTreeMeta {
+            tree_mode: 1,
+            depths: [0; 16],
+            parents: [0; 16],
+            anc_mask: [0; 16],
+        };
+        tm.depths[0] = 0; tm.parents[0] = 0; tm.anc_mask[0] = 0b0001;
+        tm.depths[1] = 1; tm.parents[1] = 0; tm.anc_mask[1] = 0b0011;
+        tm.depths[2] = 1; tm.parents[2] = 0; tm.anc_mask[2] = 0b0101;
+        tm.depths[3] = 2; tm.parents[3] = 2; tm.anc_mask[3] = 0b1101;
+        let mut tm_b = OpsBuffer::new(&gpu, std::mem::size_of::<OpsTreeMeta>(), true).unwrap();
+        tm_b.as_mut_slice::<OpsTreeMeta>(1)[0] = tm;
+
+        // Put distinct strong signals on tree nodes 0..3 so exp(score) >> 80_000 zero prefix keys.
+        let mut q_host = vec![0.0f32; count * nq * hd];
+        let mut k_new = vec![0.0f32; count * nk * hd];
+        let mut v_new = vec![0.0f32; count * nk * hd];
+        for t in 0..count {
+            for h in 0..nq {
+                q_host[(t * nq + h) * hd + 0] = 16.0; // score = 16*16/8 = 32 -> exp(32) >> 80_000
+            }
+            k_new[t * hd + 0] = if t == 1 { 16.0 } else { 0.5 };
+            v_new[t * hd + 0] = (t + 1) as f32 * 10.0;
+        }
+        let q_b = upload_f32(&gpu, &q_host);
+        let k_b = upload_f32(&gpu, &k_new);
+        let v_b = upload_f32(&gpu, &v_new);
+        let part_ml = OpsBuffer::new(&gpu, count * nq * 128 * 8, false).unwrap();
+        let part_o = OpsBuffer::new(&gpu, count * nq * 128 * hd * 4, false).unwrap();
+        let out_b = OpsBuffer::new(&gpu, count * nq * hd * 4, true).unwrap();
+
+        let p = OpsAttnParams {
+            count: count as u32,
+            base_pos: base_pos as u32,
+            nq: nq as u32,
+            nk: nk as u32,
+            head_dim: hd as u32,
+            kv_cap: total as u32,
+            sliding: 0,
+            d_rel: 0,
+            rel_extent: 0,
+            has_sink: 0,
+            has_gate: 0,
+            kv_int8: 0,
+            scale,
+            splits: 1,
+            k_clip_thresh: 0.0,
+            v_norm_eps: 0.0,
+        };
+        let mut tape = OpsTape::default();
+        tape.kv_write(k_b.as_buf(), v_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None, p);
+        tape.attn_flash_tree(
+            q_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None, None, None, None, None,
+            out_b.as_buf(), Some(part_ml.as_buf()), Some(part_o.as_buf()), Some(tm_b.as_buf()), p,
+        );
+        tape.execute(&gpu, &[]).unwrap();
+
+        // Node 1 has strong K[1]=8.0 (V[1]=20.0); sibling node 2 MUST NOT attend to node 1!
+        let got = out_b.as_slice::<f32>(count * nq * hd);
+        let node1_v0 = got[(1 * nq) * hd];
+        let node2_v0 = got[(2 * nq) * hd];
+        assert!(node1_v0 > 5.0, "node 1 should attend to its own strong key, got {node1_v0}");
+        assert!(node2_v0 < 1.0, "sibling node 2 must not attend to node 1 (tree mask broken above 78K!), got {node2_v0}");
+
+        // Omitting part_ml in tree mode must return an error instead of silently ignoring tree_meta.
+        let mut err_tape = OpsTape::default();
+        err_tape.attn_flash_tree(
+            q_b.as_buf(), kc.as_buf(), vc.as_buf(), None, None, None, None, None, None,
+            out_b.as_buf(), None, None, Some(tm_b.as_buf()), p,
+        );
+        assert!(err_tape.execute(&gpu, &[]).is_err());
+    }
 }

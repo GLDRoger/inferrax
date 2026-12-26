@@ -1317,3 +1317,64 @@ fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
         waits_after - waits_before
     );
 }
+
+#[test]
+fn native_quant_safetensors_row_lookup_and_invalid_width_validation() {
+    use inferrax::quant::{QuantFormat, QuantMatrix};
+
+    let (rows, cols) = (4usize, 64usize);
+    let weights: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 17) % 19) as f32 - 9.0) * 0.125)
+        .collect();
+
+    for (mode, fmt, w_dtype, w_cols, s_cols) in [
+        ("nvfp4", QuantFormat::NvFp4, "U8", cols / 2, cols / 16),
+        ("mxfp4", QuantFormat::MxFp4, "U32", cols / 8, cols / 32),
+        ("mxfp8", QuantFormat::MxFp8, "U8", cols, cols / 32),
+    ] {
+        let qm = QuantMatrix::from_f32(fmt, rows, cols, &weights).unwrap();
+        let f = Fixture::new();
+        f.json("config.json", json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 1, "hidden_size": cols, "vocab_size": rows},
+            "quantization": {"mode": mode}
+        }));
+        let mut payload = Vec::new();
+        let layout = qm.layout();
+        let qbytes = qm.as_bytes();
+        let w_end = layout.data_bytes;
+        payload.extend_from_slice(&qbytes[..w_end]);
+        let s_start = payload.len();
+        payload.extend_from_slice(&qbytes[layout.scales_offset..layout.scales_offset + layout.scales_bytes]);
+        let s_end = payload.len();
+        let mut hdr = serde_json::Map::new();
+        hdr.insert("emb.weight".into(), json!({"dtype": w_dtype, "shape": [rows, w_cols], "data_offsets": [0, w_end]}));
+        hdr.insert("emb.scales".into(), json!({"dtype": "U8", "shape": [rows, s_cols], "data_offsets": [s_start, s_end]}));
+        if fmt == QuantFormat::NvFp4 {
+            let ts_start = payload.len();
+            payload.extend_from_slice(&qm.tensor_scale().to_le_bytes());
+            hdr.insert("emb.weight_scale_2".into(), json!({"dtype": "F32", "shape": [1], "data_offsets": [ts_start, payload.len()]}));
+        }
+        f.shard("model.safetensors", Value::Object(hdr), &payload);
+        let ckpt = f.open().unwrap();
+        let expected = qm.dequantize_f32();
+        for r in 0..rows {
+            let got = ckpt.row("emb", r).unwrap();
+            assert_eq!(got, &expected[r * cols..(r + 1) * cols], "native quant {mode} row {r} mismatch");
+        }
+    }
+
+    // Non-multiple column width (cols=16 for mxfp8 group=32) must be rejected cleanly.
+    let f = Fixture::new();
+    f.json("config.json", json!({
+        "model_type": "qwen4_moe",
+        "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 1, "hidden_size": 16, "vocab_size": 2},
+        "quantization": {"mode": "mxfp8"}
+    }));
+    f.shard("model.safetensors", json!({
+        "bad.weight": {"dtype": "U8", "shape": [2, 16], "data_offsets": [0, 32]},
+        "bad.scales": {"dtype": "U8", "shape": [2, 0], "data_offsets": [32, 32]}
+    }), &vec![0u8; 32]);
+    let ckpt = f.open().unwrap();
+    assert!(ckpt.row("bad", 0).is_err());
+}
