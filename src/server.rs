@@ -1681,20 +1681,47 @@ fn find_xml_tool_call_end(buf: &str) -> Option<usize> {
     let trimmed = buf.trim_start();
     let lead = buf.len() - trimmed.len();
     if trimmed.starts_with("<function=") {
-        let mut search_from = lead;
-        while let Some(rel) = buf[search_from..].find("</function>") {
-            let after_fn = search_from + rel + "</function>".len();
-            let ws = buf[after_fn..].len() - buf[after_fn..].trim_start().len();
-            if buf[after_fn + ws..].starts_with("</tool_call>") {
-                return Some(after_fn + ws);
+        let mut i = lead;
+        let mut in_param = false;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if in_param {
+                let pe = rest.find("</parameter>")?;
+                i += pe + "</parameter>".len();
+                in_param = false;
+            } else {
+                let next_close = rest.find("</tool_call>");
+                let next_param = rest.find("<parameter=");
+                match (next_close, next_param) {
+                    (Some(c), None) => return Some(i + c),
+                    (Some(c), Some(p)) if c < p => return Some(i + c),
+                    (_, Some(p)) => {
+                        let after_open = i + p + "<parameter=".len();
+                        let after_rest = &buf[after_open..];
+                        let next_gt = after_rest.find('>');
+                        let close_in_tag = after_rest.find("</tool_call>");
+                        match (next_gt, close_in_tag) {
+                            (Some(gt), Some(c)) if c < gt => return Some(after_open + c),
+                            (Some(gt), _) => {
+                                i = after_open + gt + 1;
+                                in_param = true;
+                            }
+                            (None, Some(c)) => return Some(after_open + c),
+                            (None, None) => return None,
+                        }
+                    }
+                    (None, None) => return None,
+                }
             }
-            search_from = after_fn;
         }
         None
     } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        let end = find_balanced_json_end(trimmed)?;
-        let after_json = lead + end;
-        buf[after_json..].find("</tool_call>").map(|p| after_json + p)
+        if let Some(end) = find_balanced_json_end(trimmed) {
+            let after_json = lead + end;
+            buf[after_json..].find("</tool_call>").map(|p| after_json + p)
+        } else {
+            find_unquoted_tag(trimmed, "</tool_call>").map(|p| lead + p)
+        }
     } else {
         buf.find("</tool_call>")
     }
@@ -8287,6 +8314,61 @@ mod tests {
         assert_eq!(tc2[0].name, "edit");
         let a2: Value = serde_json::from_str(&tc2[0].arguments_json).unwrap();
         assert_eq!(a2["code"], "let tag = \"</tool_call>\";");
+
+        // 2b. Embedded `</tool_call>` inside a JSON string argument does not split prematurely,
+        //     while malformed JSON inside `<tool_call>` recovers immediately on unquoted `</tool_call>`
+        //     without waiting for EOF.
+        let mut p2b = StreamParser::new("jsok".into(), Vec::new(), None, true);
+        let mut out2b = Vec::new();
+        p2b.pending_text
+            .push_str("<tool_call>{\"name\":\"edit\",\"arguments\":{\"code\":\"</tool_call>");
+        assert!(!p2b.drain(false, &mut out2b));
+        assert!(out2b.is_empty(), "quoted </tool_call> must not close JSON tool call early");
+        p2b.pending_text.push_str("\"}}</tool_call>Streamed");
+        assert!(!p2b.drain(false, &mut out2b));
+        let mut t2b = String::new();
+        let mut x2b = String::new();
+        let mut tc2b = Vec::new();
+        collect_chunks(&out2b, &mut t2b, &mut x2b, &mut tc2b);
+        assert_eq!(tc2b.len(), 1);
+        assert_eq!(tc2b[0].name, "edit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&tc2b[0].arguments_json).unwrap()["code"],
+            "</tool_call>"
+        );
+        assert_eq!(x2b, "Streamed", "text after JSON tool call must stream before EOF");
+
+        let mut p2c = StreamParser::new("jsbad".into(), Vec::new(), None, true);
+        let mut out2c = Vec::new();
+        p2c.pending_text
+            .push_str("<tool_call>{\"name\":\"f\",\"args\":{123</tool_call>Normal text");
+        assert!(!p2c.drain(false, &mut out2c));
+        let mut t2c = String::new();
+        let mut x2c = String::new();
+        let mut tc2c = Vec::new();
+        collect_chunks(&out2c, &mut t2c, &mut x2c, &mut tc2c);
+        assert!(tc2c.is_empty(), "malformed JSON must fall back to text");
+        assert!(
+            x2c.ends_with("Normal text"),
+            "malformed JSON inside <tool_call> must recover and stream immediately without EOF: {x2c:?}"
+        );
+
+        // 2c. Malformed XML missing `</function>` before `</tool_call>` recovers immediately
+        //     outside open `<parameter=...>` tags without waiting for EOF.
+        let mut p2d = StreamParser::new("xmlbad".into(), Vec::new(), None, true);
+        let mut out2d = Vec::new();
+        p2d.pending_text
+            .push_str("<tool_call><function=f><parameter=x>1</parameter></tool_call>Normal text");
+        assert!(!p2d.drain(false, &mut out2d));
+        let mut t2d = String::new();
+        let mut x2d = String::new();
+        let mut tc2d = Vec::new();
+        collect_chunks(&out2d, &mut t2d, &mut x2d, &mut tc2d);
+        assert!(tc2d.is_empty(), "malformed XML missing </function> must fall back to text");
+        assert!(
+            x2d.ends_with("Normal text"),
+            "malformed XML missing </function> must recover and stream immediately without EOF: {x2d:?}"
+        );
 
         // 3. Mistral Format B rejects malformed JSON and empty names; JSON null args normalize to `{}`.
         let mut p3 = StreamParser::new("mbad".into(), Vec::new(), None, true);
