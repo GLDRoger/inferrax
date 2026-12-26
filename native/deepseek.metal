@@ -613,7 +613,12 @@ kernel void ds_kv_norm_rope_write(constant DsKvWriteShape &s [[buffer(0)]],
 
     if (s.kv_mode == 0u) {
         auto dst = reinterpret_cast<device float *>(kv_cache) + ulong(dst_slot) * hd;
-        for (uint i = tid; i < hd; i += 256u) dst[i] = tmp[i];
+        if (s.pad0 == 1u) {
+            // Round-trip through FP16 so batched prefill/verify `s_kv` matches sequential FP16 `win_kv` bit-for-bit!
+            for (uint i = tid; i < hd; i += 256u) dst[i] = float(half(tmp[i]));
+        } else {
+            for (uint i = tid; i < hd; i += 256u) dst[i] = tmp[i];
+        }
     } else if (s.kv_mode == 1u) {
         auto dst = reinterpret_cast<device half *>(kv_cache) + ulong(dst_slot) * hd;
         for (uint i = tid; i < hd; i += 256u) dst[i] = half(tmp[i]);
@@ -780,6 +785,19 @@ kernel void ds_idx_score(constant DsIdxShape &s [[buffer(0)]],
     if (*stop) return;
     uint tok = group.y;
     if (tok >= s.count) return;
+    uint d4_cnt = s.idx_dim >> 2;
+    device const float *wt = w_all + ulong(tok) * s.idx_heads;
+    float w_scale = rsqrt(float(s.idx_dim)) * rsqrt(float(s.idx_heads));
+    // Hoist TG weight cache + barrier BEFORE any per-simdgroup early return so
+    // non-multiple-of-4 clen or divergent cand_mask lanes never diverge on barrier
+    // or read uninitialized tg_w!
+    threadgroup float tg_w[64];
+    bool use_fast = (d4_cnt == 32u && s.idx_heads <= 64u);
+    if (use_fast) {
+        uint tid = sg * 32u + lane;
+        if (tid < s.idx_heads) tg_w[tid] = wt[tid] * w_scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     uint j = group.x * 4u + sg;
     if (j >= s.score_stride) return;
     uint clen = (s.base_pos + tok + 1u) / s.ratio;
@@ -791,16 +809,9 @@ kernel void ds_idx_score(constant DsIdxShape &s [[buffer(0)]],
         if (lane == 0u) scores[ulong(tok) * s.score_stride + j] = -INFINITY;
         return;
     }
-    uint d4_cnt = s.idx_dim >> 2;
-    device const float *wt = w_all + ulong(tok) * s.idx_heads;
-    float w_scale = rsqrt(float(s.idx_dim)) * rsqrt(float(s.idx_heads));
     float total = 0.0f;
-    if (d4_cnt == 32u) {
-        // Fast path for idx_dim == 128: 1 float4 per lane in registers + TG-cached scaled weights!
-        threadgroup float tg_w[64];
-        uint tid = sg * 32u + lane;
-        if (tid < s.idx_heads) tg_w[tid] = wt[tid] * w_scale;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (use_fast) {
+        // Fast path for idx_dim == 128, idx_heads <= 64: 1 float4/lane + TG-cached scaled weights!
         float4 k4 = ds_read_kv_f4(idx_k, idx_k_scales, j, lane, s.idx_dim, s.kv_mode);
         auto q4 = reinterpret_cast<device const float4 *>(q_all + ulong(tok) * s.idx_heads * s.idx_dim);
         uint h = 0u;

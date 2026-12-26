@@ -956,10 +956,10 @@ bool emlx_ds_v41_forward(
                     [enc setBuffer:st->s_ctrl offset:stop_off atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
-                    // Stage post-norm + post-RoPE KV in-place in s_kv (FP32) so sparse_attn reads
-                    // prior win_kv_buf + new s_kv with zero ring-buffer overwrites for ANY count!
+                    // Stage post-norm + post-RoPE KV in-place in s_kv (FP32, with FP16 round-trip
+                    // when kv_mode == 1 so verify/prefill match sequential FP16 step bit-for-bit!)
                     DsKvWriteShape kws = {hd, m->rope_dim, count, base_pos, 1u, 0u, 0u, L->kv_norm_off,
-                                          0u, 0u, 0u, 0u, m->norm_eps};
+                                          0u, 0u, (m->kv_mode == 1u ? 1u : 0u), 0u, m->norm_eps};
                     [enc setComputePipelineState:st->p.kv_norm_rope_write];
                     [enc setBytes:&kws length:sizeof(kws) atIndex:0];
                     [enc setBuffer:st->s_kv offset:0 atIndex:1];
@@ -2365,6 +2365,11 @@ bool emlx_ds_v3_forward(
 
         uint32_t dim = m->dim, nh = m->n_heads, qk_dim = m->qk_nope + m->qk_rope;
         uint32_t max_inter = m->dense_inter > m->moe_inter ? m->dense_inter : m->moe_inter;
+        for (uint32_t li = 0u; li < m->n_layers; ++li) {
+            if (layers[li].has_shared_expert && layers[li].sh_w1.rows > max_inter) {
+                max_inter = (uint32_t)layers[li].sh_w1.rows;
+            }
+        }
         uint32_t n_greedy_tiles = (m->vocab + 511u) / 512u;
         size_t ctrl_bytes = ((size_t)m->n_layers + 4u) * sizeof(uint32_t);
 

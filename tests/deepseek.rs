@@ -901,67 +901,76 @@ fn deepseek_v41_mtp_dspark_speculation_and_rollback_parity() {
     let dir = fresh_dir("v41_mtp");
     build_synthetic_v41(&dir, true);
 
-    let mut c = unsafe { Checkpoint::open(&dir) }.expect("open v41 mtp");
-    c.set_shared_cache_bytes(256 << 20);
-    c.set_kv_cache(KvCacheMode::Fp32);
-    assert!(c.has_deepseek_v41_mtp(), "checkpoint must advertise native V4.1 MTP");
-    assert_eq!(c.default_mtp_lookahead(), 5);
-
     let prompt: Vec<u32> = vec![4, 11, 19, 27, 35, 42, 7, 15, 23];
 
-    // 1. Reference ordinary sequential greedy decoding for 16 tokens
-    let mut ref_dec = c.decoder_with_max_model_len(Some(128)).expect("ref dec");
-    let mut ref_seq = Vec::new();
-    let mut cur = ref_dec.greedy(&prompt).expect("ref prefill");
-    ref_seq.push(cur);
-    for _ in 0..15 {
-        cur = ref_dec.greedy(&[cur]).expect("ref step");
+    for kv_mode in [KvCacheMode::Fp32, KvCacheMode::Fp16] {
+        let mut c = unsafe { Checkpoint::open(&dir) }.expect("open v41 mtp");
+        c.set_shared_cache_bytes(256 << 20);
+        c.set_kv_cache(kv_mode);
+        assert!(c.has_deepseek_v41_mtp(), "checkpoint must advertise native V4.1 MTP");
+        assert_eq!(c.default_mtp_lookahead(), 5);
+
+        // 1. Reference ordinary sequential greedy decoding for 16 tokens
+        let mut ref_dec = c.decoder_with_max_model_len(Some(128)).expect("ref dec");
+        let mut ref_seq = Vec::new();
+        let mut cur = ref_dec.greedy(&prompt).expect("ref prefill");
         ref_seq.push(cur);
-    }
-
-    // 2. Speculative MTP decoding (natural drafts + forced 0-accept + partial-accept + full-accept!)
-    let mut mtp_dec = c.decoder_with_max_model_len(Some(128)).expect("mtp dec");
-    assert!(mtp_dec.has_builtin_mtp());
-    mtp_dec.enable_mtp().expect("enable mtp");
-
-    let mut mtp_seq = Vec::new();
-    let mut anchor = mtp_dec.greedy(&prompt).expect("mtp prefill");
-    mtp_seq.push(anchor);
-    let mut round = 0usize;
-    while mtp_seq.len() < ref_seq.len() {
-        let mut drafts = mtp_dec.propose_mtp(anchor, 5).expect("propose_mtp");
-        assert_eq!(drafts.len(), 5, "DSpark block_size=5 must propose 5 draft tokens");
-        // Explicitly exercise all 3 rollback regimes across rounds!
-        let pos_idx = mtp_seq.len();
-        if round == 0 {
-            // Force 0-accept rollback!
-            drafts[0] = (ref_seq[pos_idx] + 1) % 64;
-        } else if round == 1 && pos_idx + 2 < ref_seq.len() {
-            // Force partial-accept (2 accepted, 3 rejected) rollback!
-            drafts[0] = ref_seq[pos_idx];
-            drafts[1] = ref_seq[pos_idx + 1];
-            drafts[2] = (ref_seq[pos_idx + 2] + 1) % 64;
-        } else if round == 2 && pos_idx + 5 <= ref_seq.len() {
-            // Force full 5-accept (bonus token, zero rollback)!
-            for i in 0..5 {
-                drafts[i] = ref_seq[pos_idx + i];
-            }
+        for _ in 0..15 {
+            cur = ref_dec.greedy(&[cur]).expect("ref step");
+            ref_seq.push(cur);
         }
-        let emitted = mtp_dec.verify_greedy(anchor, &drafts).expect("verify_greedy");
-        assert!(!emitted.is_empty() && emitted.len() <= 6);
-        for &tok in &emitted {
-            if mtp_seq.len() < ref_seq.len() {
-                mtp_seq.push(tok);
-            }
-        }
-        anchor = *emitted.last().unwrap();
-        round += 1;
-    }
 
-    assert_eq!(
-        mtp_seq, ref_seq,
-        "DeepSeek-V4.1 MTP speculative decode must be 100% bit-exact with sequential greedy!"
-    );
+        // 2. Speculative MTP decoding (natural drafts + forced 0-accept + partial-accept + full-accept!)
+        let mut mtp_dec = c.decoder_with_max_model_len(Some(128)).expect("mtp dec");
+        assert!(mtp_dec.has_builtin_mtp());
+        mtp_dec.enable_mtp().expect("enable mtp");
+
+        let mut mtp_seq = Vec::new();
+        let mut anchor = mtp_dec.greedy(&prompt).expect("mtp prefill");
+        mtp_seq.push(anchor);
+        let mut round = 0usize;
+        while mtp_seq.len() < ref_seq.len() {
+            let mut drafts = mtp_dec.propose_mtp(anchor, 5).expect("propose_mtp");
+            assert_eq!(drafts.len(), 5, "DSpark block_size=5 must propose 5 draft tokens");
+            // Explicitly exercise all 3 rollback regimes across rounds!
+            let pos_idx = mtp_seq.len();
+            if round == 0 {
+                // Force 0-accept rollback!
+                drafts[0] = (ref_seq[pos_idx] + 1) % 64;
+            } else if round == 1 && pos_idx + 2 < ref_seq.len() {
+                // Force partial-accept (2 accepted, 3 rejected) rollback!
+                drafts[0] = ref_seq[pos_idx];
+                drafts[1] = ref_seq[pos_idx + 1];
+                drafts[2] = (ref_seq[pos_idx + 2] + 1) % 64;
+            } else if round == 2 && pos_idx + 5 <= ref_seq.len() {
+                // Force full 5-accept (bonus token, zero rollback)!
+                for i in 0..5 {
+                    drafts[i] = ref_seq[pos_idx + i];
+                }
+            }
+            let emitted = mtp_dec.verify_greedy(anchor, &drafts).expect("verify_greedy");
+            assert!(!emitted.is_empty() && emitted.len() <= 6);
+            for &tok in &emitted {
+                if mtp_seq.len() < ref_seq.len() {
+                    mtp_seq.push(tok);
+                }
+            }
+            anchor = *emitted.last().unwrap();
+            round += 1;
+        }
+
+        assert_eq!(
+            mtp_seq, ref_seq,
+            "DeepSeek-V4.1 MTP speculative decode must be 100% bit-exact with sequential greedy ({kv_mode:?})!"
+        );
+
+        // Verify window clamping: synthetic window_size == 6 -> 6+ drafts (7+ total tokens) must be rejected!
+        let oversized_drafts = vec![1u32; 6];
+        assert!(
+            mtp_dec.verify_greedy(anchor, &oversized_drafts).is_err(),
+            "verify_greedy must reject verify spans exceeding sliding window_size"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1263,4 +1272,75 @@ fn deepseek_v41_nax_attention_and_indexer_oracle_parity() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_idx_score_non_mult4_and_cand_block_step_parity() {
+    // Directly exercises `ds_idx_score` fast path (`idx_dim = 128`) at `count = 1`
+    // across non-multiple-of-4 `clen` values (`clen = 5, 6, 7, 9, 10, 11`) AND
+    // `cand_block_size = 2` (so `cand_mask` flips inside a 4-key simdgroup!) where
+    // a divergent threadgroup_barrier would hang or read uninitialized `tg_w`!
+    let dir = fresh_dir("v41_idx_non_mult4");
+    build_synthetic_v41_full(&dir, false, 128, 64, 4, 64, 16, 128);
+    // 11 tokens: ratio=1 layers (L4 candidate source + L5 uses_candidates with cand_block_size=2)
+    // hit clen = 5, 6, 7, 8, 9, 10, 11 (all > idx_topk=4 and > cand_topk_blocks*cand_block_size=4)!
+    let tokens: Vec<u32> = (0..11).map(|i| (i * 9 + 1) % 64).collect();
+
+    let c_ref = unsafe { Checkpoint::open(&dir) }.expect("open idx ref");
+    let mut cpu_by_len = Vec::new();
+    for len in [5usize, 6, 7, 9, 10, 11] {
+        cpu_by_len.push((len, oracle::forward_v41_cpu(&c_ref, &tokens[..len]).expect("cpu oracle")));
+    }
+
+    for kv_mode in [KvCacheMode::Fp32, KvCacheMode::Fp16] {
+        let mut c = unsafe { Checkpoint::open(&dir) }.expect("open idx gpu");
+        c.set_shared_cache_bytes(256 << 20);
+        c.set_kv_cache(kv_mode);
+
+        let mut dec = c.decoder_with_max_model_len(Some(128)).expect("idx step dec");
+        let mut check_idx = 0usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let logits = dec.step(tok).expect("idx step");
+            let len = i + 1;
+            if check_idx < cpu_by_len.len() && cpu_by_len[check_idx].0 == len {
+                let cpu_l = &cpu_by_len[check_idx].1;
+                let max_err = logits
+                    .iter()
+                    .zip(cpu_l)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let tol = if kv_mode == KvCacheMode::Fp32 { 5e-3 } else { 1.5e-2 };
+                assert!(
+                    max_err < tol,
+                    "ds_idx_score count=1 idx_dim=128 clen={len} ({kv_mode:?}): max_err={max_err} >= {tol}"
+                );
+                assert_eq!(
+                    greedy_token(&logits).unwrap(),
+                    greedy_token(cpu_l).unwrap(),
+                    "ds_idx_score count=1 clen={len} greedy mismatch ({kv_mode:?})"
+                );
+                check_idx += 1;
+            }
+        }
+    }
+
+    // Also verify DeepSeekV41Config::parse rejects fixed-Metal-bound violations cleanly!
+    let bad_dir = fresh_dir("v41_bad_bounds");
+    build_synthetic_v41(&bad_dir, false);
+    let mut cfg_val: Value =
+        serde_json::from_str(&fs::read_to_string(bad_dir.join("config.json")).unwrap()).unwrap();
+    if let Some(tc) = cfg_val.get_mut("text_config").and_then(Value::as_object_mut) {
+        tc.insert("n_routed_experts".into(), json!(513));
+    } else {
+        cfg_val["n_routed_experts"] = json!(513);
+    }
+    fs::write(bad_dir.join("config.json"), serde_json::to_string(&cfg_val).unwrap()).unwrap();
+    let bad_c = unsafe { Checkpoint::open(&bad_dir) }.expect("open bad bounds");
+    assert!(
+        bad_c.decoder_with_max_model_len(Some(128)).is_err(),
+        "DeepSeekV41Config::parse must reject n_routed_experts > 512"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&bad_dir);
 }

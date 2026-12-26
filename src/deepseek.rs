@@ -797,7 +797,12 @@ impl EngramTableReader {
             let bits = (w_shape[1] * 32) / head_dim.max(1);
             let s_off = s_off_sz as u64;
             let b_off = b_off_sz as u64;
-            let fmt = if bits == 4 && group == 32 && s_dtype == Dtype::BF16 {
+            let fmt = if bits == 4
+                && group == 32
+                && s_dtype == Dtype::BF16
+                && w_stride <= 256
+                && p_stride <= 64
+            {
                 EngramTableFormat::Affine4G32Bf16 {
                     w_off,
                     w_stride,
@@ -1481,8 +1486,53 @@ impl DeepSeekV41Config {
 
         let head_dim = u("head_dim", 512);
         let rope_dim = u("qk_rope_head_dim", u("rope_head_dim", 64));
+        let n_heads = u("num_attention_heads", u("n_heads", 64));
+        let o_groups = u("o_groups", 8);
+        let hc_mult = u("hc_mult", 4);
+        let window_size = u("sliding_window", u("window_size", 128));
+        let n_routed_experts = u("n_routed_experts", 384);
+        let top_k = u("num_experts_per_tok", u("n_activated_experts", 6));
+        let dspark_block_size = u("dspark_block_size", 5);
+        let dspark_markov_rank = u("dspark_markov_rank", 256);
+        let dspark_n_routed_experts = u("dspark_n_routed_experts", 128);
+        let dspark_top_k = u("dspark_num_experts_per_tok", u("dspark_n_activated_experts", 3));
+
         if head_dim == 0 || head_dim > 512 || rope_dim > head_dim || rope_dim % 2 != 0 {
             return Err(format!("invalid DeepSeek-V4.1 head_dim={head_dim} rope_dim={rope_dim}"));
+        }
+        if n_heads == 0 || o_groups == 0 || o_groups > 16 || n_heads % o_groups != 0 {
+            return Err(format!("invalid DeepSeek-V4.1 n_heads={n_heads} o_groups={o_groups} (max 16)"));
+        }
+        if hc_mult == 0 || hc_mult > 8 {
+            return Err(format!("invalid DeepSeek-V4.1 hc_mult={hc_mult} (supported 1..=8)"));
+        }
+        if window_size == 0 {
+            return Err("invalid DeepSeek-V4.1 window_size=0".into());
+        }
+        if n_routed_experts == 0 || n_routed_experts > 512 || top_k == 0 || top_k > 16 || top_k > n_routed_experts {
+            return Err(format!(
+                "invalid DeepSeek-V4.1 MoE n_routed_experts={n_routed_experts} (max 512) top_k={top_k} (max 16)"
+            ));
+        }
+        if n_mtp_layers > 0 {
+            if dspark_block_size == 0 {
+                return Err("invalid DeepSeek-V4.1 dspark_block_size=0".into());
+            }
+            if dspark_markov_rank == 0 || dspark_markov_rank > 512 {
+                return Err(format!(
+                    "invalid DeepSeek-V4.1 dspark_markov_rank={dspark_markov_rank} (supported 1..=512)"
+                ));
+            }
+            if dspark_n_routed_experts == 0
+                || dspark_n_routed_experts > 512
+                || dspark_top_k == 0
+                || dspark_top_k > 16
+                || dspark_top_k > dspark_n_routed_experts
+            {
+                return Err(format!(
+                    "invalid DeepSeek-V4.1 MTP MoE experts={dspark_n_routed_experts} (max 512) top_k={dspark_top_k} (max 16)"
+                ));
+            }
         }
 
         Ok(Self {
@@ -1491,18 +1541,18 @@ impl DeepSeekV41Config {
             dim: u("hidden_size", u("dim", 5120)),
             moe_inter_dim: u("moe_intermediate_size", u("moe_inter_dim", 2304)),
             n_layers,
-            n_heads: u("num_attention_heads", u("n_heads", 64)),
+            n_heads,
             head_dim,
             rope_dim,
             q_lora_rank: u("q_lora_rank", 1280),
             o_lora_rank: u("o_lora_rank", 1024),
-            o_groups: u("o_groups", 8),
-            hc_mult: u("hc_mult", 4),
+            o_groups,
+            hc_mult,
             hc_sinkhorn_iters: u("hc_sinkhorn_iters", 20),
             hc_eps: f("hc_eps", 1e-6) as f32,
             norm_eps: f("rms_norm_eps", f("norm_eps", 1e-20)) as f32,
             swiglu_limit: f("swiglu_limit", 10.0) as f32,
-            window_size: u("sliding_window", u("window_size", 128)),
+            window_size,
             compress_ratios,
             kv_source_layers,
             index_source_layers,
@@ -1518,8 +1568,8 @@ impl DeepSeekV41Config {
             rope_factor,
             beta_fast,
             beta_slow,
-            n_routed_experts: u("n_routed_experts", 384),
-            top_k: u("num_experts_per_tok", u("n_activated_experts", 6)),
+            n_routed_experts,
+            top_k,
             n_shared_experts: u("n_shared_experts", 1),
             route_scale: f("routed_scaling_factor", f("route_scale", 1.5)) as f32,
             score_func,
@@ -1532,12 +1582,12 @@ impl DeepSeekV41Config {
             engram_pad_id: u("engram_pad_token_id", u("engram_pad_id", 2)),
             engram_compressed_vocab_size: u("engram_compressed_vocab_size", 0),
             n_mtp_layers,
-            dspark_block_size: u("dspark_block_size", 5),
+            dspark_block_size,
             dspark_noise_token_id: u("dspark_noise_token_id", 128799) as u32,
             dspark_target_layer_ids,
-            dspark_markov_rank: u("dspark_markov_rank", 256),
-            dspark_n_routed_experts: u("dspark_n_routed_experts", 128),
-            dspark_top_k: u("dspark_num_experts_per_tok", u("dspark_n_activated_experts", 3)),
+            dspark_markov_rank,
+            dspark_n_routed_experts,
+            dspark_top_k,
             max_position_embeddings: u("max_position_embeddings", 1_048_576),
         })
     }
@@ -1638,6 +1688,33 @@ impl DeepSeekV3Config {
             .map(score_func_code)
             .unwrap_or(1); // V3 defaults to sigmoid
 
+        let kv_rank = u("kv_lora_rank", 512);
+        let n_routed_experts = u("n_routed_experts", 256);
+        let top_k = u("num_experts_per_tok", 8);
+        let n_group = u("n_group", 8);
+        let topk_group = u("topk_group", 4);
+        if kv_rank == 0 || kv_rank > 512 {
+            return Err(format!("invalid DeepSeek-V3 kv_lora_rank={kv_rank} (supported 1..=512)"));
+        }
+        if qk_rope % 2 != 0 {
+            return Err(format!("invalid DeepSeek-V3 qk_rope_head_dim={qk_rope} (must be even)"));
+        }
+        if n_routed_experts > 512 {
+            return Err(format!("invalid DeepSeek-V3 n_routed_experts={n_routed_experts} (max 512)"));
+        }
+        if n_routed_experts > 0 {
+            if top_k == 0 || top_k > 16 || top_k > n_routed_experts {
+                return Err(format!(
+                    "invalid DeepSeek-V3 top_k={top_k} (max 16, n_routed_experts={n_routed_experts})"
+                ));
+            }
+            if n_group == 0 || n_group > 64 || n_routed_experts % n_group != 0 {
+                return Err(format!(
+                    "invalid DeepSeek-V3 n_group={n_group} (supported 1..=64, must divide {n_routed_experts})"
+                ));
+            }
+        }
+
         Ok(Self {
             prefix,
             head_name,
@@ -1651,13 +1728,13 @@ impl DeepSeekV3Config {
             qk_nope,
             qk_rope,
             v_dim: u("v_head_dim", 128),
-            kv_rank: u("kv_lora_rank", 512),
+            kv_rank,
             q_lora_rank: u("q_lora_rank", 0),
-            n_routed_experts: u("n_routed_experts", 256),
-            top_k: u("num_experts_per_tok", 8),
+            n_routed_experts,
+            top_k,
             n_shared_experts: u("n_shared_experts", 1),
-            n_group: u("n_group", 8),
-            topk_group: u("topk_group", 4),
+            n_group,
+            topk_group,
             route_scale: f("routed_scaling_factor", 2.5) as f32,
             score_func,
             norm_topk_prob: t.get("norm_topk_prob").and_then(Value::as_bool).unwrap_or(true),
@@ -2037,17 +2114,59 @@ struct GpuDeepSeekV41 {
 }
 
 const V41_MAX_VERIFY: usize = 8;
-/// Adaptive prefill chunk size: when a streaming `ExpertCache` holds >= 8 GiB
-/// (i.e. >= 1 full layer of 384 routed experts = 5.94 GiB), amortize SSD expert
-/// reads across 2048 tokens per chunk (~15x fewer SSD sweeps on 4K–32K prompts,
-/// while keeping scratch <= 1.8 GiB and total peak RAM <= 41 GiB / 0 B swap!).
-fn v41_prefill_chunk(exp_budget: usize) -> usize {
-    if exp_budget >= (8 << 30) {
+/// RAII guard pinning the active layer's expert key prefix in `ExpertCache` so
+/// neither probationary SLRU eviction nor slab reclamation can ever evict the
+/// current layer's hit or newly-loaded experts during bulk load or GPU-I/O overlap.
+struct ExpertPinGuard<'a>(&'a Checkpoint);
+
+impl<'a> ExpertPinGuard<'a> {
+    fn new(c: &'a Checkpoint, prefix: &str) -> Self {
+        c.set_expert_pin(Some(prefix));
+        Self(c)
+    }
+}
+
+impl Drop for ExpertPinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_expert_pin(None);
+    }
+}
+
+fn layer_pin_prefix(name0: &str) -> String {
+    match name0.rsplit_once('.') {
+        Some((prefix, _)) => format!("{prefix}."),
+        None => name0.to_owned(),
+    }
+}
+
+/// Adaptive prefill chunk size:
+/// - Whenever one full layer of routed experts fits comfortably inside `exp_budget`
+///   with >= 25% eviction headroom (`full_layer_bytes * 4 <= exp_budget * 3`, e.g.
+///   `>= 8g` on the real 355 GiB model where 1 layer = 5.54 GiB), amortize SSD reads
+///   across 2048 tokens/chunk (protected against self-eviction by `ExpertPinGuard`).
+/// - On tight streaming budgets (`exp_budget < 1.33 * full_layer_bytes`), bound the
+///   chunk so worst-case `count * top_k` experts always fit inside 70% of `exp_budget`.
+fn v41_prefill_chunk(
+    exp_budget: usize,
+    full_layer_bytes: usize,
+    per_exp_bytes: usize,
+    top_k: usize,
+) -> usize {
+    if exp_budget == 0 || full_layer_bytes == 0 || per_exp_bytes == 0 {
+        return V41_PREFILL_CHUNK;
+    }
+    if exp_budget < (1 << 30) {
+        if full_layer_bytes.saturating_mul(4) <= exp_budget.saturating_mul(3) {
+            return V41_PREFILL_CHUNK;
+        }
+        let max_exps = (exp_budget / 2) / per_exp_bytes.max(1);
+        return (max_exps / top_k.max(1)).clamp(1, V41_PREFILL_CHUNK);
+    }
+    if full_layer_bytes.saturating_mul(4) <= exp_budget.saturating_mul(3) {
         2048
-    } else if exp_budget >= (2 << 30) {
-        512
     } else {
-        V41_PREFILL_CHUNK
+        let max_exps = (exp_budget.saturating_mul(7) / 10) / per_exp_bytes.max(1);
+        (max_exps / top_k.max(1)).clamp(1, 512)
     }
 }
 
@@ -2951,9 +3070,18 @@ impl GpuDeepSeekV41 {
                     .map(|&b| b as usize)
                     .sum();
                 let active_bytes = uniq.len().saturating_mul(per_exp_bytes);
+                // Pin active layer's expert key prefix BEFORE prefetch & ensure_loaded so
+                // probationary eviction & slab reclamation NEVER evict this layer's hit or
+                // newly-loaded experts (fixes tight-cap bulk load + GPU-CPU slab race!).
+                let pin_prefix = layer_pin_prefix(&layers[miss_l].experts.names[0]);
+                let _pin_guard = ExpertPinGuard::new(c, &pin_prefix);
+
+                // Require >= 2/3 unpinned slab headroom when overlapping GPU reads of hit
+                // experts with CPU SSD prefetch + slab allocation so reclaim_slab_for passes
+                // 0..2 always find unpinned slabs from other layers and never touch pinned hits.
                 let can_overlap = layers[miss_l].experts.use_slabs
                     && exp_budget >= (64 << 20)
-                    && active_bytes.saturating_mul(2) <= exp_budget;
+                    && active_bytes.saturating_mul(3) <= exp_budget;
 
                 let tio = if prof { Some(std::time::Instant::now()) } else { None };
                 let mut used_overlap = false;
@@ -2990,6 +3118,7 @@ impl GpuDeepSeekV41 {
                     }
                     return Err(e);
                 }
+                drop(_pin_guard);
                 if let Some(tio) = tio {
                     io_ns += tio.elapsed().as_nanos();
                     miss_layers += 1;
@@ -3061,7 +3190,18 @@ impl GpuDeepSeekV41 {
         let mut last_logits = Vec::new();
         let mut last_greedy = None;
 
-        let prefill_chunk = v41_prefill_chunk(c.expert_cache_budget());
+        let per_exp_bytes: usize = self
+            .layers
+            .first()
+            .map(|l| l.experts.expected_bytes.iter().map(|&b| b as usize).sum())
+            .unwrap_or(0);
+        let full_layer_bytes = per_exp_bytes.saturating_mul(self.cfg.n_routed_experts);
+        let prefill_chunk = v41_prefill_chunk(
+            c.expert_cache_budget(),
+            full_layer_bytes,
+            per_exp_bytes,
+            self.cfg.top_k,
+        );
         for chunk in tokens.chunks(prefill_chunk) {
             let chunk_end = pos + chunk.len();
             let is_last = chunk_end == start_pos + total;
@@ -3121,7 +3261,12 @@ impl GpuDeepSeekV41 {
         let mut start_layer = 0usize;
         let mut resume_moe = false;
 
-        let draft_steps = max_drafts.min(block) as u32;
+        let max_verify = self.cfg.window_size.min(V41_MAX_VERIFY);
+        let draft_cap = max_drafts.min(block).min(max_verify.saturating_sub(1));
+        if draft_cap == 0 {
+            return Ok(Vec::new());
+        }
+        let draft_steps = draft_cap as u32;
         loop {
             let mut all_mtp_res = true;
             {
@@ -3172,15 +3317,18 @@ impl GpuDeepSeekV41 {
             let miss_l = (stop_layer - 1) as usize;
             let slice = &moe_ids[miss_l * block * top_k..(miss_l + 1) * block * top_k];
             let (uniq, hot) = unique_and_hot_experts(slice, self.cfg.dspark_n_routed_experts);
+            let pin_prefix = layer_pin_prefix(&self.mtp.as_ref().unwrap().layers[miss_l].experts.names[0]);
+            let _pin_guard = ExpertPinGuard::new(c, &pin_prefix);
             self.mtp.as_mut().unwrap().layers[miss_l]
                 .experts
                 .ensure_loaded(c, &uniq, &hot)?;
+            drop(_pin_guard);
             start_layer = miss_l;
             resume_moe = true;
         }
 
         let _ = (dim, hc);
-        out_drafts.truncate(max_drafts.min(block));
+        out_drafts.truncate(draft_cap);
         Ok(out_drafts)
     }
 
@@ -3190,8 +3338,13 @@ impl GpuDeepSeekV41 {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<(Vec<u32>, usize), String> {
-        if tokens.is_empty() || tokens.len() > V41_MAX_VERIFY {
-            return Err(format!("DeepSeek-V4.1 verify window {} exceeds max {V41_MAX_VERIFY}", tokens.len()));
+        let max_verify = self.cfg.window_size.min(V41_MAX_VERIFY);
+        if tokens.is_empty() || tokens.len() > max_verify {
+            return Err(format!(
+                "DeepSeek-V4.1 verify window {} exceeds max {max_verify} (window_size={}, V41_MAX_VERIFY={V41_MAX_VERIFY})",
+                tokens.len(),
+                self.cfg.window_size
+            ));
         }
         let mtp_on = self.mtp.as_ref().is_some_and(|m| m.active);
         let (_, target_ids, main_hid) = self.run_span(
@@ -3738,6 +3891,8 @@ impl GpuDeepSeekV3 {
                 let slice = &self.moe_ids_host[miss_l * count * top_k..(miss_l + 1) * count * top_k];
                 let (uniq, hot) = unique_and_hot_experts(slice, self.cfg.n_routed_experts);
                 if let Some(ref mut exp) = self.layers[miss_l].experts {
+                    let pin_prefix = layer_pin_prefix(&exp.names[0]);
+                    let _pin_guard = ExpertPinGuard::new(c, &pin_prefix);
                     exp.ensure_loaded(c, &uniq, &hot)?;
                 }
                 start_layer = miss_l;
