@@ -13012,3 +13012,272 @@ kernel void ops_argmax_reduce_to_tok(device const uint *win_ids [[buffer(0)]],
         if (lane == 0u) tok_seq[p.step + 1u] = id;
     }
 }
+
+// ============================================================================
+// Generic Dense & Stacked-MoE BF16 LoRA Primitives (Unmerged Runtime Adapters)
+// ============================================================================
+
+inline float ops_lora_tg_sum(float acc, threadgroup float *sm, uint lane, uint sg, uint tg_x) {
+    acc = simd_sum(acc);
+    if (tg_x <= 32u) return acc;
+    if (lane == 0u) sm[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint nsgs = tg_x >> 5;
+    float tot = (sg == 0u) ? simd_sum((lane < nsgs) ? sm[lane] : 0.0f) : 0.0f;
+    return tot;
+}
+
+struct OpsLoraParams {
+    uint count;
+    uint in_dim;
+    uint out_dim;
+    uint rank;
+    float scale;
+    uint pad0;
+};
+
+// Stage 1: tmp[tok, r] = dot(x[tok, :], bf16(A[r, :]))
+// Grid: (rank, count, 1), TG: 32 / 64 / 128.
+kernel void ops_lora_a(device const float *x [[buffer(0)]],
+                       device const ushort *a_bf16 [[buffer(1)]],
+                       device float *tmp [[buffer(2)]],
+                       constant OpsLoraParams &p [[buffer(3)]],
+                       uint2 tgid [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint2 tg_dims [[threads_per_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint r = tgid.x;
+    uint tok = tgid.y;
+    if (r >= p.rank || tok >= p.count) return;
+    threadgroup float sm[8];
+    device const float *xr = x + ulong(tok) * p.in_dim;
+    device const ushort *ar = a_bf16 + ulong(r) * p.in_dim;
+    float acc = 0.0f;
+    if ((p.in_dim & 3u) == 0u) {
+        uint n4 = p.in_dim >> 2;
+        device const float4 *x4 = reinterpret_cast<device const float4 *>(xr);
+        device const uint2 *a4 = reinterpret_cast<device const uint2 *>(ar);
+        for (uint i = tid; i < n4; i += tg_dims.x) {
+            acc += dot(x4[i], float4(as_type<bfloat4>(a4[i])));
+        }
+    } else {
+        for (uint i = tid; i < p.in_dim; i += tg_dims.x) {
+            acc = fma(xr[i], unpack_bf16_1(ar[i]), acc);
+        }
+    }
+    float sum = ops_lora_tg_sum(acc, sm, lane, sg, tg_dims.x);
+    if (tid == 0u) tmp[ulong(tok) * p.rank + r] = sum;
+}
+
+// Stage 2: y[tok, o] += scale * dot(tmp[tok, :], bf16(B[o, :]))
+// Grid: ((out_dim + 3) / 4, count, 1), TG: 128 (4 SIMDs, 1 output row/SIMD).
+kernel void ops_lora_b_add(device const float *tmp [[buffer(0)]],
+                           device const ushort *b_bf16 [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant OpsLoraParams &p [[buffer(3)]],
+                           uint2 tgid [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    uint o = tgid.x * 4u + sg;
+    uint tok = tgid.y;
+    if (o >= p.out_dim || tok >= p.count) return;
+    device const float *tr = tmp + ulong(tok) * p.rank;
+    device const ushort *br = b_bf16 + ulong(o) * p.rank;
+    float acc = 0.0f;
+    for (uint r = lane; r < p.rank; r += 32u) {
+        acc = fma(tr[r], unpack_bf16_1(br[r]), acc);
+    }
+    float delta = simd_sum(acc) * p.scale;
+    if (lane == 0u) {
+        y[ulong(tok) * p.out_dim + o] += delta;
+    }
+}
+
+struct OpsMoeLoraAParams {
+    uint count;
+    uint top_k;
+    uint in_dim;
+    uint rank;
+    uint flags; // bit0=shared_a, bit1=per_slot_in, bit2=in_f16
+    uint pad0;
+};
+
+// Stacked-MoE LoRA A projection (supports shared-A or per-expert A, f32 or f16 input).
+// Grid: (rank, n_rows, 1), TG: 32 / 64 / 128.
+kernel void ops_moe_lora_a(device const uchar *x_raw [[buffer(0)]],
+                           device const uint *top_ids [[buffer(1)]],
+                           device const ushort *a_bf16 [[buffer(2)]],
+                           device float *h_out [[buffer(3)]],
+                           constant OpsMoeLoraAParams &p [[buffer(4)]],
+                           uint2 tgid [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint2 tg_dims [[threads_per_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint r = tgid.x;
+    uint row = tgid.y;
+    bool shared_a = (p.flags & 1u) != 0u;
+    bool per_slot_in = (p.flags & 2u) != 0u;
+    bool in_f16 = (p.flags & 4u) != 0u;
+    uint n_rows = (shared_a && !per_slot_in) ? p.count : (p.count * p.top_k);
+    if (r >= p.rank || row >= n_rows) return;
+
+    threadgroup float sm[8];
+    uint x_row = (shared_a && !per_slot_in) ? row : (per_slot_in ? row : (row / p.top_k));
+    uint ea = shared_a ? 0u : top_ids[row];
+    device const ushort *ar = a_bf16 + (ulong(ea) * p.rank + r) * p.in_dim;
+
+    float acc = 0.0f;
+    if (in_f16) {
+        device const half *xr = reinterpret_cast<device const half *>(x_raw) + ulong(x_row) * p.in_dim;
+        if ((p.in_dim & 3u) == 0u) {
+            uint n4 = p.in_dim >> 2;
+            device const half4 *x4 = reinterpret_cast<device const half4 *>(xr);
+            device const uint2 *a4 = reinterpret_cast<device const uint2 *>(ar);
+            for (uint i = tid; i < n4; i += tg_dims.x) {
+                acc += dot(float4(x4[i]), float4(as_type<bfloat4>(a4[i])));
+            }
+        } else {
+            for (uint i = tid; i < p.in_dim; i += tg_dims.x) {
+                acc = fma(float(xr[i]), unpack_bf16_1(ar[i]), acc);
+            }
+        }
+    } else {
+        device const float *xr = reinterpret_cast<device const float *>(x_raw) + ulong(x_row) * p.in_dim;
+        if ((p.in_dim & 3u) == 0u) {
+            uint n4 = p.in_dim >> 2;
+            device const float4 *x4 = reinterpret_cast<device const float4 *>(xr);
+            device const uint2 *a4 = reinterpret_cast<device const uint2 *>(ar);
+            for (uint i = tid; i < n4; i += tg_dims.x) {
+                acc += dot(x4[i], float4(as_type<bfloat4>(a4[i])));
+            }
+        } else {
+            for (uint i = tid; i < p.in_dim; i += tg_dims.x) {
+                acc = fma(xr[i], unpack_bf16_1(ar[i]), acc);
+            }
+        }
+    }
+    float sum = ops_lora_tg_sum(acc, sm, lane, sg, tg_dims.x);
+    if (tid == 0u) h_out[ulong(row) * p.rank + r] = sum;
+}
+
+struct OpsMoeLoraW2Params {
+    uint count;
+    uint top_k;
+    uint hidden;
+    uint rank;
+    uint shared_b;
+    uint pad0;
+    float scale;
+    uint pad1;
+};
+
+// Stacked-MoE down-projection (W2) LoRA weighted combine add:
+// out[t, row] += scale * sum_k top_wts[t, k] * dot(h2[slot, :], B_{eb}[row, :]).
+// Grid: ((hidden + 3) / 4, count, 1), TG: 128 (4 SIMDs).
+kernel void ops_moe_lora_w2_add(device const float *top_wts [[buffer(0)]],
+                                device const uint *top_ids [[buffer(1)]],
+                                device const float *h2 [[buffer(2)]],
+                                device const ushort *w2_b [[buffer(3)]],
+                                device float *out [[buffer(4)]],
+                                constant OpsMoeLoraW2Params &p [[buffer(5)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tgid.x * 4u + sg;
+    uint tok = tgid.y;
+    if (row >= p.hidden || tok >= p.count) return;
+    float acc = 0.0f;
+    if (p.shared_b != 0u) {
+        device const ushort *br = w2_b + ulong(row) * p.rank;
+        for (uint r = lane; r < p.rank; r += 32u) {
+            float hw = 0.0f;
+            for (uint k = 0u; k < p.top_k; ++k) {
+                uint slot = tok * p.top_k + k;
+                hw = fma(top_wts[slot], h2[ulong(slot) * p.rank + r], hw);
+            }
+            acc = fma(hw, unpack_bf16_1(br[r]), acc);
+        }
+    } else {
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint slot = tok * p.top_k + k;
+            uint eb = top_ids[slot];
+            float wk = top_wts[slot];
+            device const float *hr = h2 + ulong(slot) * p.rank;
+            device const ushort *br = w2_b + (ulong(eb) * p.hidden + row) * p.rank;
+            float dk = 0.0f;
+            for (uint r = lane; r < p.rank; r += 32u) {
+                dk = fma(hr[r], unpack_bf16_1(br[r]), dk);
+            }
+            acc = fma(wk, dk, acc);
+        }
+    }
+    float delta = simd_sum(acc) * p.scale;
+    if (lane == 0u) {
+        out[ulong(tok) * p.hidden + row] += delta;
+    }
+}
+
+struct OpsMoeLoraW13Params {
+    uint w1_rank;
+    uint w3_rank;
+    uint flags; // bit0=w1_shared_a, bit1=w1_shared_b, bit2=w3_shared_a, bit3=w3_shared_b
+    uint pad0;
+    float w1_scale;
+    float w3_scale;
+    uint pad1;
+    uint pad2;
+};
+
+// Routed MoE gate+up+activation with optional fused W1/W3 BF16 LoRA deltas added
+// BEFORE the non-linear activation (SiTU-GLU / SwiGLU).
+// Grid: ((inter + 3) / 4, count * top_k, 1), TG: 128 (4 SIMDs, 1 row/SIMD).
+kernel void ops_moe_gate_up_act_lora(device const float *x [[buffer(0)]],
+                                     device const uint *top_ids [[buffer(1)]],
+                                     device const OpsMoePlanePtr *planes [[buffer(2)]],
+                                     device half *mid [[buffer(3)]],
+                                     device const float *h1 [[buffer(4)]],
+                                     device const ushort *w1_b [[buffer(5)]],
+                                     device const float *h3 [[buffer(6)]],
+                                     device const ushort *w3_b [[buffer(7)]],
+                                     constant OpsMoeParams &p [[buffer(8)]],
+                                     constant OpsMoeLoraW13Params &lp [[buffer(9)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    uint r = tgid.x * 4u + sg;
+    uint slot = tgid.y;
+    if (r >= p.inter || slot >= p.count * p.top_k) return;
+    uint t = slot / p.top_k;
+    uint eid = top_ids[slot];
+    OpsMoePlanePtr ep = planes[eid];
+    device const float *xt = x + ulong(t) * p.hidden;
+    float g = ops_moe_dot_row(ep.gate_addr, r, p.hidden, p.inter, p.fmt, xt, lane) * ep.gate_scale2;
+    float u = ops_moe_dot_row(ep.up_addr,   r, p.hidden, p.inter, p.fmt, xt, lane) * ep.up_scale2;
+    if (lp.w1_rank > 0u) {
+        uint h_row = ((lp.flags & 1u) != 0u) ? t : slot;
+        uint eb = ((lp.flags & 2u) != 0u) ? 0u : eid;
+        device const float *hr = h1 + ulong(h_row) * lp.w1_rank;
+        device const ushort *br = w1_b + (ulong(eb) * p.inter + r) * lp.w1_rank;
+        float d = 0.0f;
+        for (uint k = lane; k < lp.w1_rank; k += 32u) {
+            d = fma(hr[k], unpack_bf16_1(br[k]), d);
+        }
+        g = fma(simd_sum(d), lp.w1_scale, g);
+    }
+    if (lp.w3_rank > 0u) {
+        uint h_row = ((lp.flags & 4u) != 0u) ? t : slot;
+        uint eb = ((lp.flags & 8u) != 0u) ? 0u : eid;
+        device const float *hr = h3 + ulong(h_row) * lp.w3_rank;
+        device const ushort *br = w3_b + (ulong(eb) * p.inter + r) * lp.w3_rank;
+        float d = 0.0f;
+        for (uint k = lane; k < lp.w3_rank; k += 32u) {
+            d = fma(hr[k], unpack_bf16_1(br[k]), d);
+        }
+        u = fma(simd_sum(d), lp.w3_scale, u);
+    }
+    if (lane == 0u) {
+        mid[ulong(slot) * p.inter + r] = half(ops_moe_act(g, u, p.act_mode, p.gate_cap, p.up_cap));
+    }
+}

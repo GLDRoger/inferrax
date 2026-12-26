@@ -183,6 +183,51 @@ typedef struct {
     uint8_t path[16];
 } OpsTreeKvParams;
 
+typedef struct {
+    uint32_t count;
+    uint32_t in_dim;
+    uint32_t out_dim;
+    uint32_t rank;
+    float scale;
+    uint32_t pad0;
+} OpsLoraParams;
+
+typedef struct {
+    uint32_t count;
+    uint32_t top_k;
+    uint32_t in_dim;
+    uint32_t rank;
+    uint32_t flags;
+    uint32_t pad0;
+} OpsMoeLoraAParams;
+
+typedef struct {
+    uint32_t count;
+    uint32_t top_k;
+    uint32_t hidden;
+    uint32_t rank;
+    uint32_t shared_b;
+    uint32_t pad0;
+    float scale;
+    uint32_t pad1;
+} OpsMoeLoraW2Params;
+
+typedef struct {
+    uint32_t w1_rank;
+    uint32_t w3_rank;
+    uint32_t flags;
+    uint32_t pad0;
+    float w1_scale;
+    float w3_scale;
+    uint32_t pad1;
+    uint32_t pad2;
+} OpsMoeLoraW13Params;
+
+typedef struct {
+    OpsMoeParams moe;
+    OpsMoeLoraW13Params lora;
+} OpsMoeRunLoraParams;
+
 static const OpsTreeMeta kOpsZeroTreeMeta = {0};
 
 static inline void ops_det_kv_splits(uint32_t base_pos, uint32_t count, uint32_t sliding,
@@ -243,6 +288,10 @@ enum {
     OpsOpTreeAcceptKv     = 30,
     OpsOpConvHistRestoreBatch = 31,
     OpsOpTreeAcceptKvBatch    = 32,
+    OpsOpLoraAdd              = 33,
+    OpsOpMoeLoraA             = 34,
+    OpsOpMoeLoraW2Add         = 35,
+    OpsOpMoeRunLora           = 36,
 };
 
 typedef struct {
@@ -357,6 +406,10 @@ typedef struct {
         OpsBatchHeadParams batch_head;
         OpsDsparkStepParams dspark;
         OpsTreeKvParams tree_kv;
+        OpsLoraParams lora;
+        OpsMoeLoraAParams moe_lora_a;
+        OpsMoeLoraW2Params moe_lora_w2;
+        OpsMoeRunLoraParams moe_run_lora;
     } p;
 } OpsCmd;
 
@@ -468,6 +521,11 @@ typedef struct {
     id<MTLComputePipelineState> moe_slot_reduce_conv;
     id<MTLComputePipelineState> logit_softcap_greedy;
     id<MTLComputePipelineState> mix_rms_norm;
+    id<MTLComputePipelineState> lora_a;
+    id<MTLComputePipelineState> lora_b_add;
+    id<MTLComputePipelineState> moe_lora_a;
+    id<MTLComputePipelineState> moe_lora_w2_add;
+    id<MTLComputePipelineState> moe_gate_up_act_lora;
     id<MTLComputePipelineState> qk_norm_rope;
     id<MTLComputePipelineState> swiglu_mul;
     id<MTLComputePipelineState> add_resid;
@@ -536,7 +594,8 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"ops_conv_hist", @"ops_conv_hist_restore_batch", @"ops_tree_accept_kv_batch", @"ops_affine4_batch_head", @"ops_f32_to_f16",
         @"ops_dspark_rnn_step", @"ops_dspark_fold_argmax", @"ops_argmax_reduce_to_tok",
         @"ops_f32_to_half_sum",
-        @"prefill_f32_to_half_sum", @"prefill_dense_gemm"
+        @"prefill_f32_to_half_sum", @"prefill_dense_gemm",
+        @"ops_lora_a", @"ops_lora_b_add", @"ops_moe_lora_a", @"ops_moe_lora_w2_add", @"ops_moe_gate_up_act_lora"
     };
     id<MTLComputePipelineState> __strong *dsts[] = {
         &st->copy_f32, &st->copy_u8,
@@ -564,7 +623,8 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->conv_hist, &st->conv_hist_restore_batch, &st->tree_accept_kv_batch, &st->affine4_batch_head, &st->f32_to_f16,
         &st->dspark_rnn_step, &st->dspark_fold_argmax, &st->argmax_reduce_to_tok,
         &st->ops_f32_to_half_sum,
-        &st->f32_to_half_sum, &st->prefill_dense_gemm
+        &st->f32_to_half_sum, &st->prefill_dense_gemm,
+        &st->lora_a, &st->lora_b_add, &st->moe_lora_a, &st->moe_lora_w2_add, &st->moe_gate_up_act_lora
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
         id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
@@ -1393,6 +1453,23 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
         case OpsOpConvHistRestoreBatch:
         case OpsOpTreeAcceptKvBatch:
             force = true;
+            break;
+        case OpsOpLoraAdd:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_OUT(3); HZ_IN(4); HZ_OUT(4);
+            break;
+        case OpsOpMoeLoraA:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_OUT(3);
+            break;
+        case OpsOpMoeLoraW2Add:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_IN(4); HZ_OUT(4);
+            break;
+        case OpsOpMoeRunLora:
+            HZ_IN(0); HZ_IN(1); HZ_IN(2); HZ_IN(3);
+            HZ_IN(4); HZ_OUT(4); HZ_OUT(5);
+            if (c->b[6].buf) HZ_IN(6);
+            if (c->b[7].buf) HZ_IN(7);
+            if (c->b[8].buf) HZ_IN(8);
+            if (c->b[9].buf) HZ_IN(9);
             break;
         default:
             force = true;
@@ -3477,6 +3554,126 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     [enc dispatchThreadgroups:MTLSizeMake(max_nk, n_layers, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    break;
+                }
+                case OpsOpLoraAdd: {
+                    OpsLoraParams lp = c->p.lora;
+                    id<MTLBuffer> xb = ops_buf(c->b[0]);
+                    id<MTLBuffer> ab = ops_buf(c->b[1]);
+                    id<MTLBuffer> bb = ops_buf(c->b[2]);
+                    id<MTLBuffer> tb = ops_buf(c->b[3]);
+                    id<MTLBuffer> yb = ops_buf(c->b[4]);
+                    if (!xb || !ab || !bb || !tb || !yb) {
+                        [enc endEncoding];
+                        report(error, capacity, @"OpsLoraAdd missing buffer");
+                        return false;
+                    }
+                    uint32_t tg_a = lp.in_dim <= 32u ? 32u : (lp.in_dim <= 64u ? 64u : 128u);
+                    [enc setComputePipelineState:st->lora_a];
+                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:ab offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:tb offset:c->b[3].off atIndex:2];
+                    [enc setBytes:&lp length:sizeof(lp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(lp.rank, lp.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg_a, 1, 1)];
+                    if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:st->lora_b_add];
+                    [enc setBuffer:tb offset:c->b[3].off atIndex:0];
+                    [enc setBuffer:bb offset:c->b[2].off atIndex:1];
+                    [enc setBuffer:yb offset:c->b[4].off atIndex:2];
+                    [enc setBytes:&lp length:sizeof(lp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((lp.out_dim + 3u) / 4u, lp.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    break;
+                }
+                case OpsOpMoeLoraA: {
+                    OpsMoeLoraAParams mp = c->p.moe_lora_a;
+                    id<MTLBuffer> xb = ops_buf(c->b[0]);
+                    id<MTLBuffer> ids = ops_buf(c->b[1]);
+                    id<MTLBuffer> ab = ops_buf(c->b[2]);
+                    id<MTLBuffer> hb = ops_buf(c->b[3]);
+                    if (!xb || !ids || !ab || !hb) {
+                        [enc endEncoding];
+                        report(error, capacity, @"OpsMoeLoraA missing buffer");
+                        return false;
+                    }
+                    uint32_t n_rows = ((mp.flags & 1u) != 0u && (mp.flags & 2u) == 0u)
+                        ? mp.count : (mp.count * mp.top_k);
+                    uint32_t tg = mp.in_dim <= 32u ? 32u : (mp.in_dim <= 64u ? 64u : 128u);
+                    [enc setComputePipelineState:st->moe_lora_a];
+                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:ids offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:ab offset:c->b[2].off atIndex:2];
+                    [enc setBuffer:hb offset:c->b[3].off atIndex:3];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(mp.rank, n_rows, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                    break;
+                }
+                case OpsOpMoeLoraW2Add: {
+                    OpsMoeLoraW2Params wp = c->p.moe_lora_w2;
+                    id<MTLBuffer> wts = ops_buf(c->b[0]);
+                    id<MTLBuffer> ids = ops_buf(c->b[1]);
+                    id<MTLBuffer> h2 = ops_buf(c->b[2]);
+                    id<MTLBuffer> wb = ops_buf(c->b[3]);
+                    id<MTLBuffer> ob = ops_buf(c->b[4]);
+                    if (!wts || !ids || !h2 || !wb || !ob) {
+                        [enc endEncoding];
+                        report(error, capacity, @"OpsMoeLoraW2Add missing buffer");
+                        return false;
+                    }
+                    [enc setComputePipelineState:st->moe_lora_w2_add];
+                    [enc setBuffer:wts offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:ids offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:h2 offset:c->b[2].off atIndex:2];
+                    [enc setBuffer:wb offset:c->b[3].off atIndex:3];
+                    [enc setBuffer:ob offset:c->b[4].off atIndex:4];
+                    [enc setBytes:&wp length:sizeof(wp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((wp.hidden + 3u) / 4u, wp.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    break;
+                }
+                case OpsOpMoeRunLora: {
+                    OpsMoeParams mp = c->p.moe_run_lora.moe;
+                    OpsMoeLoraW13Params lp = c->p.moe_run_lora.lora;
+                    id<MTLBuffer> xb = ops_buf(c->b[0]);
+                    id<MTLBuffer> ids = ops_buf(c->b[1]);
+                    id<MTLBuffer> wts = ops_buf(c->b[2]);
+                    id<MTLBuffer> pl = ops_buf(c->b[3]);
+                    id<MTLBuffer> mid = ops_buf(c->b[4]);
+                    id<MTLBuffer> ob = ops_buf(c->b[5]);
+                    if (!xb || !ids || !wts || !pl || !mid || !ob) {
+                        [enc endEncoding];
+                        report(error, capacity, @"OpsMoeRunLora missing buffer");
+                        return false;
+                    }
+                    id<MTLBuffer> h1 = ops_buf(c->b[6]) ?: xb;
+                    id<MTLBuffer> w1b = ops_buf(c->b[7]) ?: xb;
+                    id<MTLBuffer> h3 = ops_buf(c->b[8]) ?: xb;
+                    id<MTLBuffer> w3b = ops_buf(c->b[9]) ?: xb;
+                    [enc setComputePipelineState:st->moe_gate_up_act_lora];
+                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
+                    [enc setBuffer:ids offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:pl offset:c->b[3].off atIndex:2];
+                    [enc setBuffer:mid offset:c->b[4].off atIndex:3];
+                    [enc setBuffer:h1 offset:c->b[6].buf ? c->b[6].off : 0 atIndex:4];
+                    [enc setBuffer:w1b offset:c->b[7].buf ? c->b[7].off : 0 atIndex:5];
+                    [enc setBuffer:h3 offset:c->b[8].buf ? c->b[8].off : 0 atIndex:6];
+                    [enc setBuffer:w3b offset:c->b[9].buf ? c->b[9].off : 0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    [enc setBytes:&lp length:sizeof(lp) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, mp.count * mp.top_k, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:st->moe_down_combine];
+                    [enc setBuffer:mid offset:c->b[4].off atIndex:0];
+                    [enc setBuffer:ids offset:c->b[1].off atIndex:1];
+                    [enc setBuffer:wts offset:c->b[2].off atIndex:2];
+                    [enc setBuffer:pl offset:c->b[3].off atIndex:3];
+                    [enc setBuffer:ob offset:c->b[5].off atIndex:4];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.hidden + 3u) / 4u, mp.count, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     break;
                 }
                 default:

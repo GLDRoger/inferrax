@@ -234,6 +234,7 @@ pub struct ServeArgs {
     pub lookahead_explicit: bool,
     pub no_draft: bool,
     pub draft: Option<String>,
+    pub lora: Option<PathBuf>,
     pub draft_format: QuantFormat,
     pub draft_format_explicit: bool,
     pub draft_clip: Option<f32>,
@@ -271,6 +272,7 @@ impl ServeArgs {
         cfg.lookahead = if self.no_draft { 0 } else { self.lookahead };
         cfg.lookahead_explicit = self.lookahead_explicit || self.no_draft;
         cfg.draft_dir = if self.no_draft { None } else { resolved_draft };
+        cfg.lora_dir = self.lora.clone();
         cfg.draft_format = self.draft_format;
         cfg.draft_format_explicit = self.draft_format_explicit;
         cfg.draft_clip = self.draft_clip;
@@ -297,6 +299,7 @@ pub struct ChatArgs {
     pub lookahead_explicit: bool,
     pub no_draft: bool,
     pub draft: Option<String>,
+    pub lora: Option<PathBuf>,
     pub draft_format: QuantFormat,
     pub draft_format_explicit: bool,
     pub draft_clip: Option<f32>,
@@ -511,6 +514,7 @@ fn parse_serve_args_with_harness(
     let mut lookahead_explicit = false;
     let mut no_draft = false;
     let mut draft: Option<String> = None;
+    let mut lora: Option<PathBuf> = None;
     let mut draft_format = QuantFormat::MxFp4;
     let mut draft_format_explicit = false;
     let mut draft_clip: Option<f32> = None;
@@ -604,6 +608,9 @@ fn parse_serve_args_with_harness(
             "--draft" => {
                 draft = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
             }
+            "--lora" => {
+                lora = Some(PathBuf::from(take_val(args, &mut i, flag, eq_val)?));
+            }
             "--draft-format" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 draft_format = QuantFormat::parse(val)?;
@@ -684,6 +691,7 @@ fn parse_serve_args_with_harness(
         lookahead_explicit,
         no_draft,
         draft,
+        lora,
         draft_format,
         draft_format_explicit,
         draft_clip,
@@ -713,6 +721,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
     let mut lookahead_explicit = false;
     let mut no_draft = false;
     let mut draft: Option<String> = None;
+    let mut lora: Option<PathBuf> = None;
     let mut draft_format = QuantFormat::MxFp4;
     let mut draft_format_explicit = false;
     let mut draft_clip: Option<f32> = None;
@@ -773,6 +782,9 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
             }
             "--draft" => {
                 draft = Some(take_val(args, &mut i, flag, eq_val)?.to_owned());
+            }
+            "--lora" => {
+                lora = Some(PathBuf::from(take_val(args, &mut i, flag, eq_val)?));
             }
             "--draft-format" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
@@ -841,6 +853,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
         lookahead_explicit,
         no_draft,
         draft,
+        lora,
         draft_format,
         draft_format_explicit,
         draft_clip,

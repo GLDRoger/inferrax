@@ -61,6 +61,8 @@ pub struct ServerConfig {
     /// True when the caller explicitly passed `--lookahead` (allows `--lookahead 0` to disable MTP/spec).
     pub lookahead_explicit: bool,
     pub draft_dir: Option<PathBuf>,
+    /// Optional PEFT LoRA adapter directory (`--lora <DIR>`).
+    pub lora_dir: Option<PathBuf>,
     pub draft_format: QuantFormat,
     /// True when the caller explicitly passed `--draft-format`.
     pub draft_format_explicit: bool,
@@ -208,6 +210,7 @@ impl ServerConfig {
             lookahead: 0,
             lookahead_explicit: false,
             draft_dir: None,
+            lora_dir: None,
             draft_format: QuantFormat::MxFp4,
             draft_format_explicit: false,
             draft_clip: None,
@@ -2230,6 +2233,7 @@ struct SharedState {
     spec_format: Option<String>,
     max_model_len: usize,
     vision_config: Option<VisionConfig>,
+    lora_meta: Option<(usize, usize, usize)>,
 }
 
 impl SharedState {
@@ -2359,7 +2363,7 @@ impl Server {
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
         let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>), String>>(1);
+            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>, Option<(usize, usize, usize)>), String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
@@ -2397,6 +2401,10 @@ impl Server {
                         model.preflight_expert_slab()?;
                     }
                     model.set_kv_cache(cfg_for_thread.kv_cache);
+                    if let Some(ldir) = &cfg_for_thread.lora_dir {
+                        // SAFETY: caller upholds immutability contract on checkpoint and adapter directories.
+                        unsafe { model.load_lora(ldir) }?;
+                    }
                     let eos_ids = model.eos_ids().to_vec();
                     let chat_tok =
                         ChatTokenizer::load(&cfg_for_thread.model_dir, &model_type, eos_ids)?;
@@ -2540,7 +2548,10 @@ impl Server {
                             st.shared_cache_bytes = model.shared_cache_bytes();
                             st.memory = model.memory_stats();
                         }
-                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public)));
+                        let lora_meta = model
+                            .lora()
+                            .map(|l| (l.default_rank(), l.dense_count(), l.moe_count()));
+                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public, lora_meta)));
                         s
                     }
                     Err(e) => {
@@ -2738,7 +2749,7 @@ impl Server {
             })
             .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
-        let (tokenizer, draft_active, spec_format, max_model_len, vision_config) = init_rx
+        let (tokenizer, draft_active, spec_format, max_model_len, vision_config, lora_meta) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
 
@@ -2760,6 +2771,7 @@ impl Server {
             spec_format,
             max_model_len,
             vision_config,
+            lora_meta,
         });
 
         Ok(Self {
@@ -2793,6 +2805,10 @@ impl Server {
 
     pub fn concurrency(&self) -> usize {
         self.shared.config.max_sequences
+    }
+
+    pub fn lora_meta(&self) -> Option<(usize, usize, usize)> {
+        self.shared.lora_meta
     }
 
     /// Cloneable live telemetry handle for polling charts/HUD while `run()` blocks.
@@ -3338,6 +3354,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     "token_budget": state.config.token_budget,
                     "active_requests": st.active_requests,
                     "total_requests": st.total_requests,
+                    "lora": match state.lora_meta {
+                        Some((rank, dense_modules, moe_modules)) => json!({
+                            "enabled": true,
+                            "rank": rank,
+                            "dense_modules": dense_modules,
+                            "moe_modules": moe_modules,
+                        }),
+                        None => Value::Null,
+                    },
                     "speculative": {
                         "enabled": state.draft_active,
                         "format": match &state.spec_format {

@@ -255,6 +255,7 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 
 - `src/ops.rs`, `native/ops.{metal,inc}` - reusable, model-agnostic Metal 4.1 `MTL4` auto-hazard concurrent GPU primitives (`OpsTape`: norms, 2D-parallel short convs, Block AttentionResidual, hardware NAX & GQA-grouped FlashAttention, NAX dense BF16 GEMM, fused multi-projection decode & greedy LM head, Metal 4.1 NAX & Metal 3.2 grouped/decode MoE across NVFP4/MXFP8/Affine4) so new architectures compose existing optimized kernels instead of rewriting GEMM/MoE/Attention from scratch.
 - `src/inkling2.rs`, `src/dspark.rs` - modular Inkling-2 / Inkling-2-Mini decoder and native 8-token DSpark/MTP speculative drafter (`mtp.safetensors`, zero-sync GPU Markov RNN, bit-exact rollback) composed on `src/ops.rs`.
+- `src/lora.rs` - validated PEFT LoRA adapter loader (`--lora <DIR>`) and shared GPU BF16 packer for unmerged dense 2D and 3D stacked MoE expert LoRAs (including `use_rslora`, `alpha_pattern`, shared/per-expert factors) composed on `src/ops.rs`.
 
 - `src/quant.rs`, `native/quant.{metal,inc}` - 12-format weight quantization, dynamic activation quant, Metal 4.1 NAX and 4-row SIMD kernels.
 - `src/vision.rs`, `native/vision.{metal,m}` - Apple `ImageIO`/`CoreGraphics` image decode, single-CB Metal ViT encoder, and 3D interleaved MRoPE.

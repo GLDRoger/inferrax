@@ -10,6 +10,7 @@ pub mod harness;
 pub mod hf;
 mod inkling2;
 mod linear;
+mod lora;
 mod prism;
 pub mod quant;
 mod mistral5;
@@ -27,6 +28,7 @@ pub use decoder::{Decoder, greedy_token};
 pub use dflash2::{DFlash2, DFlash2Stats};
 pub use experts::ExpertStats;
 pub use linear::MemoryStats;
+pub use lora::LoraAdapter;
 pub use quant::{ActQuantMode, GpuQuantMatrix, QuantDispatch, QuantEngine, QuantFormat, QuantLayout, QuantMatrix};
 pub use server::{Server, ServerConfig, ServerStats};
 

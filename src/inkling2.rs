@@ -10,9 +10,11 @@
 use crate::checkpoint::{Checkpoint, KvCacheMode};
 use crate::dspark::DsparkSession;
 use crate::linear::{Linear, NativeProjection};
+use crate::lora::{DenseLoraGpu, LoraAdapter, LoraGpuPacker, MoeLoraGpu, emit_dense_lora};
 use crate::ops::{
-    OpsAttnParams, OpsBuf, OpsBuffer, OpsConvRestoreItem, OpsMoeBucket, OpsMoeParams,
-    OpsMoePlanePtr, OpsRouteParams, OpsTape, OpsTreeKvLayerItem, OpsTreeKvParams, OpsTreeMeta,
+    OpsAttnParams, OpsBuf, OpsBuffer, OpsConvRestoreItem, OpsMoeBucket, OpsMoeLoraW13Params,
+    OpsMoeParams, OpsMoePlanePtr, OpsRouteParams, OpsTape, OpsTreeKvLayerItem, OpsTreeKvParams,
+    OpsTreeMeta,
 };
 use crate::quant::QuantFormat;
 use serde_json::Value;
@@ -254,6 +256,18 @@ struct LayerWeights {
     fast_decode_o_proj: bool,
     fast_decode_ctrl: bool,
     fast_decode_router: bool,
+    q_lora: Option<DenseLoraGpu>,
+    k_lora: Option<DenseLoraGpu>,
+    v_lora: Option<DenseLoraGpu>,
+    r_lora: Option<DenseLoraGpu>,
+    o_lora: Option<DenseLoraGpu>,
+    gate_lora: Option<DenseLoraGpu>,
+    sink_lora: Option<DenseLoraGpu>,
+    k_sconv_lora: Option<DenseLoraGpu>,
+    v_sconv_lora: Option<DenseLoraGpu>,
+    router_lora: Option<DenseLoraGpu>,
+    ctrl_lora: Option<[[Option<DenseLoraGpu>; 3]; 4]>,
+    moe_lora: [Option<MoeLoraGpu>; 3],
 }
 
 struct VisitCache {
@@ -408,13 +422,23 @@ struct Scratch {
     moe_buckets: OpsBuffer,
     moe_bucket_meta: OpsBuffer,
     moe_planes: Vec<OpsBuffer>,
+    lora_tmp: OpsBuffer,
+    moe_lora_h1: OpsBuffer,
+    moe_lora_h3: OpsBuffer,
+    moe_lora_h2: OpsBuffer,
     logits: OpsBuffer,
     win_ids: OpsBuffer,
     win_vals: OpsBuffer,
 }
 
 impl Scratch {
-    fn new(gpu: &Linear, cfg: &Inkling2Config, cap: usize) -> Result<Self, String> {
+    fn new(
+        gpu: &Linear,
+        cfg: &Inkling2Config,
+        cap: usize,
+        max_dense_lora_rank: usize,
+        max_moe_lora_rank: usize,
+    ) -> Result<Self, String> {
         let h = cfg.hidden;
         let max_nq = cfg.n_heads.max(cfg.swa_n_heads);
         let max_nk = cfg.n_kv.max(cfg.swa_n_kv);
@@ -515,6 +539,22 @@ impl Scratch {
             )?,
             moe_bucket_meta: OpsBuffer::new(gpu, 16, false)?,
             moe_planes,
+            lora_tmp: OpsBuffer::new(gpu, (cap * max_dense_lora_rank * 4).max(256), false)?,
+            moe_lora_h1: OpsBuffer::new(
+                gpu,
+                (cap * cfg.top_k * max_moe_lora_rank * 4).max(256),
+                false,
+            )?,
+            moe_lora_h3: OpsBuffer::new(
+                gpu,
+                (cap * cfg.top_k * max_moe_lora_rank * 4).max(256),
+                false,
+            )?,
+            moe_lora_h2: OpsBuffer::new(
+                gpu,
+                (cap * cfg.top_k * max_moe_lora_rank * 4).max(256),
+                false,
+            )?,
             logits: OpsBuffer::new(gpu, cfg.vocab * 4, true)?,
             win_ids: OpsBuffer::new(gpu, 16 * n_tiles * 4, true)?,
             win_vals: OpsBuffer::new(gpu, 16 * n_tiles * 4, true)?,
@@ -576,6 +616,10 @@ pub(crate) struct Inkling2 {
     final_res_q: OpsBuffer,
     final_norm: OpsBuffer,
     lm_head: NativeProjection,
+    lora_buf: Option<Rc<OpsBuffer>>,
+    head_lora: Option<DenseLoraGpu>,
+    max_dense_lora_rank: usize,
+    max_moe_lora_rank: usize,
     message_queries: Vec<OpsBuffer>,
     layers: Vec<LayerWeights>,
     visits: Vec<VisitCache>,
@@ -672,6 +716,43 @@ fn build_local_expert_fallback(
     Ok(LocalExpertFallback { _bufs: bufs, slabs, planes })
 }
 
+fn pack_dense_lora(
+    packer: &mut LoraGpuPacker,
+    matched: &mut usize,
+    adapter: Option<&LoraAdapter>,
+    keys: &[&str],
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Option<DenseLoraGpu>, String> {
+    let Some(adapter) = adapter else {
+        return Ok(None);
+    };
+    let Some(d) = adapter.dense_for_any(keys, out_dim, in_dim)? else {
+        return Ok(None);
+    };
+    *matched += 1;
+    packer.add_dense(adapter, d).map(Some)
+}
+
+fn pack_moe_lora(
+    packer: &mut LoraGpuPacker,
+    matched: &mut usize,
+    adapter: Option<&LoraAdapter>,
+    keys: &[&str],
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Option<MoeLoraGpu>, String> {
+    let Some(adapter) = adapter else {
+        return Ok(None);
+    };
+    let Some(m) = adapter.moe_for_any(keys, num_experts, out_dim, in_dim)? else {
+        return Ok(None);
+    };
+    *matched += 1;
+    packer.add_moe(adapter, m).map(Some)
+}
+
 impl Inkling2 {
     pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
         let cfg = Inkling2Config::from_checkpoint(c)?;
@@ -686,6 +767,17 @@ impl Inkling2 {
         if !lm_head.is_packed() {
             return Err(format!("inkling2: {head_name} requires GPU shared cache budget"));
         }
+        let adapter = c.lora();
+        let mut lora_packer = LoraGpuPacker::new(c);
+        let mut matched_loras = 0usize;
+        let head_lora = pack_dense_lora(
+            &mut lora_packer,
+            &mut matched_loras,
+            adapter,
+            &[head_name.as_str(), "language_model.lm_head", "lm_head"],
+            cfg.vocab,
+            cfg.hidden,
+        )?;
 
         let mut message_queries = Vec::new();
         if let Some(lc) = &cfg.loop_cfg {
@@ -875,13 +967,186 @@ impl Inkling2 {
                 )?)
             };
 
+            let q_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{ap}.q_proj")],
+                nq * hd,
+                cfg.hidden,
+            )?;
+            let k_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{ap}.k_proj")],
+                nk * hd,
+                cfg.hidden,
+            )?;
+            let v_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{ap}.v_proj")],
+                nk * hd,
+                cfg.hidden,
+            )?;
+            let r_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{ap}.r_proj")],
+                nq * cfg.d_rel,
+                cfg.hidden,
+            )?;
+            let o_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{ap}.o_proj")],
+                cfg.hidden,
+                nq * hd,
+            )?;
+            let gate_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{ap}.gate_proj")],
+                nq * hd,
+                cfg.hidden,
+            )?;
+            let sink_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{ap}.sink_proj")],
+                nq,
+                cfg.hidden,
+            )?;
+            let (k_sconv_lora, v_sconv_lora) = if is_sliding {
+                (None, None)
+            } else {
+                (
+                    pack_dense_lora(
+                        &mut lora_packer,
+                        &mut matched_loras,
+                        adapter,
+                        &[&format!("{ap}.k_sconv.weight_proj")],
+                        nk * 4,
+                        cfg.hidden,
+                    )?,
+                    pack_dense_lora(
+                        &mut lora_packer,
+                        &mut matched_loras,
+                        adapter,
+                        &[&format!("{ap}.v_sconv.weight_proj")],
+                        nk * 4,
+                        cfg.hidden,
+                    )?,
+                )
+            };
+            let router_lora = pack_dense_lora(
+                &mut lora_packer,
+                &mut matched_loras,
+                adapter,
+                &[&format!("{lp}.mlp.gate_weight"), &format!("{lp}.mlp.gate")],
+                cfg.n_experts,
+                cfg.hidden,
+            )?;
+            let ctrl_lora = if controllers.is_some() {
+                let rank = cfg.loop_cfg.as_ref().unwrap().gate_rank;
+                let mut cl = [[None; 3]; 4];
+                for (ci, cname) in ["attn", "k", "v", "mlp"].iter().enumerate() {
+                    let cp = format!("{lp}.controllers.{cname}");
+                    cl[ci][0] = pack_dense_lora(
+                        &mut lora_packer,
+                        &mut matched_loras,
+                        adapter,
+                        &[&format!("{cp}.down_weight"), &format!("{cp}.down")],
+                        rank,
+                        2 * cfg.hidden,
+                    )?;
+                    cl[ci][1] = pack_dense_lora(
+                        &mut lora_packer,
+                        &mut matched_loras,
+                        adapter,
+                        &[&format!("{cp}.forget_weight"), &format!("{cp}.forget")],
+                        cfg.hidden,
+                        rank,
+                    )?;
+                    cl[ci][2] = pack_dense_lora(
+                        &mut lora_packer,
+                        &mut matched_loras,
+                        adapter,
+                        &[&format!("{cp}.gain_weight"), &format!("{cp}.gain")],
+                        cfg.hidden,
+                        rank,
+                    )?;
+                }
+                cl.iter().flatten().any(Option::is_some).then_some(cl)
+            } else {
+                None
+            };
+            let moe_lora = [
+                pack_moe_lora(
+                    &mut lora_packer,
+                    &mut matched_loras,
+                    adapter,
+                    &[
+                        &switch_names[0],
+                        &format!("{lp}.mlp.experts.gate_proj"),
+                        &format!("{lp}.mlp.experts.w1"),
+                    ],
+                    cfg.n_experts,
+                    cfg.inter,
+                    cfg.hidden,
+                )?,
+                pack_moe_lora(
+                    &mut lora_packer,
+                    &mut matched_loras,
+                    adapter,
+                    &[
+                        &switch_names[1],
+                        &format!("{lp}.mlp.experts.up_proj"),
+                        &format!("{lp}.mlp.experts.w3"),
+                    ],
+                    cfg.n_experts,
+                    cfg.inter,
+                    cfg.hidden,
+                )?,
+                pack_moe_lora(
+                    &mut lora_packer,
+                    &mut matched_loras,
+                    adapter,
+                    &[
+                        &switch_names[2],
+                        &format!("{lp}.mlp.experts.down_proj"),
+                        &format!("{lp}.mlp.experts.w2"),
+                    ],
+                    cfg.n_experts,
+                    cfg.hidden,
+                    cfg.inter,
+                )?,
+            ];
+            let has_attn_lora = q_lora.is_some()
+                || k_lora.is_some()
+                || v_lora.is_some()
+                || r_lora.is_some()
+                || gate_lora.is_some()
+                || sink_lora.is_some()
+                || k_sconv_lora.is_some()
+                || v_sconv_lora.is_some();
+            let has_ctrl_lora = ctrl_lora.is_some();
+            let has_moe_lora = moe_lora.iter().any(Option::is_some);
+
             let dyn_aff4_ok = match &kv_conv {
                 KvConvWeights::Static { .. } => true,
                 KvConvWeights::Dynamic { k_proj: dk, v_proj: dv, .. } => {
                     dk.is_affine4_g64() && dv.is_affine4_g64()
                 }
             };
-            let fast_decode_attn = (cfg.hidden & 3) == 0
+            let fast_decode_attn = !has_attn_lora
+                && (cfg.hidden & 3) == 0
                 && q_proj.is_affine4_g64()
                 && k_proj.is_affine4_g64()
                 && v_proj.is_affine4_g64()
@@ -889,8 +1154,9 @@ impl Inkling2 {
                 && gate_proj.is_affine4_g64()
                 && sink_proj.is_affine4_g64()
                 && dyn_aff4_ok;
-            let fast_decode_o_proj = o_proj.is_affine4_g64();
-            let fast_decode_ctrl = (cfg.hidden & 3) == 0
+            let fast_decode_o_proj = o_lora.is_none() && o_proj.is_affine4_g64();
+            let fast_decode_ctrl = !has_ctrl_lora
+                && (cfg.hidden & 3) == 0
                 && controllers.as_ref().is_some_and(|cs| {
                     cs.iter().all(|ct| {
                         matches!(
@@ -901,10 +1167,12 @@ impl Inkling2 {
                         )
                     })
                 });
-            let fast_decode_router = matches!(
-                router_proj.bf16_dense_raw(),
-                Some((_, _, rr, rc)) if rr <= 512 && rc >= 512 && (rc & 15) == 0
-            );
+            let fast_decode_router = router_lora.is_none()
+                && !has_moe_lora
+                && matches!(
+                    router_proj.bf16_dense_raw(),
+                    Some((_, _, rr, rc)) if rr <= 512 && rc >= 512 && (rc & 15) == 0
+                );
 
             layers.push(LayerWeights {
                 is_sliding,
@@ -946,8 +1214,27 @@ impl Inkling2 {
                 fast_decode_o_proj,
                 fast_decode_ctrl,
                 fast_decode_router,
+                q_lora,
+                k_lora,
+                v_lora,
+                r_lora,
+                o_lora,
+                gate_lora,
+                sink_lora,
+                k_sconv_lora,
+                v_sconv_lora,
+                router_lora,
+                ctrl_lora,
+                moe_lora,
             });
         }
+
+        if adapter.is_some() && matched_loras == 0 {
+            return Err("inkling2: lora adapter matched 0 projections".into());
+        }
+        let max_dense_lora_rank = lora_packer.max_dense_rank;
+        let max_moe_lora_rank = lora_packer.max_moe_rank;
+        let lora_buf = lora_packer.finish(c, gpu)?;
 
         let mut visits = Vec::with_capacity(cfg.layer_indices.len());
         for &li in &cfg.layer_indices {
@@ -959,7 +1246,7 @@ impl Inkling2 {
             let zero_refs: Vec<&OpsBuffer> = visits.iter().flat_map(|v| v.convs.iter()).collect();
             OpsBuffer::zero_many(gpu, &zero_refs);
         }
-        let scratch = Scratch::new(gpu, &cfg, 1)?;
+        let scratch = Scratch::new(gpu, &cfg, 1, max_dense_lora_rank, max_moe_lora_rank)?;
         let tree_kv_tbl = OpsBuffer::new(
             gpu,
             visits.len().max(1) * std::mem::size_of::<OpsTreeKvLayerItem>(),
@@ -978,6 +1265,10 @@ impl Inkling2 {
             final_res_q,
             final_norm,
             lm_head,
+            lora_buf,
+            head_lora,
+            max_dense_lora_rank,
+            max_moe_lora_rank,
             message_queries,
             layers,
             visits,
@@ -1429,7 +1720,13 @@ impl Inkling2 {
     fn ensure_scratch(&mut self, gpu: &Linear, count: usize) -> Result<(), String> {
         if count > self.scratch.cap {
             let new_cap = count.next_power_of_two();
-            self.scratch = Scratch::new(gpu, &self.cfg, new_cap)?;
+            self.scratch = Scratch::new(
+                gpu,
+                &self.cfg,
+                new_cap,
+                self.max_dense_lora_rank,
+                self.max_moe_lora_rank,
+            )?;
             if self.taps.is_some() && self.taps_count > 0 {
                 self.taps = Some(OpsBuffer::new(
                     gpu,
@@ -1458,6 +1755,9 @@ impl Inkling2 {
     fn encode_controller(
         tape: &mut OpsTape,
         ctrl: &ControllerWeights,
+        ctrl_lora: Option<[Option<DenseLoraGpu>; 3]>,
+        lora_buf: Option<&Rc<OpsBuffer>>,
+        lora_tmp: OpsBuf,
         x: OpsBuf,
         msg: OpsBuf,
         out: OpsBuf,
@@ -1469,9 +1769,13 @@ impl Inkling2 {
         hidden: usize,
         eps: f32,
     ) {
+        let down_lora = ctrl_lora.and_then(|c| c[0]);
+        let forget_lora = ctrl_lora.and_then(|c| c[1]);
+        let gain_lora = ctrl_lora.and_then(|c| c[2]);
         tape.message_pair_norm(x, msg, pair, count, hidden, eps);
         tape.project(ctrl.down, pair, OpsBuf::NULL, OpsBuf::NULL, hid, count, false);
-        if count <= 8 || count >= 32 {
+        emit_dense_lora(tape, lora_buf, lora_tmp, pair, hid, down_lora, count);
+        if (count <= 8 || count >= 32) && forget_lora.is_none() && gain_lora.is_none() {
             if let (Some((fb, fo, frows, fcols)), Some((gb, go, grows, gcols))) =
                 (ctrl.forget.bf16_dense_raw(), ctrl.gain.bf16_dense_raw())
             {
@@ -1492,8 +1796,163 @@ impl Inkling2 {
             }
         }
         tape.project(ctrl.forget, hid, OpsBuf::NULL, OpsBuf::NULL, forget, count, false);
+        emit_dense_lora(tape, lora_buf, lora_tmp, hid, forget, forget_lora, count);
         tape.project(ctrl.gain, hid, OpsBuf::NULL, OpsBuf::NULL, gain, count, false);
+        emit_dense_lora(tape, lora_buf, lora_tmp, hid, gain, gain_lora, count);
         tape.message_gate_apply(x, msg, forget, gain, out, count * hidden);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_moe_with_lora(
+        &mut self,
+        li: usize,
+        visit: usize,
+        mlp_x_buf: OpsBuf,
+        moe_p: OpsMoeParams,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        verify_mode: bool,
+        inv_s5: f32,
+    ) {
+        let h = self.cfg.hidden;
+        let lb = self.lora_buf.as_ref().expect("moe_lora requires lora_buf");
+        let [w1, w3, w2] = self.layers[li].moe_lora;
+        if let Some(m1) = w1 {
+            self.tape.moe_lora_a(
+                mlp_x_buf,
+                self.scratch.top_ids.as_buf(),
+                lb.at(m1.a_off),
+                self.scratch.moe_lora_h1.as_buf(),
+                count,
+                self.cfg.top_k,
+                h,
+                m1.rank,
+                m1.shared_a,
+                false,
+                false,
+            );
+        }
+        if let Some(m3) = w3 {
+            self.tape.moe_lora_a(
+                mlp_x_buf,
+                self.scratch.top_ids.as_buf(),
+                lb.at(m3.a_off),
+                self.scratch.moe_lora_h3.as_buf(),
+                count,
+                self.cfg.top_k,
+                h,
+                m3.rank,
+                m3.shared_a,
+                false,
+                false,
+            );
+        }
+        let mut w13_flags = 0u32;
+        if let Some(m1) = w1 {
+            if m1.shared_a { w13_flags |= 1; }
+            if m1.shared_b { w13_flags |= 2; }
+        }
+        if let Some(m3) = w3 {
+            if m3.shared_a { w13_flags |= 4; }
+            if m3.shared_b { w13_flags |= 8; }
+        }
+        let w13_p = OpsMoeLoraW13Params {
+            w1_rank: w1.map_or(0, |m| m.rank as u32),
+            w3_rank: w3.map_or(0, |m| m.rank as u32),
+            flags: w13_flags,
+            pad0: 0,
+            w1_scale: w1.map_or(0.0, |m| m.scale),
+            w3_scale: w3.map_or(0.0, |m| m.scale),
+            pad1: 0,
+            pad2: 0,
+        };
+        self.tape.moe_run_lora(
+            mlp_x_buf,
+            self.scratch.top_ids.as_buf(),
+            self.scratch.top_wts.as_buf(),
+            self.scratch.moe_planes[li].as_buf(),
+            self.scratch.moe_mid.as_buf(),
+            self.scratch.mlp_out.as_buf(),
+            w1.map(|_| self.scratch.moe_lora_h1.as_buf()),
+            w1.map(|m| lb.at(m.b_off)),
+            w3.map(|_| self.scratch.moe_lora_h3.as_buf()),
+            w3.map(|m| lb.at(m.b_off)),
+            moe_p,
+            w13_p,
+        );
+        if let Some(m2) = w2 {
+            self.tape.moe_lora_a(
+                self.scratch.moe_mid.as_buf(),
+                self.scratch.top_ids.as_buf(),
+                lb.at(m2.a_off),
+                self.scratch.moe_lora_h2.as_buf(),
+                count,
+                self.cfg.top_k,
+                self.cfg.inter,
+                m2.rank,
+                m2.shared_a,
+                true,
+                true,
+            );
+            self.tape.moe_lora_w2_add(
+                self.scratch.top_wts.as_buf(),
+                self.scratch.top_ids.as_buf(),
+                self.scratch.moe_lora_h2.as_buf(),
+                lb.at(m2.b_off),
+                self.scratch.mlp_out.as_buf(),
+                count,
+                self.cfg.top_k,
+                h,
+                m2.rank,
+                m2.shared_b,
+                m2.scale,
+            );
+        }
+        self.tape.short_conv_tree(
+            self.scratch.mlp_out.as_buf(),
+            self.layers[li].mlp_sconv_w.as_buf(),
+            self.visits[visit].convs[3].as_buf(),
+            Some(self.scratch.resid.as_buf()),
+            self.scratch.x_cur.as_buf(),
+            if verify_mode { Some(self.conv_hist[visit][3].as_buf()) } else { None },
+            tree_meta,
+            count,
+            h,
+            inv_s5,
+        );
+    }
+
+    fn encode_lm_head_verify_lora(&mut self, final_hidden: OpsBuf, count: usize, n_tiles: usize) {
+        let h = self.cfg.hidden;
+        for t in 0..count {
+            let h_t = final_hidden.at(t * h * 4);
+            self.tape.project(
+                self.lm_head,
+                h_t,
+                OpsBuf::NULL,
+                OpsBuf::NULL,
+                self.scratch.logits.as_buf(),
+                1,
+                false,
+            );
+            emit_dense_lora(
+                &mut self.tape,
+                self.lora_buf.as_ref(),
+                self.scratch.lora_tmp.as_buf(),
+                h_t,
+                self.scratch.logits.as_buf(),
+                self.head_lora,
+                1,
+            );
+            self.tape.logit_softcap_greedy(
+                self.scratch.logits.as_buf(),
+                self.scratch.win_ids.at(t * n_tiles * 4),
+                self.scratch.win_vals.at(t * n_tiles * 4),
+                self.cfg.vocab,
+                self.cfg.unpadded_vocab,
+                self.cfg.final_logit_softcap,
+            );
+        }
     }
 
     /// Advance KV and conv caches without computing final logits.
@@ -2137,8 +2596,20 @@ impl Inkling2 {
                             count,
                             false,
                         );
+                        emit_dense_lora(
+                            &mut self.tape,
+                            self.lora_buf.as_ref(),
+                            self.scratch.lora_tmp.as_buf(),
+                            self.scratch.msg_pair[p].as_buf(),
+                            self.scratch.msg_hid[p].as_buf(),
+                            layer.ctrl_lora.and_then(|cl| cl[p][0]),
+                            count,
+                        );
                     }
-                    let mut fused_all = count <= 8 || count >= 32;
+                    let has_fg_lora = layer
+                        .ctrl_lora
+                        .is_some_and(|cl| (0..3).any(|p| cl[p][1].is_some() || cl[p][2].is_some()));
+                    let mut fused_all = (count <= 8 || count >= 32) && !has_fg_lora;
                     if fused_all {
                         for p in 0..3 {
                             let ok = matches!(
@@ -2179,6 +2650,15 @@ impl Inkling2 {
                                 count,
                                 false,
                             );
+                            emit_dense_lora(
+                                &mut self.tape,
+                                self.lora_buf.as_ref(),
+                                self.scratch.lora_tmp.as_buf(),
+                                self.scratch.msg_hid[p].as_buf(),
+                                self.scratch.msg_forget[p].as_buf(),
+                                layer.ctrl_lora.and_then(|cl| cl[p][1]),
+                                count,
+                            );
                             self.tape.project(
                                 ctrls[p].gain,
                                 self.scratch.msg_hid[p].as_buf(),
@@ -2187,6 +2667,15 @@ impl Inkling2 {
                                 self.scratch.msg_gain[p].as_buf(),
                                 count,
                                 false,
+                            );
+                            emit_dense_lora(
+                                &mut self.tape,
+                                self.lora_buf.as_ref(),
+                                self.scratch.lora_tmp.as_buf(),
+                                self.scratch.msg_hid[p].as_buf(),
+                                self.scratch.msg_gain[p].as_buf(),
+                                layer.ctrl_lora.and_then(|cl| cl[p][2]),
+                                count,
                             );
                         }
                         for p in 0..3 {
@@ -2302,6 +2791,17 @@ impl Inkling2 {
                 } else {
                     self.tape.project(layer.v_proj, v_in_buf, xh, xs, self.scratch.attn_v.as_buf(), count, use_nax);
                 }
+            }
+            let ltmp = self.scratch.lora_tmp.as_buf();
+            emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, q_in_buf, self.scratch.attn_q.as_buf(), layer.q_lora, count);
+            emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, q_in_buf, self.scratch.attn_r.as_buf(), layer.r_lora, count);
+            emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, q_in_buf, self.scratch.attn_gate.as_buf(), layer.gate_lora, count);
+            emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, q_in_buf, self.scratch.attn_sink.as_buf(), layer.sink_lora, count);
+            emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, k_in_buf, self.scratch.attn_k.as_buf(), layer.k_lora, count);
+            emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, v_in_buf, self.scratch.attn_v.as_buf(), layer.v_lora, count);
+            if matches!(layer.kv_conv, KvConvWeights::Dynamic { .. }) {
+                emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, k_in_buf, self.scratch.dyn_kw.as_buf(), layer.k_sconv_lora, count);
+                emit_dense_lora(&mut self.tape, self.lora_buf.as_ref(), ltmp, v_in_buf, self.scratch.dyn_vw.as_buf(), layer.v_sconv_lora, count);
             }
             } // end !fused_attn_done
 
@@ -2565,6 +3065,15 @@ impl Inkling2 {
                     use_nax,
                     fused_attn_xh,
                 );
+                emit_dense_lora(
+                    &mut self.tape,
+                    self.lora_buf.as_ref(),
+                    self.scratch.lora_tmp.as_buf(),
+                    self.scratch.attn_out.as_buf(),
+                    self.scratch.attn_proj_out.as_buf(),
+                    layer.o_lora,
+                    count,
+                );
                 self.tape.short_conv_tree(
                     self.scratch.attn_proj_out.as_buf(),
                     layer.attn_sconv_w.as_buf(),
@@ -2655,6 +3164,9 @@ impl Inkling2 {
                     Self::encode_controller(
                         &mut self.tape,
                         &ctrls[3],
+                        layer.ctrl_lora.map(|cl| cl[3]),
+                        self.lora_buf.as_ref(),
+                        self.scratch.lora_tmp.as_buf(),
                         self.scratch.mlp_in.as_buf(),
                         self.scratch.messages.at(3 * block_bytes),
                         self.scratch.x_norm[0].as_buf(),
@@ -2680,8 +3192,19 @@ impl Inkling2 {
                     count, false,
                 );
             }
+            emit_dense_lora(
+                &mut self.tape,
+                self.lora_buf.as_ref(),
+                self.scratch.lora_tmp.as_buf(),
+                self.scratch.mlp_in.as_buf(),
+                self.scratch.route_logits.as_buf(),
+                layer.router_lora,
+                count,
+            );
 
-            let fuse_route_into_moe = all_resident
+            let has_moe_lora = layer.moe_lora.iter().any(Option::is_some);
+            let fuse_route_into_moe = !has_moe_lora
+                && all_resident
                 && count <= 16
                 && self.cfg.top_k <= 16
                 && self.cfg.n_experts <= 128
@@ -2724,7 +3247,11 @@ impl Inkling2 {
             };
 
             if all_resident {
-                if count >= 64 {
+                if has_moe_lora {
+                    self.encode_moe_with_lora(
+                        li, visit, mlp_x_buf, moe_p, tree_meta, count, verify_mode, inv_s5,
+                    );
+                } else if count >= 64 {
                     let n_slots = count * self.cfg.top_k;
                     let max_bkts = (self.cfg.n_experts + n_slots / 64 + 1).min(n_slots);
                     self.tape.moe_run(
@@ -2879,7 +3406,11 @@ impl Inkling2 {
                     slabs
                 };
 
-                if count >= 64 {
+                if has_moe_lora {
+                    self.encode_moe_with_lora(
+                        li, visit, mlp_x_buf, moe_p, tree_meta, count, verify_mode, inv_s5,
+                    );
+                } else if count >= 64 {
                     let max_bkts = (self.cfg.n_experts + n_slots / 64 + 1).min(n_slots);
                     self.tape.moe_run(
                         mlp_x_buf,
@@ -3016,27 +3547,31 @@ impl Inkling2 {
             }
             match mode {
                 ChunkMode::VerifyAll => {
-                    self.tape.lm_head_batch(
-                        self.lm_head,
-                        final_all,
-                        self.scratch.x_h.as_buf(),
-                        self.scratch.x_sum.as_buf(),
-                        Some(self.scratch.win_ids.as_buf()),
-                        Some(self.scratch.win_vals.as_buf()),
-                        None,
-                        self.scratch.logits.as_buf(),
-                        count,
-                        h,
-                        self.cfg.vocab,
-                        self.cfg.unpadded_vocab,
-                        false,
-                        self.cfg.final_logit_softcap,
-                        n_tiles,
-                    );
+                    if self.head_lora.is_some() {
+                        self.encode_lm_head_verify_lora(final_all, count, n_tiles);
+                    } else {
+                        self.tape.lm_head_batch(
+                            self.lm_head,
+                            final_all,
+                            self.scratch.x_h.as_buf(),
+                            self.scratch.x_sum.as_buf(),
+                            Some(self.scratch.win_ids.as_buf()),
+                            Some(self.scratch.win_vals.as_buf()),
+                            None,
+                            self.scratch.logits.as_buf(),
+                            count,
+                            h,
+                            self.cfg.vocab,
+                            self.cfg.unpadded_vocab,
+                            false,
+                            self.cfg.final_logit_softcap,
+                            n_tiles,
+                        );
+                    }
                 }
                 ChunkMode::EmitLast { need_logits } => {
                     let last_normed = final_all.at((count - 1) * h * 4);
-                    if need_logits {
+                    if need_logits || self.head_lora.is_some() {
                         self.tape.project(
                             self.lm_head,
                             last_normed,
@@ -3045,6 +3580,15 @@ impl Inkling2 {
                             self.scratch.logits.as_buf(),
                             1,
                             false,
+                        );
+                        emit_dense_lora(
+                            &mut self.tape,
+                            self.lora_buf.as_ref(),
+                            self.scratch.lora_tmp.as_buf(),
+                            last_normed,
+                            self.scratch.logits.as_buf(),
+                            self.head_lora,
+                            1,
                         );
                         self.tape.logit_softcap_greedy(
                             self.scratch.logits.as_buf(),
@@ -3134,23 +3678,27 @@ impl Inkling2 {
                             0.0,
                         );
                     }
-                    self.tape.lm_head_batch(
-                        self.lm_head,
-                        self.scratch.x_norm[0].as_buf(),
-                        self.scratch.x_h.as_buf(),
-                        self.scratch.x_sum.as_buf(),
-                        Some(self.scratch.win_ids.as_buf()),
-                        Some(self.scratch.win_vals.as_buf()),
-                        None,
-                        self.scratch.logits.as_buf(),
-                        count,
-                        h,
-                        self.cfg.vocab,
-                        self.cfg.unpadded_vocab,
-                        false,
-                        self.cfg.final_logit_softcap,
-                        n_tiles,
-                    );
+                    if self.head_lora.is_some() {
+                        self.encode_lm_head_verify_lora(self.scratch.x_norm[0].as_buf(), count, n_tiles);
+                    } else {
+                        self.tape.lm_head_batch(
+                            self.lm_head,
+                            self.scratch.x_norm[0].as_buf(),
+                            self.scratch.x_h.as_buf(),
+                            self.scratch.x_sum.as_buf(),
+                            Some(self.scratch.win_ids.as_buf()),
+                            Some(self.scratch.win_vals.as_buf()),
+                            None,
+                            self.scratch.logits.as_buf(),
+                            count,
+                            h,
+                            self.cfg.vocab,
+                            self.cfg.unpadded_vocab,
+                            false,
+                            self.cfg.final_logit_softcap,
+                            n_tiles,
+                        );
+                    }
                 }
                 ChunkMode::EmitLast { need_logits } => {
                     // Final Block AttentionResidual + final RMSNorm (fused on decode!) + lm_head (last token only)
@@ -3182,7 +3730,7 @@ impl Inkling2 {
                             1, h, eps, 0.0,
                         );
                     }
-                    if need_logits {
+                    if need_logits || self.head_lora.is_some() {
                         self.tape.project(
                             self.lm_head,
                             self.scratch.x_norm[0].as_buf(),
@@ -3191,6 +3739,15 @@ impl Inkling2 {
                             self.scratch.logits.as_buf(),
                             1,
                             false,
+                        );
+                        emit_dense_lora(
+                            &mut self.tape,
+                            self.lora_buf.as_ref(),
+                            self.scratch.lora_tmp.as_buf(),
+                            self.scratch.x_norm[0].as_buf(),
+                            self.scratch.logits.as_buf(),
+                            self.head_lora,
+                            1,
                         );
                         self.tape.logit_softcap_greedy(
                             self.scratch.logits.as_buf(),
