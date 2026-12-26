@@ -3,7 +3,7 @@
 
 use inferrax::{
     ActQuantMode, Checkpoint, DFlash2, KvCacheMode, QuantFormat, Server, greedy_token,
-    cli::{ChatArgs, ServeArgs, parse_byte_size, parse_token_count},
+    cli::{ChatArgs, ServeArgs, parse_bool_flag, parse_byte_size, parse_token_count},
     harness::{
         HarnessLaunchContext, forward_signal_to_active_child, preflight_executable,
         resolve_harness, spawn_harness,
@@ -172,8 +172,19 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
+    let mut after_sep = false;
     while i < raw_args.len() {
         let tok = raw_args[i].as_str();
+        if after_sep {
+            positional.push(tok);
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
         if !tok.starts_with('-') {
             positional.push(tok);
             i += 1;
@@ -200,10 +211,10 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         };
         match flag {
             "--offline" => {
-                offline = eq_val.map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
+                offline = parse_bool_flag(flag, eq_val)?;
             }
             "--no-draft" => {
-                no_draft = eq_val.map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"));
+                no_draft = parse_bool_flag(flag, eq_val)?;
             }
             "--quant" | "--model-format" => {
                 if target_quant.is_some() {
@@ -228,7 +239,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 }
                 kv_cache = Some(KvCacheMode::parse(next_val(&mut i)?)?);
             }
-            "--max-model-len" => {
+            "--max-model-len" if is_batch => {
                 if max_model_len.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
@@ -314,7 +325,8 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         target_quant.flatten(),
     )?;
     let dir = resolved.model_path.as_path();
-    let mut resolved_draft = if no_draft {
+    let disable_draft = no_draft || lookahead == Some(0);
+    let mut resolved_draft = if disable_draft {
         None
     } else if let Some(dspec) = &draft_spec {
         Some(resolve_cli_model(dspec, None, offline, draft_fmt)?.model_path)
@@ -348,6 +360,18 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
             let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp8);
             model.set_mtp_path(dpath, fmt)?;
             resolved_draft = None;
+        } else if !is_batch && draft_spec.is_none() && Checkpoint::is_dflash2_dir(dpath) {
+            // Single-sequence commands (`generate`/`decode`/`bench-decode`) do not run external
+            // DFlash2 drafters; ignore an auto-detected companion `draft/` dir (and fall back to
+            // bundled `mtp.safetensors` for Inkling-2 MTP targets when present).
+            resolved_draft = None;
+            if model.is_inkling2_mtp_target() {
+                let mtp_path = dir.join("mtp.safetensors");
+                if mtp_path.is_file() {
+                    let fmt = draft_fmt.unwrap_or(QuantFormat::MxFp8);
+                    model.set_mtp_path(&mtp_path, fmt)?;
+                }
+            }
         }
     }
     if is_batch {
@@ -459,7 +483,13 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     let flush_live = |tok: &Tokenizer, ids: &[u32], emitted: &mut usize, eof: bool| -> Result<(), String> {
         let full = decode(tok, ids)?;
         if full.len() > *emitted {
-            let delta = &full[*emitted..];
+            // Guard against BPE/SentencePiece normalization shifting a multi-byte UTF-8 boundary.
+            let start = if full.is_char_boundary(*emitted) {
+                *emitted
+            } else {
+                full.ceil_char_boundary(*emitted)
+            };
+            let delta = &full[start..];
             let safe_end = if !eof && delta.ends_with('\u{FFFD}') {
                 delta
                     .char_indices()
@@ -474,7 +504,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 let mut out = io::stdout();
                 let _ = out.write_all(delta[..safe_end].as_bytes());
                 let _ = out.flush();
-                *emitted += safe_end;
+                *emitted = start + safe_end;
             }
         }
         Ok(())
@@ -670,7 +700,8 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
         args.offline,
         args.target_quant,
     )?;
-    let resolved_draft = if args.no_draft {
+    let disable_draft = args.no_draft || (args.lookahead_explicit && args.lookahead == 0);
+    let resolved_draft = if disable_draft {
         None
     } else if let Some(draft_spec) = &args.draft {
         let rd = resolve_cli_model(draft_spec, None, args.offline, Some(args.draft_format))?;
@@ -761,6 +792,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
     // Ollama-style launcher mode: keep `inferrax` serving in the background, configure the
     // external agent CLI, hand over the terminal to it, and tear down cleanly when it exits.
     if launch_child {
+        inferrax::clear_interrupt();
         let shutdown = server.shutdown_handle();
         let model_name_disp = cfg.model_name.clone();
         let max_len_disp = server.max_model_len();
@@ -1134,7 +1166,8 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         args.target_quant,
     )?;
     let dir = resolved.model_path.as_path();
-    let draft_dir = if args.no_draft {
+    let disable_draft = args.no_draft || (args.lookahead_explicit && args.lookahead == 0);
+    let draft_dir = if disable_draft {
         None
     } else if let Some(dspec) = &args.draft {
         let rd = resolve_cli_model(dspec, None, args.offline, Some(args.draft_format))?;

@@ -61,8 +61,36 @@ const MAX_HEADER_JSON_BYTES: u64 = 128 << 20;
 const MANIFEST_FILENAME: &str = "manifest.rax.json";
 
 #[inline]
+const fn checked_align256_u64(n: u64) -> Option<u64> {
+    match n.checked_add(255) {
+        Some(v) => Some(v & !255),
+        None => None,
+    }
+}
+
+#[inline]
 const fn align256_u64(n: u64) -> u64 {
-    (n + 255) & !255
+    match checked_align256_u64(n) {
+        Some(v) => v,
+        None => u64::MAX & !255,
+    }
+}
+
+fn validate_asset_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains('\r')
+        || name.contains('\n')
+    {
+        return Err(format!("invalid .rax asset name '{name}'"));
+    }
+    let mut comps = Path::new(name).components();
+    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+        return Err(format!("invalid .rax asset name '{name}'"));
+    }
+    Ok(())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -81,34 +109,43 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-pub(crate) fn dtype_to_str(dtype: Dtype) -> &'static str {
+pub(crate) fn dtype_to_str(dtype: Dtype) -> Result<&'static str, String> {
     match dtype {
-        Dtype::BOOL => "BOOL",
-        Dtype::U8 => "U8",
-        Dtype::I8 => "I8",
-        Dtype::F8_E5M2 => "F8_E5M2",
-        Dtype::F8_E4M3 => "F8_E4M3",
-        Dtype::I16 => "I16",
-        Dtype::U16 => "U16",
-        Dtype::F16 => "F16",
-        Dtype::BF16 => "BF16",
-        Dtype::I32 => "I32",
-        Dtype::U32 => "U32",
-        Dtype::F32 => "F32",
-        Dtype::F64 => "F64",
-        Dtype::I64 => "I64",
-        Dtype::U64 => "U64",
-        _ => "U8",
+        Dtype::BOOL => Ok("BOOL"),
+        Dtype::F4 => Ok("F4"),
+        Dtype::F6_E2M3 => Ok("F6_E2M3"),
+        Dtype::F6_E3M2 => Ok("F6_E3M2"),
+        Dtype::U8 => Ok("U8"),
+        Dtype::I8 => Ok("I8"),
+        Dtype::F8_E5M2 => Ok("F8_E5M2"),
+        Dtype::F8_E4M3 => Ok("F8_E4M3"),
+        Dtype::F8_E8M0 => Ok("F8_E8M0"),
+        Dtype::I16 => Ok("I16"),
+        Dtype::U16 => Ok("U16"),
+        Dtype::F16 => Ok("F16"),
+        Dtype::BF16 => Ok("BF16"),
+        Dtype::I32 => Ok("I32"),
+        Dtype::U32 => Ok("U32"),
+        Dtype::F32 => Ok("F32"),
+        Dtype::C64 => Ok("C64"),
+        Dtype::F64 => Ok("F64"),
+        Dtype::I64 => Ok("I64"),
+        Dtype::U64 => Ok("U64"),
+        other => Err(format!("unsupported .rax tensor dtype '{other:?}'")),
     }
 }
 
 pub(crate) fn str_to_dtype(s: &str) -> Result<Dtype, String> {
     match s {
         "BOOL" => Ok(Dtype::BOOL),
+        "F4" => Ok(Dtype::F4),
+        "F6_E2M3" => Ok(Dtype::F6_E2M3),
+        "F6_E3M2" => Ok(Dtype::F6_E3M2),
         "U8" => Ok(Dtype::U8),
         "I8" => Ok(Dtype::I8),
         "F8_E5M2" => Ok(Dtype::F8_E5M2),
         "F8_E4M3" => Ok(Dtype::F8_E4M3),
+        "F8_E8M0" => Ok(Dtype::F8_E8M0),
         "I16" => Ok(Dtype::I16),
         "U16" => Ok(Dtype::U16),
         "F16" => Ok(Dtype::F16),
@@ -116,6 +153,7 @@ pub(crate) fn str_to_dtype(s: &str) -> Result<Dtype, String> {
         "I32" => Ok(Dtype::I32),
         "U32" => Ok(Dtype::U32),
         "F32" => Ok(Dtype::F32),
+        "C64" => Ok(Dtype::C64),
         "F64" => Ok(Dtype::F64),
         "I64" => Ok(Dtype::I64),
         "U64" => Ok(Dtype::U64),
@@ -194,11 +232,10 @@ impl RaxFixedHeader {
         if header_len == 0 || header_len > MAX_HEADER_JSON_BYTES {
             return Err(format!("invalid .rax header_len {header_len}"));
         }
-        let min_data_off = align256_u64(
-            header_offset
-                .checked_add(header_len)
-                .ok_or("overflow computing .rax header end")?,
-        );
+        let min_data_off = header_offset
+            .checked_add(header_len)
+            .and_then(checked_align256_u64)
+            .ok_or("overflow computing .rax header end")?;
         if data_offset < min_data_off || !data_offset.is_multiple_of(RAX_ALIGNMENT as u64) {
             return Err(format!(
                 "misaligned .rax data_offset {data_offset} (must be >= {min_data_off} and 256-byte aligned)"
@@ -618,6 +655,14 @@ impl RaxReader {
         if !manifest_path.is_file() {
             if let Some(single) = find_single_rax_in_dir(path) {
                 let mut reader = unsafe { Self::open(&single) }?;
+                if reader.shards[0].fixed.shard_count != 1 {
+                    return Err(format!(
+                        "incomplete sharded .rax directory {}: missing {MANIFEST_FILENAME} (found shard {}/{} only)",
+                        path.display(),
+                        reader.shards[0].fixed.shard_index + 1,
+                        reader.shards[0].fixed.shard_count
+                    ));
+                }
                 reader.root = path.to_path_buf();
                 return Ok(reader);
             }
@@ -644,6 +689,7 @@ impl RaxReader {
         let mut shards = Vec::with_capacity(manifest.shards.len());
         let mut tensor_index = HashMap::new();
         let mut tensor_order = Vec::new();
+        let mut total_shard_bytes = 0u64;
         let expected_shard_count = manifest.shards.len();
         for (expected_idx, se) in manifest.shards.iter().enumerate() {
             validate_safe_filename(&se.filename)?;
@@ -673,12 +719,21 @@ impl RaxReader {
                     se.filename, expected_idx, shard.fixed.shard_index
                 ));
             }
+            if hex_encode(&shard.fixed.payload_sha256) != se.payload_sha256 {
+                return Err(format!(
+                    "shard {} payload SHA-256 mismatch with {MANIFEST_FILENAME}",
+                    se.filename
+                ));
+            }
             if shard.header.tensors.len() != se.tensor_count {
                 return Err(format!(
                     "shard {} tensor_count mismatch: manifest={}, file={}",
                     se.filename, se.tensor_count, shard.header.tensors.len()
                 ));
             }
+            total_shard_bytes = total_shard_bytes
+                .checked_add(shard.fixed.file_size)
+                .ok_or("overflow computing total .rax shard bytes")?;
             for (ti, desc) in shard.header.tensors.iter().enumerate() {
                 if tensor_index
                     .insert(desc.name.clone(), (expected_idx, ti))
@@ -689,6 +744,41 @@ impl RaxReader {
                 tensor_order.push((desc.name.clone(), expected_idx, ti));
             }
             shards.push(shard);
+        }
+        if manifest.total_tensors != tensor_order.len() {
+            return Err(format!(
+                "{MANIFEST_FILENAME} total_tensors mismatch: manifest={}, loaded={}",
+                manifest.total_tensors,
+                tensor_order.len()
+            ));
+        }
+        if manifest.total_bytes != total_shard_bytes {
+            return Err(format!(
+                "{MANIFEST_FILENAME} total_bytes mismatch: manifest={}, loaded={}",
+                manifest.total_bytes, total_shard_bytes
+            ));
+        }
+        if manifest.tensor_map.len() != tensor_order.len() {
+            return Err(format!(
+                "{MANIFEST_FILENAME} tensor_map length mismatch: manifest={}, loaded={}",
+                manifest.tensor_map.len(),
+                tensor_order.len()
+            ));
+        }
+        for (name, &mapped_shard) in &manifest.tensor_map {
+            match tensor_index.get(name) {
+                Some(&(actual_shard, _)) if actual_shard == mapped_shard => {}
+                Some(&(actual_shard, _)) => {
+                    return Err(format!(
+                        "{MANIFEST_FILENAME} maps tensor '{name}' to shard {mapped_shard}, but found in shard {actual_shard}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{MANIFEST_FILENAME} references missing tensor '{name}'"
+                    ));
+                }
+            }
         }
 
         Ok(Self {
@@ -757,10 +847,7 @@ impl RaxReader {
 
     /// Read an embedded asset (zero-copy borrow from shard 0) or companion file in a sharded directory.
     pub fn asset_bytes(&self, name: &str) -> Result<Option<Cow<'_, [u8]>>, String> {
-        let mut comps = Path::new(name).components();
-        if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
-            return Err(format!("invalid .rax asset name '{name}'"));
-        }
+        validate_asset_name(name)?;
         if let Some(desc) = self.shards[0].header.assets.get(name) {
             let start = (self.shards[0].fixed.data_offset + desc.offset) as usize;
             let end = start + desc.byte_len as usize;
@@ -1101,8 +1188,9 @@ unsafe fn open_single_shard(path: &Path) -> Result<OpenedShard, String> {
         ));
     }
 
-    // Validate all tensor and asset bounds and 256-byte alignments up front.
+    // Validate all tensor and asset names, bounds, and 256-byte alignments up front.
     for (aname, asset) in &header.assets {
+        validate_asset_name(aname)?;
         if !asset.offset.is_multiple_of(RAX_ALIGNMENT as u64) {
             return Err(format!("asset '{aname}' offset {} is not 256-byte aligned", asset.offset));
         }
@@ -1139,6 +1227,12 @@ unsafe fn open_single_shard(path: &Path) -> Result<OpenedShard, String> {
                 let expected_bits = elems
                     .checked_mul(dt.bitsize())
                     .ok_or_else(|| format!("byte size overflow for tensor '{}'", t.name))?;
+                if !expected_bits.is_multiple_of(8) {
+                    return Err(format!(
+                        "raw tensor '{}' bit size {expected_bits} is not byte-aligned for {:?} {:?}",
+                        t.name, dt, t.shape
+                    ));
+                }
                 let expected_bytes = expected_bits / 8;
                 if t.byte_len as usize != expected_bytes {
                     return Err(format!(
@@ -1174,11 +1268,11 @@ unsafe fn open_single_shard(path: &Path) -> Result<OpenedShard, String> {
                     ));
                 }
                 let layout = fmt.layout(*rows, *cols)?;
-                if t.byte_len as usize != layout.total_bytes
-                    || *scales_offset as usize != layout.scales_offset
-                    || *scales_bytes as usize != layout.scales_bytes
-                    || *biases_offset as usize != layout.biases_offset
-                    || *biases_bytes as usize != layout.biases_bytes
+                if t.byte_len != layout.total_bytes as u64
+                    || *scales_offset != layout.scales_offset as u64
+                    || *scales_bytes != layout.scales_bytes as u64
+                    || *biases_offset != layout.biases_offset as u64
+                    || *biases_bytes != layout.biases_bytes as u64
                 {
                     return Err(format!(
                         "pre-packed tensor '{}' layout mismatch for {} [{rows}, {cols}]",
@@ -1255,6 +1349,11 @@ impl RaxWriter {
         shard_count: u32,
         sharded: bool,
     ) -> Result<Self, String> {
+        if shard_count == 0 || shard_index >= shard_count {
+            return Err(format!(
+                "invalid .rax shard metadata: index={shard_index}, count={shard_count}"
+            ));
+        }
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -1357,6 +1456,7 @@ impl RaxWriter {
 
     /// Embed a companion file (e.g. `tokenizer.json`, `chat_template.jinja`) inside the `.rax` file.
     pub fn add_asset(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        validate_asset_name(name)?;
         let (offset, sha256) = self.write_aligned_payload(bytes)?;
         self.assets.insert(
             name.to_owned(),
@@ -1380,14 +1480,21 @@ impl RaxWriter {
         if !self.seen_tensors.insert(name.to_owned()) {
             return Err(format!("duplicate tensor '{name}' in RaxWriter"));
         }
+        let dt_str = dtype_to_str(dtype)?.to_owned();
         let elems: usize = shape
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| format!("shape overflow for '{name}'"))?;
-        let expected = elems
+        let expected_bits = elems
             .checked_mul(dtype.bitsize())
-            .ok_or_else(|| format!("byte size overflow for '{name}'"))?
-            / 8;
+            .ok_or_else(|| format!("byte size overflow for '{name}'"))?;
+        if !expected_bits.is_multiple_of(8) {
+            return Err(format!(
+                "raw tensor '{name}' bit size {expected_bits} is not byte-aligned for {:?} {:?}",
+                dtype, shape
+            ));
+        }
+        let expected = expected_bits / 8;
         if bytes.len() != expected {
             return Err(format!(
                 "raw tensor '{name}' byte length {} != expected {} for {:?} {:?}",
@@ -1398,7 +1505,6 @@ impl RaxWriter {
             ));
         }
         let (offset, sha256) = self.write_aligned_payload(bytes)?;
-        let dt_str = dtype_to_str(dtype).to_owned();
         *self
             .quant_summary
             .entry(format!("raw:{dt_str}"))
@@ -1487,9 +1593,14 @@ impl RaxWriter {
         let header_sha256 = sha256_bytes(&header_json);
         let header_offset = RAX_FIXED_HEADER_LEN as u64;
         let header_len = header_json.len() as u64;
-        let data_offset = align256_u64(header_offset + header_len);
+        let data_offset = header_offset
+            .checked_add(header_len)
+            .and_then(checked_align256_u64)
+            .ok_or("overflow computing .rax data_offset")?;
         let data_len = self.payload_len;
-        let file_size = data_offset + data_len;
+        let file_size = data_offset
+            .checked_add(data_len)
+            .ok_or("overflow computing .rax file_size")?;
 
         let mut flags = RAX_FLAG_SHA256;
         if self.sharded {
@@ -1512,8 +1623,9 @@ impl RaxWriter {
             payload_sha256,
         };
 
+        let out_seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let out_tmp_name = format!(
-            ".{}.{}.final.tmp",
+            ".{}.{}.{out_seq}.final.tmp",
             self.out_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1943,11 +2055,16 @@ pub fn pack_checkpoint(
         let mtp_src = src_dir.join("mtp.safetensors");
         if mtp_src.is_file() {
             let mtp_dst = dst.join("mtp.safetensors");
-            if mtp_src != mtp_dst {
+            if !same_existing_path(&mtp_src, &mtp_dst) {
                 fs::copy(&mtp_src, &mtp_dst)
                     .map_err(|e| format!("copying {}: {e}", mtp_dst.display()))?;
             }
             companion_files.insert("mtp.safetensors".to_owned(), "mtp.safetensors".to_owned());
+        }
+        let draft_src = src_dir.join("draft");
+        if draft_src.is_dir() && is_dflash_draft_dir(&draft_src) {
+            let draft_dst = dst.join("draft");
+            copy_companion_draft_dir(&draft_src, &draft_dst, &mut companion_files)?;
         }
     }
 
@@ -1985,7 +2102,98 @@ pub fn pack_checkpoint(
     })
 }
 
+fn same_existing_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn read_dflash_draft_config(draft_dir: &Path) -> Option<Value> {
+    let cfg_p = draft_dir.join("config.json");
+    if cfg_p.is_file() {
+        if let Ok(bytes) = fs::read(&cfg_p) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                if val.get("dflash_config").is_some_and(Value::is_object) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    if is_rax_path(draft_dir) {
+        if let Ok(reader) = unsafe { RaxReader::open(draft_dir) } {
+            let cfg = reader.config();
+            if cfg.get("dflash_config").is_some_and(Value::is_object) {
+                return Some(cfg.clone());
+            }
+        }
+    }
+    None
+}
+
+fn is_dflash_draft_dir(draft_dir: &Path) -> bool {
+    read_dflash_draft_config(draft_dir).is_some()
+}
+
+fn copy_companion_draft_dir(
+    src: &Path,
+    dst: &Path,
+    companion_files: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("creating {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if name_s.starts_with('.') || name_s.ends_with(".tmp") || name_s.ends_with(".incomplete") {
+            continue;
+        }
+        let sp = entry.path();
+        if !sp.is_file() {
+            continue;
+        }
+        let dp = dst.join(name_s);
+        if !same_existing_path(&sp, &dp) {
+            fs::copy(&sp, &dp).map_err(|e| format!("copying {}: {e}", dp.display()))?;
+        }
+        let rel = format!("draft/{name_s}");
+        companion_files.insert(rel.clone(), rel);
+    }
+    Ok(())
+}
+
 fn detect_draft_meta(ckpt: &Checkpoint, src_dir: &Path, check_dir: bool) -> Option<RaxDraftMeta> {
+    if check_dir {
+        let draft_dir = src_dir.join("draft");
+        if draft_dir.is_dir() {
+            if let Some(dcfg) = read_dflash_draft_config(&draft_dir) {
+                let dflash_cfg = dcfg.get("dflash_config").cloned();
+                let lookahead = dflash_cfg
+                    .as_ref()
+                    .and_then(|v| v.get("block_size"))
+                    .and_then(Value::as_u64)
+                    .map(|b| (b as usize).saturating_sub(1))
+                    .filter(|&n| n > 0);
+                let rec_quant = if ckpt.is_inkling2_mtp_target() {
+                    "mxfp8"
+                } else {
+                    "mxfp4"
+                };
+                return Some(RaxDraftMeta {
+                    kind: "dflash2".to_owned(),
+                    companion_file: Some("draft".to_owned()),
+                    recommended_quant: Some(rec_quant.to_owned()),
+                    lookahead,
+                    config: dflash_cfg,
+                });
+            }
+        }
+    }
     if ckpt.is_inkling2_mtp_target() {
         let companion = (check_dir && src_dir.join("mtp.safetensors").is_file())
             .then(|| "mtp.safetensors".to_owned());

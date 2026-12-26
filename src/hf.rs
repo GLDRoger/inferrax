@@ -34,6 +34,7 @@ const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 const USER_AGENT: &str = concat!("inferrax/", env!("CARGO_PKG_VERSION"));
 const IO_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_REDIRECTS: usize = 10;
+const MAX_RETRIES: usize = 3;
 const LFS_FALLBACK_THRESHOLD: u64 = 10 * 1024 * 1024;
 
 // ============================================================================
@@ -229,14 +230,29 @@ fn validate_commit_sha(sha: &str) -> Result<(), String> {
 }
 
 fn validate_rel_subpath(sub: &str) -> Result<(), String> {
+    if sub.is_empty()
+        || sub.starts_with('/')
+        || sub.ends_with('/')
+        || sub.contains('\\')
+        || sub.contains('\0')
+        || sub.contains('\r')
+        || sub.contains('\n')
+    {
+        return Err(format!("invalid HF subpath '{sub}'"));
+    }
     let p = Path::new(sub);
     if p.is_absolute() {
         return Err(format!("HF subpath must be relative: '{sub}'"));
     }
+    let mut has_any = false;
     for c in p.components() {
-        if !matches!(c, Component::Normal(_)) {
-            return Err(format!("invalid HF subpath '{sub}'"));
+        match c {
+            Component::Normal(_) => has_any = true,
+            _ => return Err(format!("invalid HF subpath '{sub}'")),
         }
+    }
+    if !has_any {
+        return Err(format!("invalid HF subpath '{sub}'"));
     }
     Ok(())
 }
@@ -557,7 +573,8 @@ pub fn resolve_hf_repo(repo: &HfRepoSpec, opts: &HfOptions) -> Result<ResolvedMo
         Some(sub) => snap_dir.join(sub),
         None => snap_dir.clone(),
     };
-    let companion_draft = detect_companion_draft(&snap_dir);
+    let companion_draft = detect_companion_draft(&model_path)
+        .or_else(|| detect_companion_draft(&snap_dir));
 
     Ok(ResolvedModel {
         model_path,
@@ -774,7 +791,8 @@ fn try_resolve_cached_inner(
     if let Some(sub) = subpath {
         let target = snap_dir.join(sub);
         if target.exists() && is_complete_cached_checkpoint(&target) {
-            return Some((commit_sha, target, companion));
+            let sub_companion = detect_companion_draft(&target).or(companion);
+            return Some((commit_sha, target, sub_companion));
         }
         return None;
     }
@@ -845,7 +863,11 @@ fn is_complete_cached_checkpoint(path: &Path) -> bool {
         if let Ok(bytes) = fs::read(&manifest_p) {
             if let Ok(m) = serde_json::from_slice::<RaxManifest>(&bytes) {
                 return !m.shards.is_empty()
-                    && m.shards.iter().all(|s| path.join(&s.filename).is_file());
+                    && m.shards.iter().all(|s| {
+                        validate_rel_subpath(&s.filename).is_ok()
+                            && !s.filename.contains('/')
+                            && path.join(&s.filename).is_file()
+                    });
             }
         }
         return false;
@@ -891,7 +913,9 @@ fn is_complete_cached_checkpoint(path: &Path) -> bool {
                     let shards: BTreeSet<&str> =
                         map.values().filter_map(Value::as_str).collect();
                     return !shards.is_empty()
-                        && shards.iter().all(|f| path.join(f).is_file());
+                        && shards.iter().all(|f| {
+                            validate_rel_subpath(f).is_ok() && path.join(f).is_file()
+                        });
                 }
             }
         }
@@ -908,26 +932,41 @@ fn detect_companion_draft(path: &Path) -> Option<PathBuf> {
     // and 321 tok/s on Qwen4) when both `draft/` and `mtp.safetensors` are present; users can still
     // select DSpark explicitly via `--draft <repo>:mtp.safetensors`.
     let draft_dir = path.join("draft");
-    if draft_dir.is_dir() && draft_dir.join("config.json").is_file() {
-        return Some(draft_dir);
+    if draft_dir.is_dir() {
+        let has_dflash_cfg = fs::read(draft_dir.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v.get("dflash_config").is_some_and(Value::is_object));
+        if has_dflash_cfg || crate::Checkpoint::is_dflash2_dir(&draft_dir) {
+            return Some(draft_dir);
+        }
     }
     let mtp = path.join("mtp.safetensors");
     if mtp.is_file() {
         // Only auto-attach `mtp.safetensors` when config declares an Inkling-2 MTP target.
-        let cfg_p = path.join("config.json");
-        let is_ink_mtp = fs::read(&cfg_p)
+        let cfg_val = fs::read(path.join("config.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .is_some_and(|v| {
-                let mt = v.get("model_type").and_then(Value::as_str).unwrap_or("");
-                let tmt = v
-                    .get("text_config")
-                    .and_then(|t| t.get("model_type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                (mt.starts_with("inkling2") || tmt.starts_with("inkling2"))
-                    && v.get("mtp_config").is_some_and(Value::is_object)
+            .or_else(|| {
+                if rax::is_rax_path(path) {
+                    // SAFETY: reading immutable checkpoint config metadata.
+                    unsafe { rax::RaxReader::open(path) }
+                        .ok()
+                        .map(|r| r.config().clone())
+                } else {
+                    None
+                }
             });
+        let is_ink_mtp = cfg_val.is_some_and(|v| {
+            let mt = v.get("model_type").and_then(Value::as_str).unwrap_or("");
+            let tmt = v
+                .get("text_config")
+                .and_then(|t| t.get("model_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (mt.starts_with("inkling2") || tmt.starts_with("inkling2"))
+                && v.get("mtp_config").is_some_and(Value::is_object)
+        });
         if is_ink_mtp {
             return Some(mtp);
         }
@@ -998,6 +1037,11 @@ fn download_repo_file(
         if existing > total {
             existing = 0;
             let _ = fs::remove_file(&incomplete_path);
+        } else if existing == total && existing > 0 && !etag_raw.trim().is_empty() {
+            fs::rename(&incomplete_path, &blob_path)
+                .map_err(|e| format!("finalizing {}: {e}", blob_path.display()))?;
+            link_snapshot_blob(&snap_path, &blob_path, rfilename)?;
+            return Ok(snap_path);
         }
     }
 
@@ -1007,8 +1051,29 @@ fn download_repo_file(
     }
 
     let mut resp = client.open_get_stream(&url, token, &extra_headers)?;
+    if resp.status == 416 && existing > 0 {
+        let range_total = parse_content_range_total(resp.header("content-range"));
+        if expected_size == Some(existing) || range_total == Some(existing) {
+            // Already complete in `.incomplete`!
+            fs::rename(&incomplete_path, &blob_path)
+                .map_err(|e| format!("finalizing {}: {e}", blob_path.display()))?;
+            link_snapshot_blob(&snap_path, &blob_path, rfilename)?;
+            return Ok(snap_path);
+        }
+        // Oversized/stale `.incomplete` when HEAD didn't provide size: discard and restart from 0.
+        let _ = fs::remove_file(&incomplete_path);
+        existing = 0;
+        resp = client.open_get_stream(&url, token, &[])?;
+    }
     let (mut file, mut downloaded, total_size) = match resp.status {
         206 => {
+            if let Some((Some(start), _)) = parse_content_range(resp.header("content-range")) {
+                if start != existing {
+                    return Err(format!(
+                        "server returned unexpected Content-Range start {start} (expected {existing}) for {rfilename}"
+                    ));
+                }
+            }
             let f = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1024,13 +1089,6 @@ fn download_repo_file(
                 .map_err(|e| format!("creating {}: {e}", incomplete_path.display()))?;
             let total = resp.content_length.or(expected_size);
             (f, 0u64, total)
-        }
-        416 if existing > 0 && expected_size == Some(existing) => {
-            // Already complete in `.incomplete`!
-            fs::rename(&incomplete_path, &blob_path)
-                .map_err(|e| format!("finalizing {}: {e}", blob_path.display()))?;
-            link_snapshot_blob(&snap_path, &blob_path, rfilename)?;
-            return Ok(snap_path);
         }
         code => {
             return Err(format_hf_http_error(code, &url, &resp.read_body_lossy()));
@@ -1129,13 +1187,29 @@ fn sanitize_etag(raw: &str, rfilename: &str, commit_sha: &str) -> String {
     hex_encode(&h.finalize())
 }
 
+fn parse_content_range(header: Option<&str>) -> Option<(Option<u64>, Option<u64>)> {
+    let h = header?.trim();
+    let rest = h
+        .strip_prefix("bytes ")
+        .or_else(|| h.strip_prefix("BYTES "))?
+        .trim();
+    let (range_part, total_part) = rest.rsplit_once('/')?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    let start = if range_part.trim() == "*" {
+        None
+    } else {
+        let (s, _) = range_part.split_once('-')?;
+        Some(s.trim().parse::<u64>().ok()?)
+    };
+    Some((start, total))
+}
+
 fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
-    let h = header?;
-    let (_, total) = h.rsplit_once('/')?;
-    if total.trim() == "*" {
-        return None;
-    }
-    total.trim().parse().ok()
+    parse_content_range(header).and_then(|(_, total)| total)
 }
 
 // ============================================================================
@@ -1437,12 +1511,34 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
                             f.rel_path
                         ));
                     }
+                    let expected_parts = if f.size == 0 {
+                        1u64
+                    } else {
+                        f.size.div_ceil(chunk_size)
+                    };
+                    if parts.len() as u64 != expected_parts {
+                        return Err(format!(
+                            "LFS multipart response returned {} part URL(s), expected {} for {} ({} bytes, chunk_size={})",
+                            parts.len(),
+                            expected_parts,
+                            f.rel_path,
+                            f.size,
+                            chunk_size
+                        ));
+                    }
                     let mut uploaded_so_far = 0u64;
-                    for (part_idx, (_, part_url)) in parts.into_iter().enumerate() {
+                    for (part_idx, (part_num, part_url)) in parts.into_iter().enumerate() {
+                        let expected_num = part_idx + 1;
+                        if part_num != expected_num {
+                            return Err(format!(
+                                "LFS multipart part numbering mismatch: expected part {expected_num}, got {part_num} for {}",
+                                f.rel_path
+                            ));
+                        }
                         let offset = (part_idx as u64)
                             .checked_mul(chunk_size)
                             .ok_or("LFS multipart byte offset overflow")?;
-                        if offset >= f.size {
+                        if f.size > 0 && offset >= f.size {
                             return Err(format!(
                                 "LFS multipart part {} offset {offset} exceeds file size {} for {}",
                                 part_idx + 1,
@@ -1498,15 +1594,25 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
                             "etag": etag,
                         }));
                     }
+                    if uploaded_so_far != f.size {
+                        return Err(format!(
+                            "LFS multipart uploaded {uploaded_so_far} of {} bytes for {}",
+                            f.size, f.rel_path
+                        ));
+                    }
                     if let Some(complete_href) = upload.get("href").and_then(Value::as_str) {
                         let complete_body = json!({
                             "oid": oid,
                             "parts": multipart_etags,
                         });
+                        let comp_token = same_origin_token(&endpoint, complete_href, token);
                         let comp_resp = client.post_bytes(
                             complete_href,
-                            None,
-                            &[("Content-Type", "application/json")],
+                            comp_token,
+                            &[
+                                ("Accept", "application/vnd.git-lfs+json"),
+                                ("Content-Type", "application/json"),
+                            ],
                             complete_body.to_string().as_bytes(),
                         )?;
                         if !(200..300).contains(&comp_resp.status) {
@@ -1581,10 +1687,18 @@ fn push_prepared_root(root: &Path, opts: &PushOptions, token: &str) -> Result<Pu
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_str()))
                         .collect();
+                    let has_auth_hdr = vheaders
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+                    let verify_token = if has_auth_hdr {
+                        None
+                    } else {
+                        same_origin_token(&endpoint, verify_href, token)
+                    };
                     let verify_body = json!({ "oid": oid, "size": f.size }).to_string();
                     let vresp = client.post_bytes(
                         verify_href,
-                        None,
+                        verify_token,
                         &vheaders_ref,
                         verify_body.as_bytes(),
                     )?;
@@ -1779,10 +1893,70 @@ struct ParsedUrl {
     path_and_query: String,
 }
 
+fn same_origin_token<'a>(endpoint: &str, target_url: &str, token: &'a str) -> Option<&'a str> {
+    let ep = ParsedUrl::parse(endpoint).ok()?;
+    let target = ParsedUrl::parse(target_url).ok()?;
+    ep.same_origin(&target).then_some(token)
+}
+
+fn validate_http_header(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains(['\r', '\n', '\0', ':', ' ', '\t'])
+        || value.contains(['\r', '\n', '\0'])
+    {
+        return Err(format!("invalid HTTP header '{name}'"));
+    }
+    Ok(())
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn retry_backoff(headers: &BTreeMap<String, String>, attempt: usize) -> Option<Duration> {
+    if attempt >= MAX_RETRIES {
+        return None;
+    }
+    if let Some(ra) = headers.get("retry-after") {
+        if let Ok(secs) = ra.trim().parse::<u64>() {
+            return Some(Duration::from_secs(secs.min(10)));
+        }
+    }
+    Some(Duration::from_millis(250u64 << attempt))
+}
+
+fn normalize_url_path(raw: &str) -> String {
+    let (path, query) = match raw.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw, None),
+    };
+    let trailing_slash = path.ends_with('/') && path.len() > 1;
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = format!("/{}", segs.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
 impl ParsedUrl {
     fn parse(raw: &str) -> Result<Self, String> {
-        if raw.contains(['\r', '\n', '\0']) {
-            return Err(format!("invalid control character in URL: {raw}"));
+        let raw = raw.split('#').next().unwrap_or(raw);
+        if raw.contains(['\r', '\n', '\0', ' ', '\t']) {
+            return Err(format!("invalid character in URL: {raw}"));
         }
         let (https, rest) = if let Some(r) = raw.strip_prefix("https://") {
             (true, r)
@@ -1791,8 +1965,9 @@ impl ParsedUrl {
         } else {
             return Err(format!("unsupported URL scheme: {raw}"));
         };
-        let (authority, path_and_query) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
+        let (authority, path_and_query) = match rest.find(['/', '?']) {
+            Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_owned()),
+            Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
             None => (rest, "/".to_owned()),
         };
         let default_port = if https { 443 } else { 80 };
@@ -1803,8 +1978,10 @@ impl ParsedUrl {
             let port = if let Some(p) = after.strip_prefix(':') {
                 p.parse::<u16>()
                     .map_err(|_| format!("invalid port in URL: {raw}"))?
-            } else {
+            } else if after.is_empty() {
                 default_port
+            } else {
+                return Err(format!("malformed IPv6 URL host: {raw}"));
             };
             (h.to_owned(), port)
         } else if let Some((h, p)) = authority.rsplit_once(':') {
@@ -1828,6 +2005,10 @@ impl ParsedUrl {
 
     fn resolve_location(&self, location: &str) -> Result<Self, String> {
         let loc = location.trim();
+        let loc = loc.split('#').next().unwrap_or(loc);
+        if loc.is_empty() || loc.contains(['\r', '\n', '\0', ' ', '\t']) {
+            return Err(format!("invalid redirect Location: '{location}'"));
+        }
         if loc.starts_with("http://") || loc.starts_with("https://") {
             return Self::parse(loc);
         }
@@ -1837,8 +2018,16 @@ impl ParsedUrl {
         }
         let path_and_query = if loc.starts_with('/') {
             loc.to_owned()
+        } else if loc.starts_with('?') {
+            let base_path = self.path_and_query.split('?').next().unwrap_or("/");
+            format!("{base_path}{loc}")
         } else {
-            format!("/{loc}")
+            let base_path = self.path_and_query.split('?').next().unwrap_or("/");
+            let dir = match base_path.rfind('/') {
+                Some(idx) => &base_path[..=idx],
+                None => "/",
+            };
+            normalize_url_path(&format!("{dir}{loc}"))
         };
         Ok(Self {
             https: self.https,
@@ -1856,10 +2045,14 @@ impl ParsedUrl {
 
     fn host_header(&self) -> String {
         let is_default = (self.https && self.port == 443) || (!self.https && self.port == 80);
-        if is_default {
+        if self.host.contains(':') {
+            if is_default {
+                format!("[{}]", self.host)
+            } else {
+                format!("[{}]:{}", self.host, self.port)
+            }
+        } else if is_default {
             self.host.clone()
-        } else if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
         }
@@ -2111,6 +2304,7 @@ impl HttpClient {
             url.host_header()
         );
         for (k, v) in headers {
+            validate_http_header(k, v)?;
             req.push_str(k);
             req.push_str(": ");
             req.push_str(v);
@@ -2137,6 +2331,22 @@ impl HttpClient {
     }
 
     fn head_probe(&self, raw_url: &str, token: Option<&str>) -> Result<BufferedResponse, String> {
+        for attempt in 0..=MAX_RETRIES {
+            let resp = self.head_probe_once(raw_url, token)?;
+            if is_retryable_status(resp.status) {
+                if let Some(delay) = retry_backoff(&resp.headers, attempt) {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+            }
+            return Ok(resp);
+        }
+        unreachable!()
+    }
+
+    fn head_probe_once(&self, raw_url: &str, token: Option<&str>) -> Result<BufferedResponse, String> {
         let mut cur = ParsedUrl::parse(raw_url)?;
         let mut send_auth = token.is_some();
         for _ in 0..=MAX_REDIRECTS {
@@ -2180,10 +2390,35 @@ impl HttpClient {
         token: Option<&str>,
         extra_headers: &[(String, String)],
     ) -> Result<StreamResponse, String> {
+        for attempt in 0..=MAX_RETRIES {
+            let resp = self.open_get_stream_once(raw_url, token, extra_headers)?;
+            if is_retryable_status(resp.status) {
+                if let Some(delay) = retry_backoff(&resp.headers, attempt) {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+            }
+            return Ok(resp);
+        }
+        unreachable!()
+    }
+
+    fn open_get_stream_once(
+        &self,
+        raw_url: &str,
+        token: Option<&str>,
+        extra_headers: &[(String, String)],
+    ) -> Result<StreamResponse, String> {
         let mut cur = ParsedUrl::parse(raw_url)?;
         let mut send_auth = token.is_some();
         for _ in 0..=MAX_REDIRECTS {
-            let mut headers = extra_headers.to_vec();
+            let mut headers: Vec<(String, String)> = extra_headers
+                .iter()
+                .filter(|(k, _)| send_auth || !k.eq_ignore_ascii_case("authorization"))
+                .cloned()
+                .collect();
             if send_auth {
                 if let Some(t) = token {
                     headers.push(("Authorization".into(), format!("Bearer {t}")));
@@ -2250,11 +2485,34 @@ impl HttpClient {
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<BufferedResponse, String> {
+        for attempt in 0..=MAX_RETRIES {
+            let resp = self.post_bytes_once(raw_url, token, extra_headers, body)?;
+            if is_retryable_status(resp.status) {
+                if let Some(delay) = retry_backoff(&resp.headers, attempt) {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+            }
+            return Ok(resp);
+        }
+        unreachable!()
+    }
+
+    fn post_bytes_once(
+        &self,
+        raw_url: &str,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<BufferedResponse, String> {
         let mut cur = ParsedUrl::parse(raw_url)?;
-        let mut send_auth = token.is_some();
+        let mut send_auth = true;
         for _ in 0..=MAX_REDIRECTS {
             let mut headers: Vec<(String, String)> = extra_headers
                 .iter()
+                .filter(|(k, _)| send_auth || !k.eq_ignore_ascii_case("authorization"))
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
             if send_auth {
@@ -2294,6 +2552,37 @@ impl HttpClient {
         len: u64,
         mut on_progress: Option<&mut dyn FnMut(u64)>,
     ) -> Result<BufferedResponse, String> {
+        for attempt in 0..=MAX_RETRIES {
+            let resp = self.put_file_slice_once(
+                raw_url,
+                extra_headers,
+                file_path,
+                offset,
+                len,
+                on_progress.as_mut().map(|cb| &mut **cb as &mut dyn FnMut(u64)),
+            )?;
+            if is_retryable_status(resp.status) {
+                if let Some(delay) = retry_backoff(&resp.headers, attempt) {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    continue;
+                }
+            }
+            return Ok(resp);
+        }
+        unreachable!()
+    }
+
+    fn put_file_slice_once<'a>(
+        &self,
+        raw_url: &str,
+        extra_headers: &[(String, String)],
+        file_path: &Path,
+        offset: u64,
+        len: u64,
+        mut on_progress: Option<&'a mut (dyn FnMut(u64) + 'a)>,
+    ) -> Result<BufferedResponse, String> {
         let mut cur = ParsedUrl::parse(raw_url)?;
         let mut send_auth = true;
         for _ in 0..=MAX_REDIRECTS {
@@ -2310,6 +2599,7 @@ impl HttpClient {
                 {
                     continue;
                 }
+                validate_http_header(k, v)?;
                 req.push_str(k);
                 req.push_str(": ");
                 req.push_str(v);
@@ -2378,36 +2668,43 @@ impl HttpClient {
 
 fn read_response_head(stream: HttpStream, no_body: bool) -> Result<StreamResponse, String> {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("reading HTTP status line: {e}"))?;
-    if n == 0 {
-        return Err("connection closed before HTTP status line".into());
-    }
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("malformed HTTP status line: {}", status_line.trim()))?;
+    let (status, headers) = loop {
+        let mut status_line = String::new();
+        let n = reader
+            .read_line(&mut status_line)
+            .map_err(|e| format!("reading HTTP status line: {e}"))?;
+        if n == 0 {
+            return Err("connection closed before HTTP status line".into());
+        }
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("malformed HTTP status line: {}", status_line.trim()))?;
 
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading HTTP headers: {e}"))?;
-        if read == 0 {
-            break;
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("reading HTTP headers: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
+        // RFC 9110 §15.2: skip 1xx interim responses (e.g. `100 Continue`, `103 Early Hints`).
+        if (100..200).contains(&status) && status != 101 {
+            continue;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-        }
-    }
+        break (status, headers);
+    };
 
     let content_length = headers
         .get("content-length")
@@ -2461,6 +2758,10 @@ fn format_hf_http_error(status: u16, url: &str, body: &str) -> String {
         404 => format!(
             "Hugging Face Hub returned 404 Not Found for {url}. \
              Verify the repository ID, revision, or subpath. {detail}"
+        ),
+        429 => format!(
+            "Hugging Face Hub returned 429 Too Many Requests for {url}. \
+             Set HF_TOKEN for higher rate limits or retry shortly. {detail}"
         ),
         _ => format!("Hugging Face Hub HTTP {status} for {url}: {detail}"),
     }
@@ -2658,5 +2959,37 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn parsed_url_handles_query_fragment_ipv6_and_relative_redirects() {
+        let q = ParsedUrl::parse("https://example.com?a=1#frag").unwrap();
+        assert_eq!(q.host, "example.com");
+        assert_eq!(q.port, 443);
+        assert_eq!(q.path_and_query, "/?a=1");
+
+        let v6_default = ParsedUrl::parse("https://[::1]/path#sec").unwrap();
+        assert_eq!(v6_default.host_header(), "[::1]");
+        assert_eq!(v6_default.path_and_query, "/path");
+
+        let v6_port = ParsedUrl::parse("http://[::1]:8080/path").unwrap();
+        assert_eq!(v6_port.host_header(), "[::1]:8080");
+
+        assert!(ParsedUrl::parse("http://[::1]extra/path").is_err());
+        assert!(ParsedUrl::parse("https://example.com/has space").is_err());
+
+        let base = ParsedUrl::parse("https://huggingface.co/org/repo/resolve/main/model.rax?dl=1").unwrap();
+        let rel = base.resolve_location("../blobs/abc?sig=1#frag").unwrap();
+        assert_eq!(rel.path_and_query, "/org/repo/resolve/blobs/abc?sig=1");
+        assert!(base.same_origin(&rel));
+        assert!(base.resolve_location("/ok\r\nX-Injected: 1").is_err());
+        assert!(base.resolve_location("").is_err());
+
+        assert!(validate_rel_subpath("").is_err());
+        assert!(validate_rel_subpath("a\\b").is_err());
+        assert!(validate_rel_subpath("a\nb").is_err());
+        assert!(validate_rel_subpath("/abs/path").is_err());
+        assert!(validate_rel_subpath("dir/").is_err());
+        assert!(validate_rel_subpath("draft/config.json").is_ok());
     }
 }

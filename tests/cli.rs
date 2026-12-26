@@ -282,3 +282,232 @@ fn cli_serve_launcher_spawns_xerxes_against_live_rax_server() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_rejects_float_byte_size_overflow_negative_zero_and_strict_legacy_flags() {
+    for bad in ["16777216.0t", "16777216t", "17179869184.0g", "-0.0g"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+            .args(["serve", "--model", "/nonexistent", "--shared-cache-mib", bad])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for --shared-cache-mib {bad}, got {out:?}"
+        );
+    }
+
+    // Legacy generation rejects invalid boolean values and unsupported `--max-model-len`.
+    let bad_bool = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["generate", "/nonexistent", "hi", "2", "--offline=bogus"])
+        .output()
+        .unwrap();
+    assert!(!bad_bool.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_bool.stderr).contains("invalid boolean"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_bool.stderr)
+    );
+
+    let bad_mml = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["generate", "/nonexistent", "hi", "2", "--max-model-len", "64"])
+        .output()
+        .unwrap();
+    assert!(!bad_mml.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_mml.stderr).contains("unknown generate option: --max-model-len"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_mml.stderr)
+    );
+}
+
+#[test]
+fn cli_generate_handles_leading_flags_double_dash_and_bundled_dflash2_draft() {
+    let dir = std::env::temp_dir().join(format!("inferrax-cli-gen-edge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("model");
+    std::fs::create_dir_all(src.join("draft")).unwrap();
+
+    let hidden = 64usize;
+    let vocab = 64usize;
+    std::fs::write(
+        src.join("config.json"),
+        format!(
+            r#"{{"model_type":"qwen3_next","num_hidden_layers":1,"hidden_size":{hidden},"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":2,"vocab_size":{vocab},"max_position_embeddings":64,"layer_types":["linear_attention"],"tie_word_embeddings":false,"rms_norm_eps":1e-6}}"#
+        ),
+    )
+    .unwrap();
+    let mut tok_vocab = String::from("{");
+    for i in 0..vocab {
+        if i > 0 {
+            tok_vocab.push(',');
+        }
+        tok_vocab.push_str(&format!("\"t{i}\":{i}"));
+    }
+    tok_vocab.push('}');
+    std::fs::write(
+        src.join("tokenizer.json"),
+        format!(
+            r#"{{"version":"1.0","model":{{"type":"WordLevel","vocab":{tok_vocab},"unk_token":"t0"}},"pre_tokenizer":{{"type":"Whitespace"}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let specs: Vec<(&str, Vec<usize>, f32)> = vec![
+        ("model.embed_tokens.weight", vec![vocab, hidden], 0.01),
+        ("model.layers.0.input_layernorm.weight", vec![hidden], 1.0),
+        ("model.layers.0.post_attention_layernorm.weight", vec![hidden], 1.0),
+        ("model.layers.0.linear_attn.in_proj_qkvz.weight", vec![256, hidden], 0.01),
+        ("model.layers.0.linear_attn.in_proj_ba.weight", vec![4, hidden], 0.01),
+        ("model.layers.0.linear_attn.conv1d.weight", vec![192, 1, 2], 0.01),
+        ("model.layers.0.linear_attn.A_log", vec![2], 0.0),
+        ("model.layers.0.linear_attn.dt_bias", vec![2], 0.0),
+        ("model.layers.0.linear_attn.norm.weight", vec![32], 1.0),
+        ("model.layers.0.linear_attn.out_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.layers.0.mlp.gate_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.layers.0.mlp.up_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.layers.0.mlp.down_proj.weight", vec![hidden, hidden], 0.01),
+        ("model.norm.weight", vec![hidden], 1.0),
+        ("lm_head.weight", vec![vocab, hidden], 0.01),
+    ];
+    let mut data = Vec::new();
+    let mut header_entries = Vec::new();
+    for (name, shape, val) in &specs {
+        let count: usize = shape.iter().product();
+        let start = data.len();
+        for _ in 0..count {
+            data.extend_from_slice(&val.to_le_bytes());
+        }
+        let end = data.len();
+        let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+        header_entries.push(format!(
+            "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+            shape_s.join(",")
+        ));
+    }
+    let mut hdr = format!("{{{}}}", header_entries.join(","));
+    while !hdr.len().is_multiple_of(8) {
+        hdr.push(' ');
+    }
+    let mut st = (hdr.len() as u64).to_le_bytes().to_vec();
+    st.extend_from_slice(hdr.as_bytes());
+    st.extend_from_slice(&data);
+    std::fs::write(src.join("model.safetensors"), &st).unwrap();
+
+    // Bundle a DFlash2 companion `draft/` directory alongside the target checkpoint.
+    std::fs::write(
+        src.join("draft").join("config.json"),
+        r#"{"dflash_config":{"block_size":8}}"#,
+    )
+    .unwrap();
+    std::fs::write(src.join("draft").join("model.safetensors"), &st).unwrap();
+
+    // 1. Flag BEFORE positional model + bundled `draft/` must succeed without crashing!
+    let out = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args([
+            "generate",
+            "--quant",
+            "native",
+            src.to_str().unwrap(),
+            "t1",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "generate with leading flag + bundled draft/ failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Prompt starting with `-` after `--` must be parsed as positional prompt, not an unknown flag.
+    let dash_out = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args([
+            "generate",
+            src.to_str().unwrap(),
+            "--",
+            "-not-a-flag",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dash_out.status.success(),
+        "generate with -- dash prompt failed: stderr={}",
+        String::from_utf8_lossy(&dash_out.stderr)
+    );
+
+    // 3. Explicit `--draft <dflash2>` on `generate` still returns a clear error.
+    let explicit_draft = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args([
+            "generate",
+            src.to_str().unwrap(),
+            "--draft",
+            src.join("draft").to_str().unwrap(),
+            "t1",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(!explicit_draft.status.success());
+    assert!(
+        String::from_utf8_lossy(&explicit_draft.stderr)
+            .contains("does not run external DFlash2 drafters"),
+        "stderr={}",
+        String::from_utf8_lossy(&explicit_draft.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_inspect_rejects_rax_with_path_traversal_asset_name() {
+    use inferrax::rax::RaxWriter;
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("inferrax-cli-evil-rax-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let good = dir.join("good.rax");
+    let mut w = RaxWriter::create(&good).unwrap();
+    w.add_asset("config.json", br#"{"model_type":"test"}"#).unwrap();
+    w.finish().unwrap();
+
+    let raw = std::fs::read(&good).unwrap();
+    let hdr_off = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    let hdr_len = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
+    let data_off = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
+    let mut hdr_json: serde_json::Value =
+        serde_json::from_slice(&raw[hdr_off..hdr_off + hdr_len]).unwrap();
+    let orig_asset = hdr_json["assets"]["config.json"].clone();
+    hdr_json["assets"] = serde_json::json!({ "../../etc/evil": orig_asset });
+    let new_hdr_bytes = serde_json::to_vec(&hdr_json).unwrap();
+    let new_data_off = ((128 + new_hdr_bytes.len() + 255) & !255) as u64;
+    let payload = &raw[data_off..];
+    let new_file_size = new_data_off + payload.len() as u64;
+    let mut crafted = vec![0u8; new_data_off as usize];
+    crafted[..128].copy_from_slice(&raw[..128]);
+    crafted[24..32].copy_from_slice(&(new_hdr_bytes.len() as u64).to_le_bytes());
+    crafted[32..40].copy_from_slice(&new_data_off.to_le_bytes());
+    crafted[48..56].copy_from_slice(&new_file_size.to_le_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(&new_hdr_bytes);
+    crafted[64..96].copy_from_slice(&hasher.finalize());
+    crafted[128..128 + new_hdr_bytes.len()].copy_from_slice(&new_hdr_bytes);
+    crafted.extend_from_slice(payload);
+
+    let evil = dir.join("evil.rax");
+    std::fs::write(&evil, &crafted).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["inspect", evil.to_str().unwrap(), "--verify"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "inspect must reject traversal asset: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid .rax asset name"), "stderr={stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

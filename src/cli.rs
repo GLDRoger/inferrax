@@ -122,7 +122,7 @@ pub fn parse_byte_size(flag: &str, raw: &str, default_unit_mib: bool) -> Result<
     };
 
     if num_str.contains('.') {
-        if !allow_fraction {
+        if !allow_fraction || num_str.starts_with('-') {
             return Err(format!("invalid {flag} size: '{raw}'"));
         }
         let f: f64 = num_str
@@ -131,7 +131,9 @@ pub fn parse_byte_size(flag: &str, raw: &str, default_unit_mib: bool) -> Result<
             .filter(|v: &f64| v.is_finite() && *v >= 0.0)
             .ok_or_else(|| format!("invalid {flag} size: '{raw}'"))?;
         let scaled = (f * mult as f64).round();
-        if !scaled.is_finite() || scaled > u64::MAX as f64 {
+        // `u64::MAX as f64` rounds up to 2^64 (18446744073709551616.0) in IEEE 754,
+        // so any value `>= u64::MAX as f64` overflows `u64`.
+        if !scaled.is_finite() || scaled < 0.0 || scaled >= (u64::MAX as f64) {
             return Err(format!("{flag} size overflows: '{raw}'"));
         }
         Ok(scaled as u64)
@@ -175,7 +177,7 @@ fn split_flag(tok: &str) -> (&str, Option<&str>) {
     (tok, None)
 }
 
-fn parse_bool_flag(flag: &str, eq_val: Option<&str>) -> Result<bool, String> {
+pub fn parse_bool_flag(flag: &str, eq_val: Option<&str>) -> Result<bool, String> {
     match eq_val {
         None => Ok(true),
         Some(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -268,9 +270,10 @@ impl ServeArgs {
         cfg.max_sequences = self.max_sequences;
         cfg.max_model_len = self.max_model_len;
         cfg.token_budget = self.token_budget;
-        cfg.lookahead = if self.no_draft { 0 } else { self.lookahead };
+        let disable_draft = self.no_draft || (self.lookahead_explicit && self.lookahead == 0);
+        cfg.lookahead = if disable_draft { 0 } else { self.lookahead };
         cfg.lookahead_explicit = self.lookahead_explicit || self.no_draft;
-        cfg.draft_dir = if self.no_draft { None } else { resolved_draft };
+        cfg.draft_dir = if disable_draft { None } else { resolved_draft };
         cfg.draft_format = self.draft_format;
         cfg.draft_format_explicit = self.draft_format_explicit;
         cfg.draft_clip = self.draft_clip;
@@ -429,9 +432,33 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
             let slice = &raw_args[1..];
             let mut model: Option<String> = None;
             let mut rest: Vec<String> = Vec::with_capacity(slice.len());
+            let mut first_pos_idx: Option<usize> = None;
             let mut i = 0;
+            let mut after_sep = false;
             while i < slice.len() {
                 let tok = slice[i].as_str();
+                if after_sep {
+                    if first_pos_idx.is_none() {
+                        first_pos_idx = Some(rest.len());
+                    }
+                    rest.push(slice[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if tok == "--" {
+                    after_sep = true;
+                    rest.push(slice[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if !tok.starts_with('-') {
+                    if first_pos_idx.is_none() {
+                        first_pos_idx = Some(rest.len());
+                    }
+                    rest.push(slice[i].clone());
+                    i += 1;
+                    continue;
+                }
                 let (flag, eq_val) = split_flag(tok);
                 if matches!(flag, "--model" | "-m") {
                     if model.is_some() {
@@ -442,13 +469,34 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
                     i += 1;
                     continue;
                 }
+                let takes_value = eq_val.is_none()
+                    && matches!(
+                        flag,
+                        "--quant"
+                            | "--model-format"
+                            | "--act-quant"
+                            | "--kv-cache"
+                            | "--max-model-len"
+                            | "--revision"
+                            | "--expert-cache-mib"
+                            | "--expert-cap"
+                            | "--shared-cache-mib"
+                            | "--lookahead"
+                            | "--draft"
+                            | "--draft-format"
+                            | "--draft-clip"
+                    );
                 rest.push(slice[i].clone());
+                if takes_value && i + 1 < slice.len() {
+                    i += 1;
+                    rest.push(slice[i].clone());
+                }
                 i += 1;
             }
             let (model, rest) = if let Some(m) = model {
                 (m, rest)
-            } else if !rest.is_empty() && !rest[0].starts_with('-') {
-                let m = rest.remove(0);
+            } else if let Some(pos) = first_pos_idx {
+                let m = rest.remove(pos);
                 (m, rest)
             } else {
                 return Err(format!("Usage: inferrax {first} <MODEL> ..."));

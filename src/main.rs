@@ -313,7 +313,11 @@ fn inspect(args: InspectArgs) -> Result<(), String> {
         let mut total_tensors = 0usize;
         let mut total_bytes = 0usize;
         for (_, dtype, shape) in c.tensors() {
-            let elems: usize = shape.iter().copied().product::<usize>().max(1);
+            let elems: usize = shape
+                .iter()
+                .copied()
+                .try_fold(1usize, usize::checked_mul)
+                .unwrap_or(usize::MAX);
             let b = elems.saturating_mul(dtype.bitsize()) / 8;
             total_tensors += 1;
             total_bytes = total_bytes.saturating_add(b);
