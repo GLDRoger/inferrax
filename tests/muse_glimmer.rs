@@ -1657,6 +1657,9 @@ fn muse_glimmer_wide_hidden_gt4096_f16_bf16_bm64_split_nax_and_dflash2_blk16() {
 
         for (kv_mode, tol) in [(KvCacheMode::Fp16, 6.0e-2f32), (KvCacheMode::Int8, 3.5e-1f32)] {
             let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+            // Keep all wide layers resident so BOTH Metal 4.1 (`all_u4_nax = true`) AND
+            // Metal 3.2 (`all_u4_nax = false`, resident fallback with gtmp/utmp) are covered!
+            ckpt.set_shared_cache_bytes(512 << 20);
             ckpt.set_kv_cache(kv_mode);
             let mut dec = ckpt.decoder().unwrap();
             let pre = dec.prefill(&short_prompt).unwrap();

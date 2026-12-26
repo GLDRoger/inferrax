@@ -21,6 +21,7 @@ use std::ptr::{self, NonNull};
 use std::time::Instant;
 
 const DFLASH_CHUNK: usize = 16;
+const DFLASH_STEP_CTX_MAX: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1825,7 +1826,7 @@ impl DFlash2 {
         ctx_count: usize,
         iters: usize,
     ) -> Result<f64, String> {
-        if !(2..=self.cfg.block_size as usize).contains(&block_len) || ctx_count > DFLASH_CHUNK || iters == 0 {
+        if !(2..=self.cfg.block_size as usize).contains(&block_len) || ctx_count > DFLASH_STEP_CTX_MAX || iters == 0 {
             return Err("invalid DFlash2 bench_step_ms parameters".into());
         }
         let hidden = self.cfg.hidden as usize;
@@ -1958,10 +1959,10 @@ impl DFlash2 {
         let mut remaining = session.pending.len() / concat_dim;
         let mut bulk_ingested = false;
 
-        // If more than DFLASH_CHUNK context rows are pending (e.g., after prompt prefill),
-        // ingest the leading chunks first, leaving the tail (<= DFLASH_CHUNK rows) fused into the draft step.
-        if remaining > DFLASH_CHUNK {
-            let bulk = remaining - DFLASH_CHUNK;
+        // If more than DFLASH_STEP_CTX_MAX context rows are pending (e.g., after long prompt prefill),
+        // ingest the leading chunks first, leaving the tail (<= DFLASH_STEP_CTX_MAX rows) fused into the draft step.
+        if remaining > DFLASH_STEP_CTX_MAX {
+            let bulk = remaining - DFLASH_STEP_CTX_MAX;
             let mut error = [0_u8; 4096];
             // SAFETY: pending slice covers bulk * concat_dim f32 values.
             let ok = unsafe {
@@ -2206,8 +2207,8 @@ impl DFlash2 {
         let mut remaining = session.pending.len() / concat_dim;
         let mut bulk_ingested = false;
 
-        if remaining > DFLASH_CHUNK {
-            let bulk = remaining - DFLASH_CHUNK;
+        if remaining > DFLASH_STEP_CTX_MAX {
+            let bulk = remaining - DFLASH_STEP_CTX_MAX;
             let mut error = [0_u8; 4096];
             // SAFETY: pending slice covers bulk * concat_dim f32 values.
             let ok = unsafe {

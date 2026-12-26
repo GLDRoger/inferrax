@@ -935,12 +935,32 @@ inline void ops_load_u4_64x64(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr,
     }
 }
 
-kernel void ops_affine4_multi_hyb_16x64(constant OpsMultiAff4Params &p [[buffer(0)]],
-                                        uint tgid [[threadgroup_position_in_grid]],
-                                        uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half W_tg[2][64 * 64]; // 16 KB double-buffered!
+// 256-thread (NSG=8) 1-pass loader for 64x64 Affine 4-bit g64 tile (BF16 or F16 scales/biases).
+inline void ops_load_u4_64x64_t256(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr,
+                                   threadgroup half *W_tg, uint n0, uint k0, uint N, uint K, uint tid, uint is_f16) {
+    uint r_loc = tid >> 2;  // 0..63 (all 64 rows in 1 pass!)
+    uint chunk = tid & 3u;  // 0..3 (16 elems each = 64 cols)
+    uint rg = min(n0 + r_loc, N - 1u);
+    uint G = K >> 6;
+    uint g = k0 >> 6;
+    device const uchar *W = reinterpret_cast<device const uchar *>(w_addr);
+    device const ushort *S = reinterpret_cast<device const ushort *>(s_addr);
+    device const ushort *B = reinterpret_cast<device const ushort *>(b_addr);
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
+    half sc = ops_unpack_sb_h(S[ulong(rg) * G + g], is_f16);
+    half bi = ops_unpack_sb_h(B[ulong(rg) * G + g], is_f16);
+    device const ushort *wr = reinterpret_cast<device const ushort *>(W + ulong(rg) * (K >> 1));
+    ushort4 pk = *reinterpret_cast<device const ushort4 *>(wr + ((k0 + chunk * 16u) >> 2));
+    dst4[0] = half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u) * sc + bi;
+    dst4[1] = half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u) * sc + bi;
+    dst4[2] = half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u) * sc + bi;
+    dst4[3] = half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u) * sc + bi;
+}
+
+template <int BM, int NSG = 4>
+inline void ops_aff4_multi_hyb_64_impl(constant OpsMultiAff4Params &p, threadgroup half (&W_tg)[2][64 * 64], uint tgid, uint tid) {
     uint n = p.count;
-    if (n == 0u || n > 16u || tgid >= p.total_tg_x) return;
+    if (n == 0u || n > uint(BM) || tgid >= p.total_tg_x) return;
     uint pidx = 0u;
     uint prev_tg = 0u;
     for (uint k = 0u; k < p.n_projs; ++k) {
@@ -961,7 +981,7 @@ kernel void ops_affine4_multi_hyb_16x64(constant OpsMultiAff4Params &p [[buffer(
     device half *xh_base = reinterpret_cast<device half *>(p.xh_addr) + ulong(st) * n * p.cols;
     device float *y_base = reinterpret_cast<device float *>(p.y_addr[pidx]);
 
-    constexpr int BM = 16, BN = 64, BK = 64, NSG = 4;
+    constexpr int BN = 64, BK = 64;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -974,14 +994,16 @@ kernel void ops_affine4_multi_hyb_16x64(constant OpsMultiAff4Params &p [[buffer(
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
-    ops_load_u4_64x64(p.w_addr[pidx], p.s_addr[pidx], p.b_addr[pidx], W_tg[0], n0, 0u, p_rows, p.cols, tid, is_f16);
+    if constexpr (NSG == 8) ops_load_u4_64x64_t256(p.w_addr[pidx], p.s_addr[pidx], p.b_addr[pidx], W_tg[0], n0, 0u, p_rows, p.cols, tid, is_f16);
+    else                    ops_load_u4_64x64(p.w_addr[pidx], p.s_addr[pidx], p.b_addr[pidx], W_tg[0], n0, 0u, p_rows, p.cols, tid, is_f16);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int buf = 0;
     for (uint k0 = 0u; k0 < p.cols; k0 += 64u) {
         uint nk = k0 + 64u;
         if (nk < p.cols) {
-            ops_load_u4_64x64(p.w_addr[pidx], p.s_addr[pidx], p.b_addr[pidx], W_tg[buf ^ 1], n0, nk, p_rows, p.cols, tid, is_f16);
+            if constexpr (NSG == 8) ops_load_u4_64x64_t256(p.w_addr[pidx], p.s_addr[pidx], p.b_addr[pidx], W_tg[buf ^ 1], n0, nk, p_rows, p.cols, tid, is_f16);
+            else                    ops_load_u4_64x64(p.w_addr[pidx], p.s_addr[pidx], p.b_addr[pidx], W_tg[buf ^ 1], n0, nk, p_rows, p.cols, tid, is_f16);
         }
         auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
             xh_base + k0, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
@@ -998,18 +1020,19 @@ kernel void ops_affine4_multi_hyb_16x64(constant OpsMultiAff4Params &p [[buffer(
     acc.store(tY);
 }
 
+kernel void ops_affine4_multi_hyb_16x64(constant OpsMultiAff4Params &p [[buffer(0)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][64 * 64]; ops_aff4_multi_hyb_64_impl<16, 4>(p, W_tg, tgid, tid); }
+kernel void ops_affine4_multi_hyb_32x64(constant OpsMultiAff4Params &p [[buffer(0)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][64 * 64]; ops_aff4_multi_hyb_64_impl<32, 8>(p, W_tg, tgid, tid); }
+
 // Deterministic Split-K variant of BN=64 double-buffered overlapped NAX for o_proj / down_proj!
 // Grid: (ceil(rows/64), split_k, 1). Eliminates 40-core wave quantization while keeping full 4x NAX width!
-kernel void ops_affine4_multi_hyb_16x64_splitk(constant OpsMultiAff4Params &p [[buffer(0)]],
-                                               uint2 tgid [[threadgroup_position_in_grid]],
-                                               uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half W_tg[2][64 * 64]; // 16 KB double-buffered!
+template <int BM, int NSG = 4>
+inline void ops_aff4_multi_hyb_64_splitk_impl(constant OpsMultiAff4Params &p, threadgroup half (&W_tg)[2][64 * 64], uint2 tgid, uint tid) {
     uint n = p.count;
     uint split_k = p.n_projs;
     uint s = tgid.y;
     uint p_rows = p.rows[0];
     uint n0 = tgid.x * 64u;
-    if (n == 0u || n > 16u || s >= split_k || n0 >= p_rows) return;
+    if (n == 0u || n > uint(BM) || s >= split_k || n0 >= p_rows) return;
     int n_rem = min(64, int(p_rows) - int(n0));
     int m_len = int(n);
     int K = int(p.cols);
@@ -1022,7 +1045,7 @@ kernel void ops_affine4_multi_hyb_16x64_splitk(constant OpsMultiAff4Params &p [[
     uint k_start = min(s * t_per_s, k_tiles) << 6;
     uint k_end   = min((s + 1u) * t_per_s, k_tiles) << 6;
 
-    constexpr int BM = 16, BN = 64, BK = 64, NSG = 4;
+    constexpr int BN = 64, BK = 64;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -1036,13 +1059,15 @@ kernel void ops_affine4_multi_hyb_16x64_splitk(constant OpsMultiAff4Params &p [[
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
     if (k_start < k_end) {
-        ops_load_u4_64x64(p.w_addr[0], p.s_addr[0], p.b_addr[0], W_tg[0], n0, k_start, p_rows, p.cols, tid, is_f16);
+        if constexpr (NSG == 8) ops_load_u4_64x64_t256(p.w_addr[0], p.s_addr[0], p.b_addr[0], W_tg[0], n0, k_start, p_rows, p.cols, tid, is_f16);
+        else                    ops_load_u4_64x64(p.w_addr[0], p.s_addr[0], p.b_addr[0], W_tg[0], n0, k_start, p_rows, p.cols, tid, is_f16);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         int buf = 0;
         for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
             uint nk = k0 + 64u;
             if (nk < k_end) {
-                ops_load_u4_64x64(p.w_addr[0], p.s_addr[0], p.b_addr[0], W_tg[buf ^ 1], n0, nk, p_rows, p.cols, tid, is_f16);
+                if constexpr (NSG == 8) ops_load_u4_64x64_t256(p.w_addr[0], p.s_addr[0], p.b_addr[0], W_tg[buf ^ 1], n0, nk, p_rows, p.cols, tid, is_f16);
+                else                    ops_load_u4_64x64(p.w_addr[0], p.s_addr[0], p.b_addr[0], W_tg[buf ^ 1], n0, nk, p_rows, p.cols, tid, is_f16);
             }
             auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
                 xh_base + k0, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
@@ -1059,6 +1084,9 @@ kernel void ops_affine4_multi_hyb_16x64_splitk(constant OpsMultiAff4Params &p [[
         y_base + n0, dextents<int, 2>(n_rem, m_len), array<int, 2>{1, int(p_rows)});
     acc.store(tY);
 }
+
+kernel void ops_affine4_multi_hyb_16x64_splitk(constant OpsMultiAff4Params &p [[buffer(0)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][64 * 64]; ops_aff4_multi_hyb_64_splitk_impl<16, 4>(p, W_tg, tgid, tid); }
+kernel void ops_affine4_multi_hyb_32x64_splitk(constant OpsMultiAff4Params &p [[buffer(0)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][64 * 64]; ops_aff4_multi_hyb_64_splitk_impl<32, 8>(p, W_tg, tgid, tid); }
 
 // Ultra-high-occupancy BN=32 Hybrid TG-Dequant + FP16 NAX multi-projection Affine 4-bit g64 (count = 1..16):
 // BM=16, BN=32, BK=64, NSG=4 (8 KB W_tg[2][32*64], 1-pass 0-loop loader, 2x TGs for o_proj, 4 acc regs/thread!).
@@ -1083,12 +1111,10 @@ inline void ops_load_u4_32x64(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr,
     dst4[3] = half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u) * sc + bi;
 }
 
-kernel void ops_affine4_multi_hyb_16x32(constant OpsMultiAff4Params &p [[buffer(0)]],
-                                        uint tgid [[threadgroup_position_in_grid]],
-                                        uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half W_tg[2][32 * 64]; // 8 KB double-buffered -> 4 TGs/core on M5!
+template <int BM>
+inline void ops_aff4_multi_hyb_32_impl(constant OpsMultiAff4Params &p, threadgroup half (&W_tg)[2][32 * 64], uint tgid, uint tid) {
     uint n = p.count;
-    if (n == 0u || n > 16u || tgid >= p.total_tg_x) return;
+    if (n == 0u || n > uint(BM) || tgid >= p.total_tg_x) return;
     uint pidx = 0u;
     uint prev_tg = 0u;
     for (uint k = 0u; k < p.n_projs; ++k) {
@@ -1109,7 +1135,7 @@ kernel void ops_affine4_multi_hyb_16x32(constant OpsMultiAff4Params &p [[buffer(
     device half *xh_base = reinterpret_cast<device half *>(p.xh_addr) + ulong(st) * n * p.cols;
     device float *y_base = reinterpret_cast<device float *>(p.y_addr[pidx]);
 
-    constexpr int BM = 16, BN = 32, BK = 64, NSG = 4;
+    constexpr int BN = 32, BK = 64, NSG = 4;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -1146,6 +1172,9 @@ kernel void ops_affine4_multi_hyb_16x32(constant OpsMultiAff4Params &p [[buffer(
     acc.store(tY);
 }
 
+kernel void ops_affine4_multi_hyb_16x32(constant OpsMultiAff4Params &p [[buffer(0)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][32 * 64]; ops_aff4_multi_hyb_32_impl<16>(p, W_tg, tgid, tid); }
+kernel void ops_affine4_multi_hyb_32x32(constant OpsMultiAff4Params &p [[buffer(0)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][32 * 64]; ops_aff4_multi_hyb_32_impl<32>(p, W_tg, tgid, tid); }
+
 // 4 KB SRAM / NSG=2 (64 threads) BN=16 Hybrid TG-Dequant + FP16 NAX for narrow-N projections (e.g. o_proj 2304 rows -> 144 TGs!):
 inline void ops_load_u4_16x64(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr,
                               threadgroup half *W_tg, uint n0, uint k0, uint N, uint K, uint tid, uint is_f16) {
@@ -1168,12 +1197,10 @@ inline void ops_load_u4_16x64(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr,
     dst4[3] = half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u) * sc + bi;
 }
 
-kernel void ops_affine4_multi_hyb_16x16(constant OpsMultiAff4Params &p [[buffer(0)]],
-                                        uint tgid [[threadgroup_position_in_grid]],
-                                        uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half W_tg[2][16 * 64]; // 4 KB double-buffered (6+ TGs/core!)
+template <int BM>
+inline void ops_aff4_multi_hyb_16_impl(constant OpsMultiAff4Params &p, threadgroup half (&W_tg)[2][16 * 64], uint tgid, uint tid) {
     uint n = p.count;
-    if (n == 0u || n > 16u || tgid >= p.total_tg_x) return;
+    if (n == 0u || n > uint(BM) || tgid >= p.total_tg_x) return;
     uint pidx = 0u;
     uint prev_tg = 0u;
     for (uint k = 0u; k < p.n_projs; ++k) {
@@ -1194,7 +1221,7 @@ kernel void ops_affine4_multi_hyb_16x16(constant OpsMultiAff4Params &p [[buffer(
     device half *xh_base = reinterpret_cast<device half *>(p.xh_addr) + ulong(st) * n * p.cols;
     device float *y_base = reinterpret_cast<device float *>(p.y_addr[pidx]);
 
-    constexpr int BM = 16, BN = 16, BK = 64, NSG = 2;
+    constexpr int BN = 16, BK = 64, NSG = 2;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -1231,6 +1258,9 @@ kernel void ops_affine4_multi_hyb_16x16(constant OpsMultiAff4Params &p [[buffer(
     acc.store(tY);
 }
 
+kernel void ops_affine4_multi_hyb_16x16(constant OpsMultiAff4Params &p [[buffer(0)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][16 * 64]; ops_aff4_multi_hyb_16_impl<16>(p, W_tg, tgid, tid); }
+kernel void ops_affine4_multi_hyb_32x16(constant OpsMultiAff4Params &p [[buffer(0)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][16 * 64]; ops_aff4_multi_hyb_16_impl<32>(p, W_tg, tgid, tid); }
+
 // ============================================================================
 // 128-Byte Cache-Line Coalesced BK_LOAD=256 Helper (used by SwiGLU HYB NAX)
 // ============================================================================
@@ -1266,17 +1296,17 @@ inline void ops_load_u4_32x256(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr
 // Metal 4.1 Fused Affine 4-bit g64 SwiGLU & Double-Rate NAX Prefill Kernels
 // ============================================================================
 
-// Single-buffered 128B-coalesced BK_LOAD=256 Fused Gate + Up + SwiGLU (BN=32, 16 KB SRAM, 4 SIMDs, M=1..16)!
-kernel void ops_affine4_swiglu_hyb_16x32_k256(device half *xh_base [[buffer(0)]],
-                                              device half *out_h [[buffer(1)]],
-                                              device float *out_f32 [[buffer(2)]],
-                                              constant OpsAff4SwigluParams &p [[buffer(3)]],
-                                              uint tgid [[threadgroup_position_in_grid]],
-                                              uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half W_tg[4][32 * 64]; // 16 KB -> 2 TGs/core!
+// Single-buffered 128B-coalesced BK_LOAD=256 Fused Gate + Up + SwiGLU (BN=32, 16 KB SRAM, 4 SIMDs, M=1..32)!
+template <int BM>
+inline void ops_aff4_swiglu_hyb_32_k256_impl(device half *xh_base,
+                                             device half *out_h,
+                                             device float *out_f32,
+                                             constant OpsAff4SwigluParams &p,
+                                             threadgroup half (&W_tg)[4][32 * 64],
+                                             uint tgid, uint tid) {
     uint n = p.count;
     uint n0 = tgid * 32u;
-    if (n == 0u || n > 16u || n0 >= p.rows) return;
+    if (n == 0u || n > uint(BM) || n0 >= p.rows) return;
     int n_rem = min(32, int(p.rows) - int(n0));
     int m_len = int(n);
     int K = int(p.cols);
@@ -1285,7 +1315,7 @@ kernel void ops_affine4_swiglu_hyb_16x32_k256(device half *xh_base [[buffer(0)]]
     bool write_f32 = (p.flags & 4u) != 0u;
     bool write_xh  = (p.flags & 8u) != 0u;
 
-    constexpr int BM = 16, BN = 32, BK = 64, NSG = 4;
+    constexpr int BN = 32, BK = 64, NSG = 4;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -1341,18 +1371,21 @@ kernel void ops_affine4_swiglu_hyb_16x32_k256(device half *xh_base [[buffer(0)]]
     }
 }
 
-// High-BW fused decode/verify (count = 1..16) Affine 4-bit g64 Gate + Up + SwiGLU -> direct FP16 out_h!
+kernel void ops_affine4_swiglu_hyb_16x32_k256(device half *xh_base [[buffer(0)]], device half *out_h [[buffer(1)]], device float *out_f32 [[buffer(2)]], constant OpsAff4SwigluParams &p [[buffer(3)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[4][32 * 64]; ops_aff4_swiglu_hyb_32_k256_impl<16>(xh_base, out_h, out_f32, p, W_tg, tgid, tid); }
+kernel void ops_affine4_swiglu_hyb_32x32_k256(device half *xh_base [[buffer(0)]], device half *out_h [[buffer(1)]], device float *out_f32 [[buffer(2)]], constant OpsAff4SwigluParams &p [[buffer(3)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[4][32 * 64]; ops_aff4_swiglu_hyb_32_k256_impl<32>(xh_base, out_h, out_f32, p, W_tg, tgid, tid); }
+
+// High-BW fused decode/verify/short-prefill (count = 1..32) Affine 4-bit g64 Gate + Up + SwiGLU -> direct FP16 out_h!
 // Fallback for cols % 256 != 0 (e.g. cols = 64, 128, 192).
-kernel void ops_affine4_swiglu_hyb_16x32(device half *xh_base [[buffer(0)]],
-                                         device half *out_h [[buffer(1)]],
-                                         device float *out_f32 [[buffer(2)]],
-                                         constant OpsAff4SwigluParams &p [[buffer(3)]],
-                                         uint tgid [[threadgroup_position_in_grid]],
-                                         uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half W_tg[2][32 * 64]; // 8 KB: buf0 = gate, buf1 = up!
+template <int BM>
+inline void ops_aff4_swiglu_hyb_32_impl(device half *xh_base,
+                                        device half *out_h,
+                                        device float *out_f32,
+                                        constant OpsAff4SwigluParams &p,
+                                        threadgroup half (&W_tg)[2][32 * 64],
+                                        uint tgid, uint tid) {
     uint n = p.count;
     uint n0 = tgid * 32u;
-    if (n == 0u || n > 16u || n0 >= p.rows) return;
+    if (n == 0u || n > uint(BM) || n0 >= p.rows) return;
     int n_rem = min(32, int(p.rows) - int(n0));
     int m_len = int(n);
     int K = int(p.cols);
@@ -1361,7 +1394,7 @@ kernel void ops_affine4_swiglu_hyb_16x32(device half *xh_base [[buffer(0)]],
     bool write_f32 = (p.flags & 4u) != 0u;
     bool write_xh  = (p.flags & 8u) != 0u;
 
-    constexpr int BM = 16, BN = 32, BK = 64, NSG = 4;
+    constexpr int BN = 32, BK = 64, NSG = 4;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -1415,27 +1448,8 @@ kernel void ops_affine4_swiglu_hyb_16x32(device half *xh_base [[buffer(0)]],
     }
 }
 
-// 256-thread (NSG=8) 1-pass loader for 64x64 Affine 4-bit g64 tile (BF16 or F16 scales/biases).
-inline void ops_load_u4_64x64_t256(uint64_t w_addr, uint64_t s_addr, uint64_t b_addr,
-                                   threadgroup half *W_tg, uint n0, uint k0, uint N, uint K, uint tid, uint is_f16) {
-    uint r_loc = tid >> 2;  // 0..63 (all 64 rows in 1 pass!)
-    uint chunk = tid & 3u;  // 0..3 (16 elems each = 64 cols)
-    uint rg = min(n0 + r_loc, N - 1u);
-    uint G = K >> 6;
-    uint g = k0 >> 6;
-    device const uchar *W = reinterpret_cast<device const uchar *>(w_addr);
-    device const ushort *S = reinterpret_cast<device const ushort *>(s_addr);
-    device const ushort *B = reinterpret_cast<device const ushort *>(b_addr);
-    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_loc * 64u + chunk * 16u);
-    half sc = ops_unpack_sb_h(S[ulong(rg) * G + g], is_f16);
-    half bi = ops_unpack_sb_h(B[ulong(rg) * G + g], is_f16);
-    device const ushort *wr = reinterpret_cast<device const ushort *>(W + ulong(rg) * (K >> 1));
-    ushort4 pk = *reinterpret_cast<device const ushort4 *>(wr + ((k0 + chunk * 16u) >> 2));
-    dst4[0] = half4(pk.x & 15u, (pk.x >> 4) & 15u, (pk.x >> 8) & 15u, (pk.x >> 12) & 15u) * sc + bi;
-    dst4[1] = half4(pk.y & 15u, (pk.y >> 4) & 15u, (pk.y >> 8) & 15u, (pk.y >> 12) & 15u) * sc + bi;
-    dst4[2] = half4(pk.z & 15u, (pk.z >> 4) & 15u, (pk.z >> 8) & 15u, (pk.z >> 12) & 15u) * sc + bi;
-    dst4[3] = half4(pk.w & 15u, (pk.w >> 4) & 15u, (pk.w >> 8) & 15u, (pk.w >> 12) & 15u) * sc + bi;
-}
+kernel void ops_affine4_swiglu_hyb_16x32(device half *xh_base [[buffer(0)]], device half *out_h [[buffer(1)]], device float *out_f32 [[buffer(2)]], constant OpsAff4SwigluParams &p [[buffer(3)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][32 * 64]; ops_aff4_swiglu_hyb_32_impl<16>(xh_base, out_h, out_f32, p, W_tg, tgid, tid); }
+kernel void ops_affine4_swiglu_hyb_32x32(device half *xh_base [[buffer(0)]], device half *out_h [[buffer(1)]], device float *out_f32 [[buffer(2)]], constant OpsAff4SwigluParams &p [[buffer(3)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { threadgroup half W_tg[2][32 * 64]; ops_aff4_swiglu_hyb_32_impl<32>(xh_base, out_h, out_f32, p, W_tg, tgid, tid); }
 
 // High-TFLOPS Fused Prefill Affine 4-bit g64 Gate + Up + SwiGLU -> direct FP16 out_h!
 // Double-rate FP16 NAX (`HALF_ACC=true`, 2x Apple10 throughput + half registers + vectorized acc_g.store(tH)!)

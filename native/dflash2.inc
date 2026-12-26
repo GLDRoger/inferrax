@@ -186,7 +186,7 @@ typedef struct {
     uint32_t vocab, tiles, k, prefix, tail_start;
 } DFlashTopKShape;
 
-enum { DFlashChunk = 16, DFlashTopKTiles = 256 };
+enum { DFlashChunk = 16, DFlashStepCtxMax = 64, DFlashTopKTiles = 256 };
 
 static inline bool dflash_uses_quant_engine(DFlash2Config c) {
     return c.weight_format != QuantFmtBf16 &&
@@ -266,6 +266,7 @@ void *emlx_dflash2_create(void *linear_handle, DFlash2Config cfg,
         }
 
         size_t maxM = DFlashChunk;
+        size_t ctxMax = DFlashStepCtxMax;
         size_t groups = cfg.hidden / cfg.conv_group;
         size_t dyn_dim = 2 * cfg.conv_ks * groups;
         size_t q_dim = (size_t)cfg.nq * cfg.hd;
@@ -279,17 +280,17 @@ void *emlx_dflash2_create(void *linear_handle, DFlash2Config cfg,
                                + quant_align256(maxM * (size_t)cfg.nq * 16u * 2u * sizeof(float));
         if (attn_split_need > work_need) work_need = attn_split_need;
         bool ok =
-            region(&cursor, maxM * concat_dim, sizeof(float), limit, &df->s_ctx_in) &&
-            region(&cursor, maxM * cfg.hidden, sizeof(float), limit, &df->s_h_ctx) &&
+            region(&cursor, ctxMax * concat_dim, sizeof(float), limit, &df->s_ctx_in) &&
+            region(&cursor, ctxMax * cfg.hidden, sizeof(float), limit, &df->s_h_ctx) &&
             region(&cursor, maxM * cfg.hidden, sizeof(float), limit, &df->s_h) &&
             region(&cursor, maxM * cfg.hidden, sizeof(float), limit, &df->s_x) &&
             region(&cursor, maxM * dyn_dim, sizeof(float), limit, &df->s_dyn) &&
-            region(&cursor, maxM * cfg.hidden, sizeof(float), limit, &df->s_x_prep) &&
+            region(&cursor, ctxMax * cfg.hidden, sizeof(float), limit, &df->s_x_prep) &&
             region(&cursor, maxM * q_dim, sizeof(float), limit, &df->s_q) &&
             region(&cursor, maxM * kv_dim, sizeof(float), limit, &df->s_pk) &&
             region(&cursor, maxM * kv_dim, sizeof(float), limit, &df->s_pv) &&
-            region(&cursor, (size_t)cfg.num_layers * maxM * kv_dim, sizeof(float), limit, &df->s_ck) &&
-            region(&cursor, (size_t)cfg.num_layers * maxM * kv_dim, sizeof(float), limit, &df->s_cv) &&
+            region(&cursor, (size_t)cfg.num_layers * ctxMax * kv_dim, sizeof(float), limit, &df->s_ck) &&
+            region(&cursor, (size_t)cfg.num_layers * ctxMax * kv_dim, sizeof(float), limit, &df->s_cv) &&
             region(&cursor, maxM * q_dim, sizeof(float), limit, &df->s_attn_out) &&
             region(&cursor, maxM * cfg.hidden, sizeof(float), limit, &df->s_branch) &&
             region(&cursor, maxM * cfg.intermediate, sizeof(float), limit, &df->s_mlp_mid) &&
@@ -970,7 +971,7 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
                 size_t n_off = use_big_chunk ? big_n_off : (dflash_uses_quant_engine(c) ? df->s_x_prep : df->s_h_ctx);
                 size_t ck_base = use_big_chunk ? big_ck_off : df->s_ck;
                 size_t cv_base = use_big_chunk ? big_cv_off : df->s_cv;
-                size_t ctx_kv_stride = use_big_chunk ? big_kv_stride : ((size_t)DFlashChunk * c.nk * c.hd * sizeof(float));
+                size_t ctx_kv_stride = use_big_chunk ? big_kv_stride : ((size_t)DFlashStepCtxMax * c.nk * c.hd * sizeof(float));
                 uint32_t ctx_norm_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
                 for (uint32_t done = 0; done < w_cnt; done += step_chunk) {
                     uint32_t chunk = MIN(w_cnt - done, step_chunk);
@@ -1133,7 +1134,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
         id<MTLBuffer> kv = (__bridge id<MTLBuffer>)state_handle;
         DFlash2Config c = df->cfg;
         *used_gpu_head = false;
-        if (block_len < 2 || block_len > DFlashChunk || ctx_count > DFlashChunk) {
+        if (block_len < 2 || block_len > DFlashChunk || ctx_count > DFlashStepCtxMax) {
             report(error, capacity, @"Invalid DFlash2 step block or context size");
             return false;
         }
@@ -1197,7 +1198,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
         size_t ctx_norm_off = ctx_norm_f16 ? df->s_x_prep : df->s_h_ctx;
         if (ctx_count) {
             encode_dflash_gemm_ex(linear, df, enc, fc_f16, df->scratch, df->s_ctx_in, df->weights, df->off_fc, df->ts_fc,
-                                  df->scratch, df->s_h_ctx, (uint32_t)concat_dim, c.hidden, ctx_count, true);
+                                  df->scratch, df->s_h_ctx, (uint32_t)concat_dim, c.hidden, ctx_count, ctx_count <= DFlashChunk);
             dflash_barrier(enc, df->scratch);
             encode_dflash_norm(linear, enc, df->scratch, df->s_h_ctx, df->weights, df->off_hidden_norm,
                                df->scratch, ctx_norm_off, c.hidden, ctx_count, ctx_norm_f16, c.eps);
@@ -1206,7 +1207,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
         if (dfp.csb) df_prof_stage(&dfp, cb, &enc, 1);
         id<MTLBuffer> norm_dst = gpu_head ? linear->staging : df->scratch;
         size_t norm_dst_off = gpu_head ? head_slice.input : df->s_norm_out;
-        size_t ctx_kv_stride = (size_t)DFlashChunk * c.nk * c.hd * sizeof(float);
+        size_t ctx_kv_stride = (size_t)DFlashStepCtxMax * c.nk * c.hd * sizeof(float);
         // Project ALL layers' context K/V concurrently with Layer 0 input_norm,
         // then write ALL layers' KV caches concurrently with Layer 0 attn_kproj.
         // Eliminates 4 sequential context-KV stages and 4 KV barriers per draft step.
