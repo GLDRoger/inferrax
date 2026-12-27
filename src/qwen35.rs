@@ -902,6 +902,9 @@ impl Qwen35 {
         let mut r = crate::kv_store::MetaReader::new(meta);
         let Some(tag) = r.u8() else { return false };
         let Some(rope_delta) = r.i32() else { return false };
+        if rope_delta > 0 || (pos as i64).checked_add(i64::from(rope_delta)).is_none_or(|p| p < 0) {
+            return false;
+        }
         let Some(n) = r.usize() else { return false };
         match (&mut self.gpu, tag) {
             (None, Q35_META_CPU) => {
@@ -968,18 +971,26 @@ impl Qwen35 {
                 }
                 let Ok(lin) = c.gpu() else { return false };
                 let mut dsts = Vec::with_capacity(n);
-                for (l, &(_, total, _)) in gpu.layers.iter_mut().zip(&plan) {
+                for &(_, total, _) in &plan {
                     let b = lin.alloc_private(total);
                     if b.is_null() {
+                        for p in dsts {
+                            // SAFETY: `p` was allocated from `lin`'s pool (retained in `gpu.pool`).
+                            unsafe { emlx_pool_recycle(gpu.pool, p) };
+                        }
                         return false;
                     }
-                    l.state_buf = b;
                     dsts.push(b);
                 }
                 if !lin.restore_shared(bufs, &dsts) {
+                    for p in dsts {
+                        // SAFETY: `p` was allocated from `lin`'s pool (retained in `gpu.pool`).
+                        unsafe { emlx_pool_recycle(gpu.pool, p) };
+                    }
                     return false;
                 }
-                for (l, &(qk, _, _)) in gpu.layers.iter_mut().zip(&plan) {
+                for ((l, &(qk, _, _)), b) in gpu.layers.iter_mut().zip(&plan).zip(dsts) {
+                    l.state_buf = b;
                     l.qk_slot = qk;
                 }
                 gpu.rope_delta = rope_delta;

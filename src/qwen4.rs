@@ -800,6 +800,27 @@ impl Qwen4 {
         Ok(embed)
     }
 
+    fn qsa_compress_ratio(&mut self) -> Option<usize> {
+        self.layers.iter_mut().find_map(|l| {
+            l.block
+                .resident_state()
+                .filter(|s| s.qsa_val().block_topk > 0)
+                .map(|s| s.qsa_val().compress_ratio as usize)
+        })
+    }
+
+    fn chunk_needs_mrope_with_qsa(&mut self, mm: &PromptMultimodal, start: usize, len: usize) -> bool {
+        if mm.chunk_needs_mrope(start, len, self.rope_delta) {
+            return true;
+        }
+        let Some(r) = self.qsa_compress_ratio().filter(|&r| r > 1) else {
+            return false;
+        };
+        let b0 = start / r;
+        let b1 = (start + len) / r;
+        b1 > b0 && (b0 * r) < start && mm.chunk_needs_mrope(b0 * r, 1, self.rope_delta)
+    }
+
     fn embed_into(&self, c: &Checkpoint, token: u32, dst: &mut Vec<f32>) -> Result<(), String> {
         dst.clear();
         let target_cap = STREAMS * self.width;
@@ -857,13 +878,13 @@ impl Qwen4 {
                     Some(&state.cached_final), greedy_head, final_cap_slot.is_some(), need_pre,
                 ).ok().flatten();
                 let mrope_buf = mm.and_then(|m| {
-                    m.chunk_needs_mrope(*start, 1, state.rope_delta)
+                    state
+                        .chunk_needs_mrope_with_qsa(m, *start, 1)
                         .then(|| (m.chunk_mrope_flat(*start, 1), m.axis_bits))
                 });
                 let qsa_blk_buf = mm.and_then(|m| {
                     mrope_buf.as_ref()?;
-                    let r = state.layers.iter_mut()
-                        .find_map(|l| l.block.resident_state().filter(|s| s.qsa_val().block_topk > 0).map(|s| s.qsa_val().compress_ratio as usize))?;
+                    let r = state.qsa_compress_ratio()?;
                     let b0 = *start / r;
                     let b1 = (*start + 1) / r;
                     (b1 > b0).then(|| {
@@ -978,9 +999,9 @@ impl Qwen4 {
                 let mut routed = Vec::new();
                 // Equal-length spans at the same position share the stateless
                 // grids. No padding, cross-request attention or replay on miss.
-                let ready: Vec<_> = rows.iter().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
+                let ready: Vec<_> = rows.iter_mut().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
                     let len = span.iter().take_while(|x| x.is_ok()).count();
-                    let needs_mrope = mm.is_some_and(|m| m.chunk_needs_mrope(*start, len, state.rope_delta));
+                    let needs_mrope = mm.is_some_and(|m| state.chunk_needs_mrope_with_qsa(m, *start, len));
                     (!handled[r] && len != 0 && len <= Self::BATCH_ROWS)
                         .then_some((r, *start, len, state.rope_delta, needs_mrope))
                 }).collect();
@@ -1989,7 +2010,11 @@ impl Qwen4 {
         let (Some(QWEN4_SSD_V1), Some(limit), Some(rope_delta), Some(n)) = (r.u8(), r.usize(), r.i32(), r.usize()) else {
             return false;
         };
-        if limit != self.limit || n != self.layers.len() {
+        if limit != self.limit
+            || n != self.layers.len()
+            || rope_delta > 0
+            || (pos as i64).checked_add(i64::from(rope_delta)).is_none_or(|p| p < 0)
+        {
             return false;
         }
         let ring_bytes = self.width * STREAMS * size_of::<f32>();
@@ -2029,7 +2054,7 @@ impl Qwen4 {
         }
         let mtp_plan = match (r.u8(), &mut self.mtp) {
             (Some(0), None) => None,
-            (Some(1), Some(m)) => match m.parse_ssd(&mut r, pos, vocab as usize, &mut want) {
+            (Some(1), Some(m)) => match m.parse_ssd(&mut r, pos, rope_delta, vocab as usize, &mut want) {
                 Some(p) => Some(p),
                 None => return false,
             },
@@ -2038,18 +2063,16 @@ impl Qwen4 {
         if !r.is_empty() || bufs.len() != want.len() || (0..bufs.len()).any(|i| bufs.bytes(i).len() != want[i]) {
             return false;
         }
-        // Phase 2: allocate exact capacities from the decoder pool and hand them over
-        // exactly as `clone_live` does, then apply the CPU-side state.
+        // Phase 2: allocate exact capacities from the decoder pool and adopt them
+        // (so `Drop` always recycles on failure), then blit before committing CPU state.
         let mut dsts = Vec::with_capacity(want.len());
+        let mut ple_commits = Vec::with_capacity(plans.len());
         for (l, (sp, ple)) in self.layers.iter_mut().zip(plans) {
             let Some(st) = l.block.resident_state() else { return false };
             if !st.apply_ssd(gpu, &sp, &mut dsts) {
                 return false;
             }
             if let (Some(p), Some(pi)) = (&mut l.ple, ple) {
-                p.ngrams.set_previous(pi.previous);
-                p.conv.set_history(pi.history);
-                p.gpu_pos = pi.gpu_pos;
                 if let Some(total) = pi.ring {
                     let b = gpu.alloc_private(total);
                     if b.is_null() {
@@ -2058,16 +2081,32 @@ impl Qwen4 {
                     p.gpu_state.adopt_cloned_ring(gpu, b);
                     dsts.push(b);
                 }
+                ple_commits.push(Some(pi));
+            } else {
+                ple_commits.push(None);
             }
         }
-        self.set_rope_delta(rope_delta);
-        if let (Some(m), Some(mp)) = (&mut self.mtp, mtp_plan) {
-            if !m.apply_ssd(gpu, mp, &mut dsts) {
+        if let (Some(m), Some(mp)) = (&mut self.mtp, &mtp_plan) {
+            if !m.alloc_ssd_buffers(gpu, mp, &mut dsts) {
                 return false;
             }
         }
         // Phase 3: one synchronous blit of all staged sections into the adopted private buffers.
         debug_assert_eq!(dsts.len(), bufs.len());
-        gpu.restore_shared(bufs, &dsts)
+        if !gpu.restore_shared(bufs, &dsts) {
+            return false;
+        }
+        for (l, pi) in self.layers.iter_mut().zip(ple_commits) {
+            if let (Some(p), Some(pi)) = (&mut l.ple, pi) {
+                p.ngrams.set_previous(pi.previous);
+                p.conv.set_history(pi.history);
+                p.gpu_pos = pi.gpu_pos;
+            }
+        }
+        self.set_rope_delta(rope_delta);
+        if let (Some(m), Some(mp)) = (&mut self.mtp, mtp_plan) {
+            m.apply_ssd_cpu(mp);
+        }
+        true
     }
 }

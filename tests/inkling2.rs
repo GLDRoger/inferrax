@@ -1994,4 +1994,49 @@ fn inkling2_ssd_prefix_persist_restore_bit_exact() {
         assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "malicious Inkling2 meta #{ci} must be rejected");
         assert!(b.position().is_none());
     }
+
+    // Regression: DSpark upfront validation rejects corrupted f_rnn buffer length BEFORE
+    // mutating visits / enabling DSpark, and a legal-but-huge global cap restores safely without OOM.
+    {
+        let store_dir = TempDir::new("ink2-ssd-ds-adv");
+        let mut a = ckpt_mal.decoder().unwrap();
+        a.enable_mtp().unwrap();
+        let _ = a.greedy(&prompt[..8]).unwrap();
+        let fp = ckpt_mal.kv_fingerprint(a.context_limit(), "");
+        let store = ssd_open(&store_dir.0, fp);
+        a.persist_prefix(&store, &prompt[..8], &[]).unwrap();
+        let hit = store.lookup(&prompt, &[]).unwrap();
+        let (hdr, raw_bufs): (_, Vec<Vec<u8>>) = store
+            .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+
+        // Corrupt last staged buffer (`f_rnn`) to wrong length -> rejected upfront!
+        let mut bad_bufs = raw_bufs.clone();
+        *bad_bufs.last_mut().unwrap() = vec![0u8; 4];
+        let bad_dir = TempDir::new("ink2-ssd-ds-bad-frnn");
+        let bad_store = ssd_open(&bad_dir.0, fp);
+        assert!(bad_store.submit(prompt[..8].to_vec(), vec![], hdr.kind, hdr.meta.clone(), Box::new(bad_bufs), false));
+        bad_store.flush();
+        let mut b_bad = ckpt_mal.decoder().unwrap();
+        assert!(b_bad.restore_prefix(&bad_store, &prompt, &[]).is_err(), "corrupt DSpark f_rnn len must fail");
+        assert!(b_bad.position().is_none());
+
+        // Patch last (global) DSpark layer's cap to a large legal power-of-2 (4096) -> restores safely & bit-exact!
+        let mut big_meta = hdr.meta.clone();
+        let ml = big_meta.len();
+        big_meta[ml - 8..ml].copy_from_slice(&4096u64.to_le_bytes());
+        let big_dir = TempDir::new("ink2-ssd-ds-big-cap");
+        let big_store = ssd_open(&big_dir.0, fp);
+        assert!(big_store.submit(prompt[..8].to_vec(), vec![], hdr.kind, big_meta, Box::new(raw_bufs), false));
+        big_store.flush();
+        let mut b_ok = ckpt_mal.decoder().unwrap();
+        b_ok.enable_mtp().unwrap();
+        assert_eq!(b_ok.restore_prefix(&big_store, &prompt, &[]).unwrap(), 8);
+        let mut got = vec![b_ok.greedy(&prompt[8..]).unwrap()];
+        ink_mtp_continue(&mut b_ok, &mut got, n_gen, block_size - 1, 64);
+        got.truncate(n_gen);
+        let mut cold = ckpt_mal.decoder().unwrap();
+        let want = ink_greedy_run(&mut cold, &prompt, n_gen);
+        assert_eq!(got, want, "cap-bounded Inkling2+DSpark restore must remain bit-exact");
+    }
 }

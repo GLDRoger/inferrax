@@ -2009,4 +2009,32 @@ fn muse_glimmer_ssd_prefix_persist_restore_bit_exact() {
         assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "malicious Muse meta #{ci} must be rejected");
         assert!(b.position().is_none());
     }
+
+    // Crafted tiny snapshot with a legal-but-huge global cap (max_pos=2048 -> cap=4096) must
+    // restore safely without allocating attacker-controlled `cap` rows (bounded to `pos`).
+    {
+        let store_dir = TempDir::new("muse_ssd_cap_bound");
+        let mut a = c16.decoder().unwrap();
+        let _ = a.prefill(&prompt[..4]).unwrap();
+        let fp = c16.kv_fingerprint(a.context_limit(), "");
+        let store = ssd_open(&store_dir.0, fp);
+        a.persist_prefix(&store, &prompt[..4], &[]).unwrap();
+        let hit = store.lookup(&prompt, &[]).unwrap();
+        let (hdr, raw_bufs): (_, Vec<Vec<u8>>) = store
+            .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+        // Patch the last (global) layer's `cap` field (last 8 bytes of meta) from 256 -> 4096.
+        let mut meta = hdr.meta.clone();
+        let n = meta.len();
+        meta[n - 8..n].copy_from_slice(&4096u64.to_le_bytes());
+        let store2_dir = TempDir::new("muse_ssd_cap_bound2");
+        let store2 = ssd_open(&store2_dir.0, fp);
+        assert!(store2.submit(prompt[..4].to_vec(), vec![], hdr.kind, meta, Box::new(raw_bufs), false));
+        store2.flush();
+        let mut b = c16.decoder().unwrap();
+        assert_eq!(b.restore_prefix(&store2, &prompt, &[]).unwrap(), 4);
+        let got = muse_continue(&mut b, &prompt[4..], n_gen);
+        let cold = serial_generate(&c16, &prompt, n_gen);
+        assert_eq!(got, cold, "cap-bounded Muse SSD restore must remain bit-exact");
+    }
 }

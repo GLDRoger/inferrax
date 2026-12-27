@@ -3608,7 +3608,6 @@ impl Inkling2 {
             _ => return false,
         };
         let bound = crate::deepseek::ssd_cap_bound(self.limit);
-        let mut caps = Vec::with_capacity(self.visits.len());
         let mut bi = 0usize;
         for vc in &self.visits {
             let (Some(sliding), Some(nk), Some(hd), Some(cap)) = (r.bool(), r.usize(), r.usize(), r.usize()) else {
@@ -3646,7 +3645,6 @@ impl Inkling2 {
                 }
                 bi += 1;
             }
-            caps.push(cap);
         }
         debug_assert_eq!(bi, visit_bufs);
         let ds_bound = crate::deepseek::ssd_cap_bound(self.limit.saturating_add(64)).max(256);
@@ -3662,16 +3660,66 @@ impl Inkling2 {
                 if ctx_pos > pos || visit_bufs.checked_add(ds_bufs) != Some(bufs.len()) {
                     return false;
                 }
+                // Validate DSpark geometry, capacities, and EVERY staged buffer byte length
+                // upfront before mutating `self.visits` or allocating a DSpark session.
+                let model = match &self.dspark {
+                    Some(ds) => std::rc::Rc::clone(ds.model()),
+                    None => match c.dspark_model() {
+                        Ok(m) => m,
+                        Err(_) => return false,
+                    },
+                };
+                let specs = model.ssd_layer_specs();
+                if specs.len() != n {
+                    return false;
+                }
+                let eb = if self.kv_int8 { 1usize } else { 2usize };
                 let mut layers = Vec::with_capacity(n);
-                for _ in 0..n {
+                for &(exp_local, exp_nk, exp_hd, init_cap) in &specs {
                     let (Some(local), Some(nk), Some(hd), Some(cap)) = (r.bool(), r.usize(), r.usize(), r.usize()) else {
                         return false;
                     };
-                    if !local && (cap < ctx_pos || cap > ds_bound || !cap.is_power_of_two()) {
+                    if local != exp_local || nk != exp_nk || hd != exp_hd {
                         return false;
+                    }
+                    let cap_ok = if local {
+                        cap == init_cap
+                    } else if ctx_pos == 0 {
+                        cap == init_cap
+                    } else {
+                        cap >= ctx_pos && cap <= ds_bound && cap.is_power_of_two()
+                    };
+                    if !cap_ok {
+                        return false;
+                    }
+                    let rows = if local { init_cap } else if ctx_pos == 0 { init_cap } else { ctx_pos };
+                    let Some(kv_bytes) = rows.checked_mul(nk).and_then(|v| v.checked_mul(hd)).and_then(|v| v.checked_mul(eb)) else {
+                        return false;
+                    };
+                    if PayloadSource::bytes(bufs, bi).len() != kv_bytes
+                        || PayloadSource::bytes(bufs, bi + 1).len() != kv_bytes
+                    {
+                        return false;
+                    }
+                    bi += 2;
+                    if self.kv_int8 {
+                        let Some(s_bytes) = rows.checked_mul(nk).and_then(|v| v.checked_mul(2)) else {
+                            return false;
+                        };
+                        if PayloadSource::bytes(bufs, bi).len() != s_bytes
+                            || PayloadSource::bytes(bufs, bi + 1).len() != s_bytes
+                        {
+                            return false;
+                        }
+                        bi += 2;
                     }
                     layers.push(((local, nk, hd), cap));
                 }
+                let Some(f_rnn_bytes) = model.hidden().checked_mul(4) else { return false };
+                if PayloadSource::bytes(bufs, bi).len() != f_rnn_bytes {
+                    return false;
+                }
+                bi += 1;
                 Some((ctx_pos, layers))
             }
             Some(false) => {
@@ -3682,25 +3730,26 @@ impl Inkling2 {
             }
             None => return false,
         };
-        if !r.is_empty() || (dspark.is_none() && self.dspark.is_some()) {
+        if !r.is_empty() || bi != bufs.len() || (dspark.is_none() && self.dspark.is_some()) {
             return false;
         }
-        for (vc, &cap) in self.visits.iter_mut().zip(&caps) {
-            if !vc.is_sliding && vc.kv_cap < cap {
-                if vc.ensure_cap(gpu, cap, 0).is_err() || vc.kv_cap < cap {
+        // Grow global visit caches ONLY to `pos` (never attacker-controlled `cap`).
+        for vc in &mut self.visits {
+            if !vc.is_sliding && vc.kv_cap < pos {
+                if vc.ensure_cap(gpu, pos, 0).is_err() || vc.kv_cap < pos {
                     return false;
                 }
                 self.tree_kv_dirty = true;
             }
         }
-        if let Some((_, layers)) = &dspark {
+        if let Some((ctx_pos, layers)) = &dspark {
             if self.dspark.is_none() && self.enable_mtp(c).is_err() {
                 return false;
             }
             let Some(ds) = &mut self.dspark else { return false };
             let geo: Vec<(bool, usize, usize)> = layers.iter().map(|l| l.0).collect();
             let ds_caps: Vec<usize> = layers.iter().map(|l| l.1).collect();
-            if ds.kv_geometry() != geo || !ds.ensure_caps_for_restore(gpu, &ds_caps) {
+            if ds.kv_geometry() != geo || !ds.ensure_caps_for_ssd_restore(gpu, *ctx_pos, &ds_caps) {
                 return false;
             }
         }

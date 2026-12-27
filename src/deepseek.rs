@@ -1431,6 +1431,7 @@ struct EngramRuntime {
     n_heads: usize,
     head_dim: usize,
     n_hash_cols: usize,
+    compressed_vocab_size: usize,
     token_map: Vec<i64>,
     pad_id: i64,
     primes: Vec<Vec<Vec<u64>>>,
@@ -1466,9 +1467,13 @@ impl EngramRuntime {
             .and_then(|r| r.get("engram_dir"))
             .and_then(Value::as_str)
             .unwrap_or("engram");
-        let aux_path = c.checkpoint_dir().join(engram_dir).join("engram_aux.safetensors");
+        let mut engram_comps = Path::new(engram_dir).components();
+        let valid_engram_dir =
+            matches!(engram_comps.next(), Some(Component::Normal(_))) && engram_comps.next().is_none();
+        let aux_path = valid_engram_dir
+            .then(|| c.checkpoint_dir().join(engram_dir).join("engram_aux.safetensors"));
         let tok_path = c.checkpoint_dir().join("tokenizer.json");
-        let (token_map, compressed_vocab_size) = if aux_path.is_file() {
+        let (token_map, compressed_vocab_size) = if let Some(aux_path) = aux_path.filter(|p| p.is_file()) {
             let bytes = std::fs::read(&aux_path)
                 .map_err(|e| format!("read {}: {e}", aux_path.display()))?;
             let st = safetensors::SafeTensors::deserialize(&bytes)
@@ -1561,6 +1566,7 @@ impl EngramRuntime {
             n_heads,
             head_dim,
             n_hash_cols,
+            compressed_vocab_size,
             token_map,
             pad_id,
             primes,
@@ -1593,6 +1599,7 @@ impl EngramRuntime {
             n_heads: self.n_heads,
             head_dim: self.head_dim,
             n_hash_cols: self.n_hash_cols,
+            compressed_vocab_size: self.compressed_vocab_size,
             token_map: self.token_map.clone(),
             pad_id: self.pad_id,
             primes: self.primes.clone(),
@@ -7410,7 +7417,11 @@ impl GpuDeepSeekV41 {
                 let mut h = Vec::with_capacity(n);
                 for _ in 0..n {
                     let Some(v) = r.u64() else { return false };
-                    h.push(v as i64);
+                    let cid = v as i64;
+                    if cid != -1 && (cid < 0 || (cid as usize) >= e.compressed_vocab_size) {
+                        return false;
+                    }
+                    h.push(cid);
                 }
                 Some(h)
             }
@@ -7420,8 +7431,9 @@ impl GpuDeepSeekV41 {
         let mtp_state = match (r.bool(), &self.mtp) {
             (Some(true), Some(m)) => {
                 let (Some(active), Some(committed)) = (r.bool(), r.usize()) else { return false };
-                // Reject importing an unseeded (non-MTP) snapshot into an MTP-enabled decoder.
-                if committed > pos || (m.active && !active) {
+                // Reject importing an unseeded (non-MTP) snapshot into an MTP-enabled decoder,
+                // or a corrupt inactive snapshot claiming committed MTP positions.
+                if committed > pos || (m.active && !active) || (!active && committed != 0) {
                     return false;
                 }
                 Some((active, committed))

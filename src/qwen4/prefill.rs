@@ -294,7 +294,7 @@ impl Qwen4 {
             }
             self.embed_buf = tmp_emb;
             let slab_mrope: Option<(Vec<u32>, [u64; 2])> = mm.and_then(|m| {
-                m.chunk_needs_mrope(slab_start, p, self.rope_delta)
+                self.chunk_needs_mrope_with_qsa(m, slab_start, p)
                     .then(|| (m.chunk_mrope_flat(slab_start, p), m.axis_bits))
             });
             if let Some(t) = t0 { t_emb += t.elapsed().as_secs_f64() * 1000.0; }

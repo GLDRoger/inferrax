@@ -392,7 +392,35 @@ impl ExpertCache {
                 let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
                 self.clamp_budget(slab_cap);
             }
-            storage = self.reclaim_slab_for(key, bytes)?;
+            if !os_failed
+                && self.class_bytes.get(&bytes).copied().unwrap_or(0)
+                    >= self.class_soft_cap(key, bytes)
+            {
+                if let Some(victim) = self.pick_eviction_victim_for(Some(bytes)) {
+                    let res = self.resolve(victim);
+                    let old = self.remove(victim);
+                    self.counters.evictions += 1;
+                    res?;
+                    if let Some(Payload::Metal(buf)) = old.filter(|p| p.len() == bytes) {
+                        storage = Some(buf);
+                    }
+                }
+            }
+            if storage.is_none() {
+                storage = self.reclaim_slab_for(key, bytes)?;
+            }
+            if bytes > self.budget {
+                return Ok(false);
+            }
+            while self.reserved > self.budget.saturating_sub(bytes) {
+                let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else {
+                    return Ok(false);
+                };
+                let result = self.resolve(victim);
+                let _old = self.remove(victim);
+                self.counters.evictions += 1;
+                result?;
+            }
         }
         let Some(mut buf) = storage else {
             return Ok(false);
@@ -2277,6 +2305,15 @@ mod tests {
         assert!(inserted);
         let p = cache.get("layers.0.ffn.experts.gate_proj", 9).unwrap().unwrap();
         assert!(p.packed().is_some());
+        assert!(cache.slab_enabled());
+        // Verify `insert_preloaded_padded` obeys `reserved <= budget` under heavy pressure.
+        for e in 10..64 {
+            let ok = cache
+                .insert_preloaded_padded("layers.0.ffn.experts.gate_proj", e, &staged, 1_638_400, &gpu, 2, false)
+                .unwrap();
+            assert!(ok, "padded insert {e} should succeed");
+            assert!(cache.reserved <= cache.budget, "reserved {} exceeded budget {}", cache.reserved, cache.budget);
+        }
         assert!(cache.slab_enabled());
     }
 }

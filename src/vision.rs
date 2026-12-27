@@ -617,9 +617,10 @@ impl PromptMultimodal {
     /// Return the `[out_hidden]` vision feature slice if `pos` falls inside an image span.
     pub fn embed_at(&self, pos: usize) -> Option<&[f32]> {
         for sp in &self.spans {
-            if pos >= sp.start && pos < sp.start + sp.n_tokens {
-                let off = (pos - sp.start) * sp.out_hidden;
-                return Some(&sp.embeds[off..off + sp.out_hidden]);
+            if pos >= sp.start && pos < sp.start.saturating_add(sp.n_tokens) {
+                let off = (pos - sp.start).checked_mul(sp.out_hidden)?;
+                let end = off.checked_add(sp.out_hidden)?;
+                return sp.embeds.get(off..end);
             }
         }
         None

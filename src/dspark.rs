@@ -276,6 +276,22 @@ pub(crate) struct DsparkModel {
 }
 
 impl DsparkModel {
+    /// Expected `(is_local, nk, head_dim, init_kv_cap)` per draft layer for upfront SSD validation.
+    pub(crate) fn ssd_layer_specs(&self) -> Vec<(bool, usize, usize, usize)> {
+        let local_cap = (self.cfg.sliding_window + PREFILL_CHUNK).next_power_of_two();
+        self.layers
+            .iter()
+            .map(|l| {
+                let init_cap = if l.is_local { local_cap } else { 256 };
+                (l.is_local, self.cfg.nk, self.cfg.head_dim, init_cap)
+            })
+            .collect()
+    }
+
+    pub(crate) fn hidden(&self) -> usize {
+        self.cfg.hidden
+    }
+
     /// Load standalone `mtp.safetensors` and precompute the folded INT8 Markov head on GPU.
     ///
     /// # Safety
@@ -1345,6 +1361,31 @@ impl DsparkSession {
                     return false;
                 }
             } else if kv.kv_cap < cap && (kv.ensure_cap(gpu, cap, 0).is_err() || kv.kv_cap < cap) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Grow global draft KV caches only to `ctx_pos` (never attacker-controlled `caps[i]`),
+    /// while still enforcing exact local ring capacities.
+    pub(crate) fn ensure_caps_for_ssd_restore(
+        &mut self,
+        gpu: &Linear,
+        ctx_pos: usize,
+        caps: &[usize],
+    ) -> bool {
+        if caps.len() != self.kvs.len() {
+            return false;
+        }
+        for (kv, &cap) in self.kvs.iter_mut().zip(caps) {
+            if kv.is_local {
+                if kv.kv_cap != cap {
+                    return false;
+                }
+            } else if ctx_pos > kv.kv_cap
+                && (kv.ensure_cap(gpu, ctx_pos, 0).is_err() || kv.kv_cap < ctx_pos)
+            {
                 return false;
             }
         }

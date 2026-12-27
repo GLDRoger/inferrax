@@ -712,8 +712,11 @@ impl MuseGlimmer {
         let kv_int8 = c.kv_cache() == KvCacheMode::Int8;
         // Sliding ring cap is a power of 2 >= sliding_window + PREFILL_CHUNK so neither
         // chunked prefill nor speculative verify rollback can overwrite live sliding entries.
-        let sliding_kv_cap = (cfg.sliding_window + PREFILL_CHUNK)
-            .next_power_of_two()
+        let sliding_kv_cap = cfg
+            .sliding_window
+            .checked_add(PREFILL_CHUNK)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or("muse_glimmer sliding_window capacity overflow")?
             .max(64);
         let global_init_cap = INITIAL_GLOBAL_KV_CAP.min(cfg.max_pos.next_power_of_two().max(64));
 
@@ -2055,7 +2058,6 @@ impl MuseGlimmer {
             return false;
         }
         let bound = crate::deepseek::ssd_cap_bound(self.limit);
-        let mut caps = Vec::with_capacity(self.kv.len());
         let mut bi = 0usize;
         for kv in &self.kv {
             let (Some(sliding), Some(win), Some(nk), Some(hd), Some(cap)) = (r.bool(), r.usize(), r.usize(), r.usize(), r.usize()) else {
@@ -2088,14 +2090,15 @@ impl MuseGlimmer {
                 }
                 bi += 2;
             }
-            caps.push(cap);
         }
         if !r.is_empty() || bi != bufs.len() {
             return false;
         }
-        for (kv, &cap) in self.kv.iter_mut().zip(&caps) {
-            if !kv.is_sliding && kv.kv_cap < cap {
-                if kv.ensure_cap(gpu, cap, 0).is_err() || kv.kv_cap < cap {
+        // Grow global KV caches ONLY to `pos` (never attacker-controlled `cap`) so a tiny
+        // snapshot with a huge legal `cap` cannot trigger a multi-GiB GPU OOM allocation.
+        for kv in &mut self.kv {
+            if !kv.is_sliding && kv.kv_cap < pos {
+                if kv.ensure_cap(gpu, pos, 0).is_err() || kv.kv_cap < pos {
                     return false;
                 }
                 self.tree_kv_dirty = true;

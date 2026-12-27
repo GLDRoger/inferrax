@@ -3571,5 +3571,83 @@ fn qwen4_ssd_prefix_roundtrip_ple_hybrid_qsa_and_mtp() {
             assert_eq!(dec.position(), None);
             let _ = fs::remove_dir_all(&dir);
         }
+
+        // Regression: out-of-range `rope_delta` (+1 and i32::MIN) must be rejected cleanly.
+        let dir_rd = temp_ssd_dir("qwen4-bad-rope-delta");
+        let st_rd = KvStore::open(KvStoreConfig::new(dir_rd.clone(), 64 << 20), fp).unwrap();
+        let mut a = ckpt.decoder().unwrap();
+        a.prefill(&prompt_ple[..4]).unwrap();
+        a.persist_prefix(&st_rd, &prompt_ple[..4], &[]).unwrap();
+        let hit = st_rd.lookup(&prompt_ple, &[]).unwrap();
+        let (hdr, raw_bufs): (_, Vec<Vec<u8>>) = st_rd
+            .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+        for bad_delta in [1i32, -5i32, i32::MIN] {
+            let mut m = hdr.meta.clone();
+            // Layout: [v1:1][limit:8][rope_delta:4]...
+            m[9..13].copy_from_slice(&bad_delta.to_le_bytes());
+            let dir_b = temp_ssd_dir(&format!("qwen4-rd-{bad_delta}"));
+            let st_b = KvStore::open(KvStoreConfig::new(dir_b.clone(), 64 << 20), fp).unwrap();
+            assert!(st_b.submit(prompt_ple[..4].to_vec(), vec![], hdr.kind, m, Box::new(raw_bufs.clone()), false));
+            st_b.flush();
+            let mut dec = ckpt.decoder().unwrap();
+            assert!(
+                dec.restore_prefix(&st_b, &prompt_ple, &[]).is_err(),
+                "Qwen4 invalid rope_delta={bad_delta} must be rejected"
+            );
+            let _ = fs::remove_dir_all(&dir_b);
+        }
+        let _ = fs::remove_dir_all(&dir_rd);
+    }
+
+    // 5) Regression: Qwen4 QSA mid-block 3D MRoPE boundary across SSD persist -> restore.
+    //    Image occupies tokens [2..6) (2x2 merged grid, compress_ratio=4), so QSA block 1
+    //    covers tokens [4..8) where token 4 has non-scalar 3D MRoPE [2, 3, 2]. Restoring at
+    //    pos=6 and prefilling trailing text [6..24) must pool block 1 with token 4's exact 3D MRoPE!
+    {
+        use inferrax::vision::{ImageSpan, PromptMultimodal};
+        use std::sync::Arc;
+
+        let mut ckpt = f_qsa.open();
+        ckpt.set_kv_cache(inferrax::KvCacheMode::Fp16);
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_expert_cache_bytes(64 << 20).unwrap();
+        let prompt_mm: Vec<u32> = (0..24).map(|i| ((i * 3 + 1) % 4) as u32).collect();
+        let embeds: Vec<f32> = (0..4 * 256).map(|i| ((i as f32) * 0.13).sin() * 0.2).collect();
+        let span = ImageSpan {
+            start: 2,
+            grid_thw: [1, 4, 4], // merged 2x2 = 4 image tokens at positions [2..6)
+            n_tokens: 4,
+            out_hidden: 256,
+            hash: 0xfeed_beef,
+            embeds: Arc::new(embeds),
+        };
+        let mm = Arc::new(PromptMultimodal::build(prompt_mm.len(), vec![span], 2, [11, 11, 10], true, 32));
+        let keys = mm.keys();
+
+        let mut cold = ckpt.decoder().unwrap();
+        cold.set_multimodal(Some(Arc::clone(&mm)));
+        let cold_l = cold.prefill(&prompt_mm).unwrap();
+        let want = greedy_cont(&mut cold, cold_l.clone(), 4);
+
+        let dir_mm = temp_ssd_dir("qwen4-qsa-mrope-midblock");
+        let fp_mm = ckpt.kv_fingerprint(cold.context_limit(), "qsa-mm");
+        {
+            let store = KvStore::open(KvStoreConfig::new(dir_mm.clone(), 64 << 20), fp_mm).unwrap();
+            let mut a = ckpt.decoder().unwrap();
+            a.set_multimodal(Some(Arc::clone(&mm)));
+            a.prefill(&prompt_mm[..6]).unwrap();
+            a.persist_prefix(&store, &prompt_mm[..6], &keys).unwrap();
+        }
+        let store2 = KvStore::open(KvStoreConfig::new(dir_mm.clone(), 64 << 20), fp_mm).unwrap();
+        let mut b = ckpt.decoder().unwrap();
+        assert_eq!(b.restore_prefix(&store2, &prompt_mm, &keys).unwrap(), 6);
+        b.set_multimodal(Some(Arc::clone(&mm)));
+        let bl = b.prefill(&prompt_mm[6..]).unwrap();
+        let max_diff = bl.iter().zip(&cold_l).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-3, "Qwen4 QSA mid-block 3D MRoPE logits diverged: max_diff={max_diff}");
+        let got = greedy_cont(&mut b, bl, 4);
+        assert_eq!(got, want, "Qwen4 QSA mid-block 3D MRoPE SSD restore must match cold decode bit-exact");
+        let _ = fs::remove_dir_all(&dir_mm);
     }
 }

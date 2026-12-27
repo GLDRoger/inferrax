@@ -1443,6 +1443,20 @@ fn qwen35_gpu_ssd_prefix_persist_restore_and_adversarial_meta() {
             warm_toks.push(warm_dec.greedy(&[*warm_toks.last().unwrap()]).unwrap());
         }
         assert_eq!(warm_toks, cold_toks, "GPU Qwen3.5 {kv_mode:?} greedy tokens must be bit-exact");
+
+        // Regression: calling `restore_prefix` on a non-fresh decoder must fail cleanly
+        // WITHOUT deleting the valid SSD cache entry or poisoning the live decoder!
+        let pos_before = warm_dec.position();
+        assert!(warm_dec.restore_prefix(&store, &prompt, &[]).is_err());
+        assert_eq!(warm_dec.position(), pos_before, "non-fresh restore must not poison live decoder");
+        assert_eq!(store.stats().entries, 1, "non-fresh restore must not discard valid SSD entry");
+        assert_eq!(store.stats().corrupt, 0, "non-fresh restore must not count as corrupt");
+
+        // Regression: out-of-range ImageSpanKey in `persist_prefix` must be rejected up front.
+        let mut bad_img_dec = ckpt.decoder().unwrap();
+        bad_img_dec.advance(&prompt[..split]).unwrap();
+        let bad_key = inferrax::vision::ImageSpanKey { start: split - 1, n_tokens: 4, hash: 123 };
+        assert!(bad_img_dec.persist_prefix(&store, &prompt[..split], &[bad_key]).is_err());
     }
 
     // 2. Adversarial GPU Qwen3.5 metadata & payload validation (must reject before OOB/OOM).
@@ -1539,6 +1553,26 @@ fn qwen35_gpu_ssd_prefix_persist_restore_and_adversarial_meta() {
             "trailing garbage bytes in meta",
             6,
             encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[0xAB]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "positive rope_delta=+1",
+            6,
+            {
+                let mut m = encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]);
+                m[1..5].copy_from_slice(&1i32.to_le_bytes());
+                m
+            },
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "extreme negative rope_delta=i32::MIN",
+            6,
+            {
+                let mut m = encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]);
+                m[1..5].copy_from_slice(&i32::MIN.to_le_bytes());
+                m
+            },
             vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
         ),
     ];

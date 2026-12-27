@@ -2555,6 +2555,51 @@ fn deepseek_v41_ssd_prefix_persist_restore_bit_exact() {
         assert!(b.position().is_none());
         let _ = fs::remove_dir_all(&store_dir);
     }
+
+    // Regression: crafted V4.1 meta with out-of-range Engram history ID or
+    // inactive MTP claiming `committed_pos > 0` must be rejected cleanly.
+    {
+        let mut c_adv = unsafe { Checkpoint::open(&dir) }.expect("open v41 adv");
+        c_adv.set_shared_cache_bytes(256 << 20);
+        c_adv.set_kv_cache(KvCacheMode::Fp16);
+        let mut a = c_adv.decoder_with_max_model_len(Some(128)).unwrap();
+        let _ = a.greedy(&prompt[..5]).unwrap();
+        let fp = c_adv.kv_fingerprint(a.context_limit(), "");
+        let src_dir = fresh_dir("ssd_v41_adv_src");
+        let store = ssd_open(&src_dir, fp);
+        a.persist_prefix(&store, &prompt[..5], &[]).unwrap();
+        let hit = store.lookup(&prompt, &[]).unwrap();
+        let (hdr, raw_bufs): (_, Vec<Vec<u8>>) = store
+            .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+        let ml = hdr.meta.len();
+        // Tail layout: `[engram_bool:1][hist_len:8][hist:hist_len*8][mtp_bool:1][active:1][committed:8]`
+        // 1) Corrupt MTP `committed_pos = 3` while `active == false`:
+        let mut bad_mtp = hdr.meta.clone();
+        assert_eq!(bad_mtp[ml - 10], 1, "expected mtp present");
+        assert_eq!(bad_mtp[ml - 9], 0, "expected mtp inactive");
+        bad_mtp[ml - 8..ml].copy_from_slice(&3u64.to_le_bytes());
+        let d1 = fresh_dir("ssd_v41_bad_mtp");
+        let st1 = ssd_open(&d1, fp);
+        assert!(st1.submit(prompt[..5].to_vec(), vec![], hdr.kind, bad_mtp, Box::new(raw_bufs.clone()), false));
+        st1.flush();
+        let mut b1 = c_adv.decoder_with_max_model_len(Some(128)).unwrap();
+        assert!(b1.restore_prefix(&st1, &prompt, &[]).is_err(), "inactive MTP with committed_pos > 0 must be rejected");
+
+        // 2) Corrupt last Engram history ID to out-of-range value `999_999`:
+        let mut bad_eng = hdr.meta.clone();
+        bad_eng[ml - 18..ml - 10].copy_from_slice(&999_999u64.to_le_bytes());
+        let d2 = fresh_dir("ssd_v41_bad_eng");
+        let st2 = ssd_open(&d2, fp);
+        assert!(st2.submit(prompt[..5].to_vec(), vec![], hdr.kind, bad_eng, Box::new(raw_bufs), false));
+        st2.flush();
+        let mut b2 = c_adv.decoder_with_max_model_len(Some(128)).unwrap();
+        assert!(b2.restore_prefix(&st2, &prompt, &[]).is_err(), "out-of-range Engram history ID must be rejected");
+
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

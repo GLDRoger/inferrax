@@ -496,5 +496,71 @@ fn mistral5_gpu_ssd_prefix_roundtrip_gdp_mqa_indexer_and_mtp() {
             assert!(dec.restore_prefix(&store, &prompt, &[]).is_err(), "malicious meta {name} should fail");
             assert_eq!(dec.position(), None);
         }
+
+        // Regression: crafted valid snapshot with inflated growable MQA `total` (4 * limit * kv_row)
+        // must cap allocation safely without OOM and restore bit-exact.
+        let dir_cap = Fixture::new("cap-bound-src");
+        let store_src = KvStore::open(KvStoreConfig::new(dir_cap.0.clone(), 64 << 20), fp).unwrap();
+        let mut a = ckpt.decoder().unwrap();
+        a.prefill(&prompt[..4]).unwrap();
+        a.persist_prefix(&store_src, &prompt[..4], &[]).unwrap();
+        let hit = store_src.lookup(&prompt, &[]).unwrap();
+        let (hdr, raw_bufs): (_, Vec<Vec<u8>>) = store_src
+            .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+        // Inflate MQA layer 1's `state_buf` `total` field in meta (keeping `copy` valid):
+        // meta layout: [v1:1][limit:8][n_layers:8] + layer0(GDP): [kind:4][has_idx:1][bool:1][tot:8][copy:8][idx_bool:1]
+        // + layer1(MQA): [kind:4][has_idx:1][bool:1][tot:8][copy:8]...
+        let mut big_meta = hdr.meta.clone();
+        let layer1_tot_off = 1 + 8 + 8 + (4 + 1 + 1 + 8 + 8 + 1) + (4 + 1 + 1);
+        let inflated_total = (4 * 2 * 64 * 2 * d0.context_limit()) as u64;
+        big_meta[layer1_tot_off..layer1_tot_off + 8].copy_from_slice(&inflated_total.to_le_bytes());
+        let dir_cap2 = Fixture::new("cap-bound-dst");
+        let store_dst = KvStore::open(KvStoreConfig::new(dir_cap2.0.clone(), 64 << 20), fp).unwrap();
+        assert!(store_dst.submit(prompt[..4].to_vec(), vec![], hdr.kind, big_meta, Box::new(raw_bufs), false));
+        store_dst.flush();
+        let mut b = ckpt.decoder().unwrap();
+        assert_eq!(b.restore_prefix(&store_dst, &prompt, &[]).unwrap(), 4);
+        let bl = b.prefill(&prompt[4..]).unwrap();
+        let got = greedy_cont(&mut b, bl, 4);
+        let mut cold = ckpt.decoder().unwrap();
+        let cl = cold.prefill(&prompt).unwrap();
+        let want = greedy_cont(&mut cold, cl, 4);
+        assert_eq!(got, want, "cap-bounded Mistral5 restore must remain bit-exact");
+
+        // Regression: crafted MTP meta with `committed_pos == pos` AND `last_target_h == Some(...)`
+        // must be rejected cleanly (violates `cp + pending + last_target_h <= pos`).
+        let mut ckpt_mtp = f_mtp.open();
+        ckpt_mtp.set_kv_cache(KvCacheMode::Fp16);
+        ckpt_mtp.set_shared_cache_bytes(128 << 20);
+        ckpt_mtp.set_expert_cache_bytes(128 << 20).unwrap();
+        let mut a_m = ckpt_mtp.decoder().unwrap();
+        a_m.enable_mtp().unwrap();
+        let fp_m = ckpt_mtp.kv_fingerprint(a_m.context_limit(), "mtp-bad");
+        let dir_m1 = Fixture::new("mtp-bad-src");
+        let st_m1 = KvStore::open(KvStoreConfig::new(dir_m1.0.clone(), 64 << 20), fp_m).unwrap();
+        a_m.prefill(&prompt[..4]).unwrap();
+        a_m.persist_prefix(&st_m1, &prompt[..4], &[]).unwrap();
+        let hit_m = st_m1.lookup(&prompt, &[]).unwrap();
+        let (hdr_m, bufs_m): (_, Vec<Vec<u8>>) = st_m1
+            .load(&hit_m, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+        // Locate MTP `committed_pos` (after layers + tag=1 + active=1):
+        // layer0(GDP)=23B, layer1(MQA+idx)=39B -> mtp_off = 17 + 23 + 39 = 79; tag(1), active(1), cp(8).
+        let mut bad_m = hdr_m.meta.clone();
+        let cp_off = 17 + 23 + 39 + 2;
+        assert_eq!(u64::from_le_bytes(bad_m[cp_off..cp_off + 8].try_into().unwrap()), 0);
+        // Set `cp = 4` (== pos!) while `last_target_h` is already `Some` -> must reject!
+        bad_m[cp_off..cp_off + 8].copy_from_slice(&4u64.to_le_bytes());
+        let dir_m2 = Fixture::new("mtp-bad-dst");
+        let st_m2 = KvStore::open(KvStoreConfig::new(dir_m2.0.clone(), 64 << 20), fp_m).unwrap();
+        assert!(st_m2.submit(prompt[..4].to_vec(), vec![], hdr_m.kind, bad_m, Box::new(bufs_m), false));
+        st_m2.flush();
+        let mut b_m = ckpt_mtp.decoder().unwrap();
+        b_m.enable_mtp().unwrap();
+        assert!(
+            b_m.restore_prefix(&st_m2, &prompt, &[]).is_err(),
+            "Mistral5 MTP cp == pos with last_target_h == Some must be rejected"
+        );
     }
 }

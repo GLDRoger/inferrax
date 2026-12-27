@@ -279,6 +279,12 @@ impl Decoder<'_> {
         if self.position != Some(tokens.len()) {
             return Err("tokens must match the decoder position".into());
         }
+        if image_keys
+            .iter()
+            .any(|k| k.start.checked_add(k.n_tokens).is_none_or(|end| end > tokens.len()))
+        {
+            return Err("image span extends outside persisted tokens".into());
+        }
         let exp = self.export_state().ok_or("state export unsupported for this decoder")?;
         let before = store.stats().writes;
         if !store.submit(tokens.to_vec(), image_keys.to_vec(), exp.kind, exp.meta, Box::new(exp.bufs), false) {
@@ -317,11 +323,19 @@ impl Decoder<'_> {
     }
 
     pub(crate) fn restore_hit(&mut self, store: &crate::kv_store::KvStore, hit: &crate::kv_store::DiskHit) -> Result<usize, String> {
-        let gpu = self.checkpoint.gpu()?;
+        if self.position != Some(0) {
+            return Err("restore_prefix requires a fresh decoder".into());
+        }
         let expected_kind = self.state_kind();
         let cap = store.cap_bytes();
-        let (header, bufs) = store.load_kind(hit, expected_kind, self.limit, |h| {
-            if h.kind != expected_kind || h.header_len.saturating_add(h.payload_len) > cap {
+        let limit = self.limit;
+        let checkpoint = self.checkpoint;
+        let (header, bufs) = store.load_kind(hit, expected_kind, limit, |h| {
+            if h.kind != expected_kind
+                || h.tokens.is_empty()
+                || h.tokens.len() > limit
+                || h.header_len.checked_add(h.payload_len).is_none_or(|n| n > cap)
+            {
                 return None;
             }
             let lens: Option<Vec<usize>> = h.buffer_lens.iter().map(|&l| usize::try_from(l).ok()).collect();
@@ -333,7 +347,7 @@ impl Decoder<'_> {
             if total > cap {
                 return None;
             }
-            gpu.alloc_shared(&lens)
+            checkpoint.gpu().ok()?.alloc_shared(&lens)
         })?;
         if !self.import_state(header.kind, header.tokens.len(), &header.meta, &bufs) {
             self.position = None;

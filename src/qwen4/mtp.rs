@@ -932,13 +932,19 @@ impl Qwen4Mtp {
         &mut self,
         r: &mut crate::kv_store::MetaReader<'_>,
         pos: usize,
+        expected_rope_delta: i32,
         vocab: usize,
         want: &mut Vec<usize>,
     ) -> Option<Qwen4MtpImport> {
         let ch = STREAMS * self.shared.width;
         let (limit, active, committed_pos, rope_delta) = (r.usize()?, r.bool()?, r.usize()?, r.i32()?);
         let mrope_axis_bits = [r.u64()?, r.u64()?];
-        if limit != self.limit || committed_pos > pos || self.committed_pos != 0 || (self.active && !active) {
+        if limit != self.limit
+            || rope_delta != expected_rope_delta
+            || committed_pos > pos
+            || self.committed_pos != 0
+            || (self.active && !active)
+        {
             return None;
         }
         let last_target_hc = match r.u8()? {
@@ -948,9 +954,16 @@ impl Qwen4Mtp {
         };
         let last_target_mrope = get_mrope(r)?;
         let pending_tokens = r.u32s()?;
-        if committed_pos.checked_add(pending_tokens.len())? > pos
+        if committed_pos
+            .checked_add(pending_tokens.len())?
+            .checked_add(usize::from(last_target_hc.is_some()))?
+            > pos
             || pending_tokens.iter().any(|&t| t as usize >= vocab)
-            || (!active && (committed_pos != 0 || last_target_hc.is_some() || !pending_tokens.is_empty()))
+            || (!active
+                && (committed_pos != 0
+                    || last_target_hc.is_some()
+                    || last_target_mrope.is_some()
+                    || !pending_tokens.is_empty()))
         {
             return None;
         }
@@ -982,11 +995,11 @@ impl Qwen4Mtp {
         })
     }
 
-    /// Allocate/adopt the planned MTP layer buffers (appending blit destinations) and apply CPU state.
-    pub(crate) fn apply_ssd(
+    /// Allocate/adopt the planned MTP layer buffers (appending blit destinations).
+    pub(crate) fn alloc_ssd_buffers(
         &mut self,
         gpu: &crate::linear::Linear,
-        plan: Qwen4MtpImport,
+        plan: &Qwen4MtpImport,
         dsts: &mut Vec<*mut std::ffi::c_void>,
     ) -> bool {
         for (l, sp) in self.layers.iter_mut().zip(&plan.states) {
@@ -995,6 +1008,11 @@ impl Qwen4Mtp {
                 return false;
             }
         }
+        true
+    }
+
+    /// Commit the validated CPU-side MTP fields after GPU restore completes.
+    pub(crate) fn apply_ssd_cpu(&mut self, plan: Qwen4MtpImport) {
         self.set_rope_delta(plan.rope_delta);
         self.active = plan.active;
         self.committed_pos = plan.committed_pos;
@@ -1004,6 +1022,5 @@ impl Qwen4Mtp {
         self.pending_tokens = plan.pending_tokens;
         self.pending_hcs = plan.pending_hcs;
         self.pending_mrope = plan.pending_mrope;
-        true
     }
 }

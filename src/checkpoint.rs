@@ -612,8 +612,115 @@ impl Checkpoint {
         }
         field("context_limit", &(context_limit as u64).to_le_bytes());
         field("flags", flags.as_bytes());
+        if let Some(hbytes) = self.prism.as_ref().and_then(|_| self.asset_bytes("hadamard.json")) {
+            field("hadamard", &hbytes);
+        }
+        if self.config.get("vision_config").is_some_and(Value::is_object) {
+            if let Some(pbytes) = self.asset_bytes("preprocessor_config.json") {
+                field("vision_preprocessor", &pbytes);
+            }
+            let vmax = std::env::var("EMLX_VISION_MAX_PIXELS").unwrap_or_default();
+            field("vision_max_pixels", vmax.trim().as_bytes());
+        }
+        // Hash external Engram sidecar files (e.g. DeepSeek-V4.1 JANGHT1.4 FP8 tables +
+        // `engram_aux.safetensors`) via bounded header + content samples (never mmap 189 GiB!).
+        if !self.is_standalone_file {
+            let engram_dir = self
+                .config
+                .get("runtime")
+                .and_then(|r| r.get("engram_dir"))
+                .and_then(Value::as_str)
+                .unwrap_or("engram");
+            let mut comps = Path::new(engram_dir).components();
+            let valid_dir = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+            let mut has_engram_aux = false;
+            if valid_dir {
+                let edir = self.dir.join(engram_dir);
+                if edir.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&edir) {
+                        let mut paths: Vec<PathBuf> = rd
+                            .filter_map(|res| res.ok().map(|e| e.path()))
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                            })
+                            .collect();
+                        paths.sort();
+                        for ep in paths {
+                            let ename = ep
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if ename == "engram_aux.safetensors" {
+                                has_engram_aux = true;
+                            }
+                            field("engram_file", ename.as_bytes());
+                            if let Ok(mut f) = File::open(&ep) {
+                                if let Ok(md) = f.metadata() {
+                                    let len = md.len();
+                                    field("engram_len", &len.to_le_bytes());
+                                    let data_start = if len >= 8 {
+                                        let mut hdr = [0u8; 8];
+                                        f.read_exact(&mut hdr).ok().and_then(|()| {
+                                            let hlen = u64::from_le_bytes(hdr);
+                                            if hlen > 0 && hlen <= (64 << 20) && hlen.checked_add(8).is_some_and(|e| e <= len) {
+                                                let mut hbuf = vec![0u8; hlen as usize];
+                                                if f.read_exact(&mut hbuf).is_ok() {
+                                                    field("engram_hdr", &hbuf);
+                                                }
+                                                hlen.checked_add(8).filter(|&end| end < len)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let mut buf = Vec::new();
+                                    for (off, take) in sample_offsets(len, data_start) {
+                                        if f.seek(SeekFrom::Start(off)).is_ok() {
+                                            buf.resize(take, 0);
+                                            if f.read_exact(&mut buf).is_ok() {
+                                                field("engram_sample", &buf);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // When Engram is configured without `engram_aux.safetensors`, `EngramRuntime` derives
+            // its compressed `token_map` from `tokenizer.json`, so bind its content too.
+            let has_engram_cfg = self
+                .text()
+                .get("engram_layer_ids")
+                .or_else(|| self.config.get("engram_layer_ids"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if has_engram_cfg && !has_engram_aux {
+                let tok_path = self.dir.join("tokenizer.json");
+                if let Ok(mut f) = File::open(&tok_path) {
+                    if let Ok(md) = f.metadata() {
+                        let len = md.len();
+                        field("engram_tok_len", &len.to_le_bytes());
+                        let mut buf = Vec::new();
+                        for (off, take) in sample_offsets(len, None) {
+                            if f.seek(SeekFrom::Start(off)).is_ok() {
+                                buf.resize(take, 0);
+                                if f.read_exact(&mut buf).is_ok() {
+                                    field("engram_tok_sample", &buf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let metal = std::env::var("EMLX_METAL_VERSION").unwrap_or_default();
         field("metal", metal.trim().as_bytes());
+        field("q35_cpu", &[std::env::var_os("EMLX_Q35_CPU").is_some() as u8]);
         crate::kv_store::Fingerprint::from_material(&m)
     }
 
@@ -3106,8 +3213,11 @@ impl Checkpoint {
             let su_e = self.entry(&format!("{base}.jt_su"))?;
             let oc_e = self.entry(&format!("{base}.jt_ocol"))?;
             let wo_e = self.entry(&format!("{base}.jt_wout"))?;
-            if pk.dtype != Dtype::U32 || pk.shape.len() != 3 || pk.shape[0] == 0 {
-                return Err(format!("{jt_name}: expected 3D U32 tensor, got {:?} {:?}", pk.dtype, pk.shape));
+            if pk.dtype != Dtype::U32 || pk.shape.len() != 3 || pk.shape[0] == 0 || pk.shape[1] == 0 || pk.shape[2] == 0 {
+                return Err(format!("{jt_name}: expected non-empty 3D U32 tensor, got {:?} {:?}", pk.dtype, pk.shape));
+            }
+            if expected_cols == 0 {
+                return Err(format!("{jt_name}: expected_cols must be positive"));
             }
             let n_experts = pk.shape[0];
             let rows = pk.shape[1];
@@ -3143,10 +3253,21 @@ impl Checkpoint {
             let oc_raw = self.data(oc_e);
             let mut ocol_all = Vec::with_capacity(n_experts * n_out_disk);
             for ch in oc_raw.chunks_exact(4) {
-                ocol_all.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                let col = i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                if col >= 0 && (col as usize) >= expected_cols {
+                    return Err(format!(
+                        "{base}.jt_ocol: outlier column {col} out of bounds for cols={expected_cols}"
+                    ));
+                }
+                ocol_all.push(col);
             }
             let any_valid = ocol_all.iter().any(|&c| c >= 0);
             let n_out_eff = if any_valid { n_out_disk } else { 0 };
+            if n_out_eff > 8 {
+                return Err(format!(
+                    "{base}.jt_ocol: n_out_eff={n_out_eff} exceeds Metal kernel maximum 8"
+                ));
+            }
             let first_row = &ocol_all[..n_out_disk];
             let all_equal = (1..n_experts).all(|e| &ocol_all[e * n_out_disk..(e + 1) * n_out_disk] == first_row);
             let shared_ocol = if !any_valid {
@@ -3206,8 +3327,11 @@ impl Checkpoint {
         if self.has(&tq_name) {
             let pk = self.entry(&tq_name)?;
             let sc = self.entry(&format!("{base}.tq2_scales"))?;
-            if pk.dtype != Dtype::U32 || pk.shape.len() != 3 || pk.shape[0] == 0 {
-                return Err(format!("{tq_name}: expected 3D U32 tensor, got {:?} {:?}", pk.dtype, pk.shape));
+            if pk.dtype != Dtype::U32 || pk.shape.len() != 3 || pk.shape[0] == 0 || pk.shape[1] == 0 || pk.shape[2] == 0 {
+                return Err(format!("{tq_name}: expected non-empty 3D U32 tensor, got {:?} {:?}", pk.dtype, pk.shape));
+            }
+            if expected_cols == 0 {
+                return Err(format!("{tq_name}: expected_cols must be positive"));
             }
             let n_experts = pk.shape[0];
             let rows = pk.shape[1];
@@ -4354,5 +4478,152 @@ mod tests {
             drop(ckpt);
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn jang_plane_layout_rejects_malformed_outliers_and_empty_shapes() {
+        let kin = 256usize;
+        let rows = 4usize;
+        let kx4 = 8u32;
+        let w_words = jangt_words_per_row(kin, kx4).unwrap();
+        let mk = |oc: &[i32]| -> (std::path::PathBuf, Checkpoint) {
+            let n_out = oc.len();
+            let mut payload = Vec::new();
+            let mut hdr = serde_json::Map::new();
+            let mut push = |name: &str, dtype: &str, shape: Value, bytes: &[u8]| {
+                let s = payload.len();
+                payload.extend_from_slice(bytes);
+                let e = payload.len();
+                hdr.insert(name.into(), json!({"dtype": dtype, "shape": shape, "data_offsets": [s, e]}));
+            };
+            push("e.jt_packed", "U32", json!([1, rows, w_words]), &vec![0u8; rows * w_words * 4]);
+            push("e.jt_scale", "F32", json!([1, rows]), &vec![0u8; rows * 4]);
+            push("e.jt_su", "F32", json!([kin]), &vec![0u8; kin * 4]);
+            push(
+                "e.jt_ocol",
+                "I32",
+                json!([1, n_out]),
+                &oc.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            );
+            push("e.jt_wout", "F16", json!([1, rows, n_out]), &vec![0u8; rows * n_out * 2]);
+            let cfg = json!({
+                "model_type": "deepseek_v41",
+                "quantization": {"e": {"format": "jangt", "kbits": 2.0}}
+            });
+            make_temp_ckpt(cfg, Value::Object(hdr), &payload)
+        };
+
+        // 1) n_out_eff = 9 (> Metal tg_oc[8] max) must be rejected cleanly at load time.
+        let (d1, c1) = mk(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let err1 = c1.jang_plane_layout("e", kin).unwrap_err();
+        assert!(err1.contains("n_out_eff=9"), "unexpected error: {err1}");
+        drop(c1);
+        std::fs::remove_dir_all(&d1).unwrap();
+
+        // 2) ocol == cols and ocol > cols must be rejected cleanly before GPU OOB / CPU panic.
+        for bad_col in [kin as i32, (kin as i32) + 17] {
+            let (d2, c2) = mk(&[3, bad_col, -1]);
+            let err2 = c2.jang_plane_layout("e", kin).unwrap_err();
+            assert!(err2.contains("out of bounds"), "unexpected error for col={bad_col}: {err2}");
+            drop(c2);
+            std::fs::remove_dir_all(&d2).unwrap();
+        }
+
+        // 3) n_out_disk = 9 with ALL negative entries yields n_out_eff = 0 and is allowed.
+        let (d3, c3) = mk(&[-1; 9]);
+        let lay3 = c3.jang_plane_layout("e", kin).unwrap().unwrap();
+        match lay3 {
+            JangPlaneLayout::Jangt(jt) => assert_eq!(jt.n_out_eff, 0),
+            _ => panic!("expected JANGT layout"),
+        }
+        drop(c3);
+        std::fs::remove_dir_all(&d3).unwrap();
+    }
+
+    #[test]
+    fn kv_fingerprint_covers_engram_sidecars_tokenizer_and_runtime_modes() {
+        let mut payload = vec![0u8; 64];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17);
+        }
+        let hdr = json!({
+            "model.embed_tokens.weight": {"dtype": "F32", "shape": [4, 4], "data_offsets": [0, 64]}
+        });
+        let cfg = json!({
+            "model_type": "deepseek_v41",
+            "vocab_size": 4,
+            "engram_layer_ids": [1],
+            "runtime": {"engram_dir": "engram"}
+        });
+        let (dir, mut ckpt) = make_temp_ckpt(cfg.clone(), hdr.clone(), &payload);
+        let fp_base = ckpt.kv_fingerprint(4096, "mtp=false");
+        assert_eq!(fp_base, ckpt.kv_fingerprint(4096, "mtp=false"), "fingerprint must be deterministic");
+        assert_ne!(fp_base, ckpt.kv_fingerprint(8192, "mtp=false"), "context_limit must affect fingerprint");
+        assert_ne!(fp_base, ckpt.kv_fingerprint(4096, "mtp=true"), "flags must affect fingerprint");
+        ckpt.set_kv_cache(KvCacheMode::Int8);
+        assert_ne!(fp_base, ckpt.kv_fingerprint(4096, "mtp=false"), "kv_cache must affect fingerprint");
+        ckpt.set_kv_cache(KvCacheMode::Fp32);
+        ckpt.set_target_quant(Some(QuantFormat::MxFp8));
+        assert_ne!(fp_base, ckpt.kv_fingerprint(4096, "mtp=false"), "target_quant must affect fingerprint");
+        ckpt.set_target_quant(None);
+        ckpt.set_quant_lm_head(true);
+        assert_ne!(fp_base, ckpt.kv_fingerprint(4096, "mtp=false"), "quant_lm_head must affect fingerprint");
+        ckpt.set_quant_lm_head(false);
+        ckpt.set_act_quant(ActQuantMode::Int8);
+        assert_ne!(fp_base, ckpt.kv_fingerprint(4096, "mtp=false"), "act_quant must affect fingerprint");
+        ckpt.set_act_quant(ActQuantMode::Auto);
+
+        // Tokenizer fallback (when engram_aux.safetensors is absent) must affect fingerprint.
+        std::fs::write(dir.join("tokenizer.json"), b"{\"version\":\"1.0\",\"a\":1}").unwrap();
+        let fp_tok1 = ckpt.kv_fingerprint(4096, "mtp=false");
+        assert_ne!(fp_tok1, fp_base, "Engram tokenizer.json must affect fingerprint");
+        std::fs::write(dir.join("tokenizer.json"), b"{\"version\":\"1.0\",\"a\":2}").unwrap();
+        let fp_tok2 = ckpt.kv_fingerprint(4096, "mtp=false");
+        assert_ne!(fp_tok2, fp_tok1, "modifying Engram tokenizer.json must change fingerprint");
+
+        // Adding and mutating external `engram/*.safetensors` sidecars must change fingerprint.
+        let edir = dir.join("engram");
+        std::fs::create_dir_all(&edir).unwrap();
+        let mk_st = |val: u8| -> Vec<u8> {
+            let h = b"{\"t\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[0,8]}}";
+            let mut out = (h.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(h);
+            out.extend_from_slice(&[val; 8]);
+            out
+        };
+        std::fs::write(edir.join("engram_0.safetensors"), mk_st(1)).unwrap();
+        let fp_eng1 = ckpt.kv_fingerprint(4096, "mtp=false");
+        assert_ne!(fp_eng1, fp_tok2, "adding engram shard must change fingerprint");
+        std::fs::write(edir.join("engram_0.safetensors"), mk_st(2)).unwrap();
+        let fp_eng2 = ckpt.kv_fingerprint(4096, "mtp=false");
+        assert_ne!(fp_eng2, fp_eng1, "mutating engram shard content must change fingerprint");
+        std::fs::write(edir.join("engram_aux.safetensors"), mk_st(3)).unwrap();
+        let fp_aux = ckpt.kv_fingerprint(4096, "mtp=false");
+        assert_ne!(fp_aux, fp_eng2, "adding engram_aux.safetensors must change fingerprint");
+
+        // Identical files in a differently-named directory must produce the exact same fingerprint!
+        let (dir2, ckpt2) = make_temp_ckpt(cfg.clone(), hdr.clone(), &payload);
+        let edir2 = dir2.join("engram");
+        std::fs::create_dir_all(&edir2).unwrap();
+        std::fs::write(edir2.join("engram_0.safetensors"), mk_st(2)).unwrap();
+        std::fs::write(edir2.join("engram_aux.safetensors"), mk_st(3)).unwrap();
+        assert_eq!(ckpt2.kv_fingerprint(4096, "mtp=false"), fp_aux, "fingerprint must be path-independent");
+
+        // Vision preprocessor_config.json changes must affect multimodal checkpoint fingerprints.
+        let vcfg = json!({
+            "model_type": "qwen4",
+            "vocab_size": 4,
+            "vision_config": {"depth": 1}
+        });
+        let (vdir, vckpt) = make_temp_ckpt(vcfg, hdr, &payload);
+        let fp_v0 = vckpt.kv_fingerprint(4096, "");
+        std::fs::write(vdir.join("preprocessor_config.json"), b"{\"image_mean\":[0.5,0.5,0.5]}").unwrap();
+        let fp_v1 = vckpt.kv_fingerprint(4096, "");
+        assert_ne!(fp_v1, fp_v0, "preprocessor_config.json must affect multimodal fingerprint");
+
+        drop((ckpt, ckpt2, vckpt));
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
+        std::fs::remove_dir_all(&vdir).unwrap();
     }
 }
