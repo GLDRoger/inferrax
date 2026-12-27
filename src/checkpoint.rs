@@ -525,7 +525,14 @@ impl Checkpoint {
             }
         }
         field("n_entries", &(self.entries.len() as u64).to_le_bytes());
-        for (name, e) in self.entry_names.iter().zip(&self.entries) {
+        let mut sorted: Vec<(&str, &Entry)> = self
+            .entry_names
+            .iter()
+            .zip(&self.entries)
+            .map(|(n, e)| (n.as_str(), e))
+            .collect();
+        sorted.sort_unstable_by_key(|(n, _)| *n);
+        for (name, e) in sorted {
             field("t", name.as_bytes());
             field("td", format!("{:?}:{:?}:{}:{}..{}", e.dtype, e.shape, e.shard, e.range.start, e.range.end).as_bytes());
         }
