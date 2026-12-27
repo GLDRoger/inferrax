@@ -1868,3 +1868,145 @@ overflow on 64-bit platforms.";
     }
     eprintln!("[30B prefill256 greedy 16 toks] {:?}", gen_toks);
 }
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (`IRXKV001`): persist -> drop -> reopen -> restore.
+// ---------------------------------------------------------------------------
+
+fn ssd_open(dir: &Path, fp: inferrax::kv_store::Fingerprint) -> inferrax::kv_store::KvStore {
+    use inferrax::kv_store::{KvStore, KvStoreConfig};
+    KvStore::open(KvStoreConfig::new(dir.to_path_buf(), 1 << 30), fp).expect("open kv store")
+}
+
+fn muse_continue(dec: &mut inferrax::Decoder<'_>, rest: &[u32], n: usize) -> Vec<u32> {
+    let mut out = vec![greedy_token(&dec.prefill(rest).unwrap()).unwrap()];
+    while out.len() < n {
+        out.push(greedy_token(&dec.step(*out.last().unwrap()).unwrap()).unwrap());
+    }
+    out
+}
+
+type MusePrep<'f> = &'f dyn Fn(&mut inferrax::Decoder<'_>) -> (usize, Vec<u32>);
+
+/// `prep` drives a fresh decoder and returns `(fed_len, full)` (`full[..fed_len]` were
+/// processed, the rest is pending). A live twin and decoder A both run `prep`; A
+/// persists, is dropped, the store is reopened and a fresh decoder from `b_ckpt`
+/// restores and continues greedily over `full[fed_len..]`. Returns (file bytes,
+/// restore result, B tokens, live-twin tokens).
+fn muse_ssd_roundtrip(
+    a_ckpt: &Checkpoint,
+    b_ckpt: &Checkpoint,
+    prep: MusePrep<'_>,
+    n: usize,
+) -> (u64, Result<usize, String>, Vec<u32>, Vec<u32>) {
+    let mut live = a_ckpt.decoder().unwrap();
+    let (fed_len, full) = prep(&mut live);
+    let want = muse_continue(&mut live, &full[fed_len..], n);
+    drop(live);
+
+    let store_dir = TempDir::new("muse_ssd_store");
+    let mut a = a_ckpt.decoder().unwrap();
+    assert_eq!(prep(&mut a), (fed_len, full.clone()), "deterministic prep");
+    let fp = a_ckpt.kv_fingerprint(a.context_limit(), "");
+    let bytes = {
+        let store = ssd_open(&store_dir.0, fp);
+        a.persist_prefix(&store, &full[..fed_len], &[]).expect("persist");
+        drop(a);
+        store.stats().bytes
+    };
+    let store = ssd_open(&store_dir.0, fp);
+    assert_eq!(store.stats().entries, 1, "reopened store must index the snapshot");
+    let mut b = b_ckpt.decoder().unwrap();
+    let res = b.restore_prefix(&store, &full, &[]);
+    let Ok(pos) = res else { return (bytes, res, Vec::new(), want) };
+    let got = muse_continue(&mut b, &full[pos..], n);
+    (bytes, Ok(pos), got, want)
+}
+
+/// SSD prefix snapshots of every layer's K/V[/scales] (sliding rings whole, global
+/// KV trimmed to `pos` rows, grown global caps re-created) restore into a brand-new
+/// decoder bit-exactly vs the live decoder (and vs cold decoding), incl. right after
+/// a deferred tree accept.
+#[test]
+fn muse_glimmer_ssd_prefix_persist_restore_bit_exact() {
+    let dir = TempDir::new("muse_ssd");
+    let _oracle = build_synthetic_target(&dir.0, TargetQuantLayout::Bf16Hf, 4, 24, 2048, 4242);
+    let prompt: Vec<u32> = (0..272).map(|i| ((i * 13 + 7) % 60) as u32).collect();
+    let n_gen = 8usize;
+
+    for kv_mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_kv_cache(kv_mode);
+        let cold = serial_generate(&ckpt, &prompt, n_gen);
+        let mut sizes = Vec::new();
+        for p in [13usize, 200, 260] {
+            let prep = |d: &mut inferrax::Decoder<'_>| {
+                let _ = d.prefill(&prompt[..p]).unwrap();
+                (p, prompt.clone())
+            };
+            let (bytes, res, got, live) = muse_ssd_roundtrip(&ckpt, &ckpt, &prep, n_gen);
+            assert_eq!(res, Ok(p), "restore p={p} ({kv_mode:?})");
+            assert_eq!(got, live, "SSD-restored Muse decoder diverged from live decoder at p={p} ({kv_mode:?})");
+            assert_eq!(got, cold, "SSD-restored Muse decoder diverged from cold decoder at p={p} ({kv_mode:?})");
+            eprintln!("[ssd] muse {kv_mode:?} p={p}: snapshot file {bytes} B");
+            sizes.push(bytes);
+        }
+        assert!(sizes[0] < sizes[1], "global KV must be trimmed to pos rows");
+
+        // Persist right after a branching tree verify (deferred `pending_tree_accept` compaction).
+        let base = &prompt[..120];
+        let serial = serial_generate(&ckpt, base, 4);
+        let prep = |d: &mut inferrax::Decoder<'_>| {
+            let first = greedy_token(&d.prefill(base).unwrap()).unwrap();
+            assert_eq!(first, serial[0]);
+            let tree = vec![first, (serial[1] + 1) % 60, serial[1], serial[2]];
+            let em = d.verify_tree_greedy(&tree, &[-1, 0, 0, 2]).unwrap();
+            assert_eq!(&em[..], &serial[1..4], "tree verify accepted path");
+            let full: Vec<u32> = base.iter().copied().chain([first, serial[1], serial[2], serial[3]]).collect();
+            (full.len() - 1, full)
+        };
+        let (_, res, got, live) = muse_ssd_roundtrip(&ckpt, &ckpt, &prep, 12);
+        assert_eq!(res, Ok(123));
+        assert_eq!(got, live, "post-tree-accept SSD restore diverged ({kv_mode:?})");
+    }
+
+    // A forged identical fingerprint over a different KV precision must be rejected cleanly.
+    let mut c16 = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+    c16.set_kv_cache(KvCacheMode::Fp16);
+    let mut c8 = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+    c8.set_kv_cache(KvCacheMode::Int8);
+    let prep = |d: &mut inferrax::Decoder<'_>| {
+        let _ = d.prefill(&prompt[..40]).unwrap();
+        (40, prompt.clone())
+    };
+    let (_, res, _, _) = muse_ssd_roundtrip(&c16, &c8, &prep, 1);
+    assert!(res.is_err(), "KV precision mismatch must be rejected");
+
+    // Adversarial metadata (empty, wrong tag, huge layer/cap counts, wrong buffer count) must fail cleanly.
+    let mal_cases: Vec<(Vec<u8>, Vec<Vec<u8>>)> = vec![
+        (vec![], vec![]),
+        (vec![99, 1, 0], vec![]),
+        ([1u8, 1, 0].into_iter().chain([0xffu8; 64]).collect(), vec![vec![0u8; 16]]),
+        // Valid header (tag=1, ver=1, int8=false, n_layers=4) with bogus huge cap on layer 0.
+        {
+            let mut m = vec![1u8, 1, 0];
+            m.extend_from_slice(&4u64.to_le_bytes());
+            m.push(0); // is_sliding=false
+            m.extend_from_slice(&0u64.to_le_bytes()); // sliding_window
+            m.extend_from_slice(&2u64.to_le_bytes()); // nk
+            m.extend_from_slice(&128u64.to_le_bytes()); // hd
+            m.extend_from_slice(&(1u64 << 40).to_le_bytes()); // malicious huge cap
+            (m, vec![vec![0u8; 8]; 8])
+        },
+    ];
+    for (ci, (meta, bufs)) in mal_cases.into_iter().enumerate() {
+        let store_dir = TempDir::new("muse_ssd_mal");
+        let mut b = c16.decoder().unwrap();
+        let fp = c16.kv_fingerprint(b.context_limit(), "");
+        let store = ssd_open(&store_dir.0, fp);
+        assert!(store.submit(prompt[..8].to_vec(), vec![], 3, meta, Box::new(bufs), false));
+        store.flush();
+        assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "malicious Muse meta #{ci} must be rejected");
+        assert!(b.position().is_none());
+    }
+}
