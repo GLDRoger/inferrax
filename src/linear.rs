@@ -571,12 +571,6 @@ impl SharedBuffers {
 
     pub(crate) fn total_bytes(&self) -> u64 { self.views.iter().map(|v| v.1 as u64).sum() }
 
-    /// Convert into a restorable [`BufferSnapshot`] (same native object).
-    pub(crate) fn into_snapshot(mut self) -> BufferSnapshot {
-        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
-        BufferSnapshot { handle }
-    }
-
     pub(crate) fn as_snapshot(&self) -> BufferSnapshotRef<'_> {
         BufferSnapshotRef { handle: self.handle, _owner: std::marker::PhantomData }
     }

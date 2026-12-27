@@ -317,6 +317,7 @@ impl Decoder<'_> {
         })?;
         if !self.import_state(header.kind, header.tokens.len(), &header.meta, &bufs) {
             self.position = None;
+            store.discard(hit);
             return Err("persisted prefix state is incompatible with this decoder".into());
         }
         store.record_restore(header.tokens.len());

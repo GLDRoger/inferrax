@@ -890,6 +890,11 @@ impl KvStore {
         self.shared.counters.tokens_restored.fetch_add(tokens as u64, Ordering::Relaxed);
     }
 
+    /// Count a snapshot that was not captured because the writer backlog was full.
+    pub fn submit_skipped(&self) {
+        self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Whether the writer queue could accept `bytes` more without blocking.
     pub fn has_room(&self, bytes: u64) -> bool {
         let q = lock(&self.shared.queue);
@@ -1029,6 +1034,17 @@ impl KvStore {
     fn forget(&self, id: u64) {
         let mut idx = lock(&self.shared.index);
         idx.entries.retain(|e| e.id != id);
+    }
+
+    /// Forget and delete an entry whose state could not be imported (counted as corrupt).
+    pub fn discard(&self, hit: &DiskHit) {
+        let name = {
+            let mut idx = lock(&self.shared.index);
+            let Some(pos) = idx.entries.iter().position(|e| e.id == hit.id) else { return };
+            idx.entries.remove(pos).name
+        };
+        self.shared.counters.corrupt.fetch_add(1, Ordering::Relaxed);
+        let _ = fs::remove_file(self.shared.dir.join(name));
     }
 
     /// Delete every snapshot of this model (queued writes are dropped first).

@@ -10,7 +10,7 @@
 
 mod lookahead;
 
-use crate::{Checkpoint, DFlash2, Decoder, dflash2, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
+use crate::{Checkpoint, DFlash2, Decoder, dflash2, kv_store::{KvStore, KvStoreConfig, KvStoreStats}, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use surgecore::{
@@ -46,6 +46,10 @@ struct Sequence<'a> {
     multimodal: Option<Arc<PromptMultimodal>>,
     snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
     pending_checkpoints: Vec<usize>,
+    /// Semantic template checkpoints (e.g. end of system+tools) eligible for SSD persistence.
+    disk_checkpoints: Vec<usize>,
+    /// Last prompt position queued to the SSD prefix cache.
+    disk_last: usize,
     resume_drafting: usize,
     mtp_acc_ewma: f32,
 }
@@ -114,6 +118,8 @@ pub struct CacheLookup {
     pub miss_lcp: usize,
     /// On a miss with non-empty cache, the length of the cached entry achieving `miss_lcp`.
     pub miss_cached_len: usize,
+    /// Of `cached_tokens`, how many were lazily restored from the persistent SSD prefix cache.
+    pub disk_tokens: usize,
 }
 
 /// Statistics for optional warm-decoder prefix reuse across requests.
@@ -124,7 +130,16 @@ pub struct PrefixCacheStats {
     pub hits: usize,
     pub misses: usize,
     pub cached_tokens_read: usize,
+    /// Persistent SSD tier (`None` when the disk cache is disabled).
+    pub disk: Option<KvStoreStats>,
 }
+
+/// Defaults for persisting prompt states to the SSD prefix cache.
+pub const DEFAULT_DISK_MIN_TOKENS: usize = 512;
+/// Long prompts are also checkpointed to SSD every this many prefill tokens.
+pub const DEFAULT_DISK_INTERVAL: usize = 8192;
+/// An SSD prefix must beat the best RAM prefix by this many tokens to be preferred.
+pub const DEFAULT_DISK_MIN_GAIN: usize = 256;
 
 /// Work done by optional target-verified generation, summed across requests.
 #[derive(Debug, Default, Clone, Copy)]
@@ -170,6 +185,11 @@ pub struct Scheduler<'a> {
     prefix_hits: usize,
     prefix_misses: usize,
     prefix_tokens_read: usize,
+    kv_store: Option<Arc<KvStore>>,
+    disk_min_tokens: usize,
+    disk_interval: usize,
+    disk_min_gain: usize,
+    disk_last_export: u64,
     // All decoders use this checkpoint, hence the same vocabulary head.
     head: String,
     // A core/integration failure may leave a scheduled plan partially applied.
@@ -297,6 +317,8 @@ impl<'a> Scheduler<'a> {
             failure: None, draft_stats: DraftStats::default(),
             prefix_cache_cap, prefix_cache: VecDeque::new(),
             prefix_hits: 0, prefix_misses: 0, prefix_tokens_read: 0,
+            kv_store: None, disk_min_tokens: DEFAULT_DISK_MIN_TOKENS, disk_interval: DEFAULT_DISK_INTERVAL,
+            disk_min_gain: DEFAULT_DISK_MIN_GAIN, disk_last_export: 0,
         })
     }
 
@@ -338,13 +360,59 @@ impl<'a> Scheduler<'a> {
     pub fn set_prefix_cache_capacity(&mut self, max_entries: usize) {
         self.prefix_cache_cap = max_entries;
         while self.prefix_cache.len() > self.prefix_cache_cap {
-            self.prefix_cache.pop_front();
+            self.evict_ram_front();
         }
     }
 
-    /// Drop all cached warm prefix decoders immediately.
+    /// Drop all cached warm prefix decoders immediately (the SSD tier is kept).
     pub fn clear_prefix_cache(&mut self) {
         self.prefix_cache.clear();
+    }
+
+    /// Delete every persisted SSD prefix state of this model. Returns `(files, bytes)`.
+    pub fn clear_disk_cache(&mut self) -> (usize, u64) {
+        self.kv_store.as_ref().map_or((0, 0), |s| s.clear())
+    }
+
+    /// Runtime flags that change exported decoder state (part of the SSD fingerprint).
+    pub fn disk_fingerprint_flags(&self) -> String {
+        format!("mtp={}", self.builtin_mtp)
+    }
+
+    /// Open (or create) the persistent SSD prefix cache for this checkpoint and
+    /// runtime configuration and attach it. Returns the shared store handle.
+    pub fn open_disk_cache(&mut self, mut cfg: KvStoreConfig) -> Result<Arc<KvStore>, String> {
+        let fp = self.checkpoint.kv_fingerprint(self.context_limit, &self.disk_fingerprint_flags());
+        if cfg.label.is_empty() {
+            let mt = self.checkpoint.text()["model_type"].as_str().unwrap_or("model").to_owned();
+            cfg.label = format!("{mt} kv={:?} ctx={}", self.checkpoint.kv_cache(), self.context_limit);
+        }
+        let store = Arc::new(KvStore::open(cfg, fp)?);
+        self.kv_store = Some(Arc::clone(&store));
+        Ok(store)
+    }
+
+    /// Attach (or detach) an already-open persistent SSD prefix cache.
+    pub fn set_kv_store(&mut self, store: Option<Arc<KvStore>>) {
+        self.kv_store = store;
+    }
+
+    pub fn kv_store(&self) -> Option<&Arc<KvStore>> { self.kv_store.as_ref() }
+
+    /// Minimum prompt positions before a state is persisted to SSD (default 512).
+    pub fn set_disk_min_tokens(&mut self, n: usize) { self.disk_min_tokens = n.max(1); }
+
+    /// Long-prompt SSD checkpoint interval in prefill tokens (default 8192).
+    pub fn set_disk_interval(&mut self, n: usize) { self.disk_interval = n.max(1); }
+
+    /// Tokens an SSD prefix must beat the best RAM prefix by to be preferred (default 256).
+    pub fn set_disk_min_gain(&mut self, n: usize) { self.disk_min_gain = n; }
+
+    /// Block until every queued SSD snapshot has been written.
+    pub fn flush_disk_cache(&self) {
+        if let Some(s) = &self.kv_store {
+            s.flush();
+        }
     }
 
     pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
@@ -354,6 +422,80 @@ impl<'a> Scheduler<'a> {
             hits: self.prefix_hits,
             misses: self.prefix_misses,
             cached_tokens_read: self.prefix_tokens_read,
+            disk: self.kv_store.as_ref().map(|s| s.stats()),
+        }
+    }
+
+    /// Persist `decoder`'s complete state for `tokens` to the SSD tier (async,
+    /// never blocks on I/O). Returns `true` if the snapshot was queued.
+    fn persist_to_disk(&mut self, decoder: &mut Decoder<'a>, tokens: &[u32], image_keys: &[ImageSpanKey], ephemeral: bool) -> bool {
+        let Some(store) = self.kv_store.clone() else { return false };
+        if tokens.len() < self.disk_min_tokens || decoder.position() != Some(tokens.len()) {
+            return false;
+        }
+        let keys: Vec<ImageSpanKey> = image_keys.iter().copied().filter(|k| k.start + k.n_tokens <= tokens.len()).collect();
+        if image_keys.iter().any(|k| k.start < tokens.len() && k.start + k.n_tokens > tokens.len()) {
+            return false; // never persist a state that splits an image span
+        }
+        if store.contains(tokens, &keys) {
+            return true;
+        }
+        // Skip the GPU copy entirely when the writer backlog could not take it.
+        if !store.has_room(self.disk_last_export) {
+            store.submit_skipped();
+            return false;
+        }
+        let Some(exp) = decoder.export_state() else { return false };
+        debug_assert_eq!(exp.pos, tokens.len());
+        self.disk_last_export = exp.bufs.total_bytes() + exp.meta.len() as u64;
+        store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral)
+    }
+
+    /// Mid-chunk checkpoint positions worth persisting to SSD: semantic template
+    /// boundaries, plus periodic progress points on very long prompts.
+    fn disk_points(&self, seq: &Sequence<'a>, cps: &[usize]) -> Vec<usize> {
+        if self.kv_store.is_none() {
+            return Vec::new();
+        }
+        let mut last = seq.disk_last;
+        let mut out = Vec::new();
+        for &cp in cps {
+            if cp < self.disk_min_tokens || cp >= seq.prompt_len {
+                continue;
+            }
+            let periodic = seq.prompt_len >= 2 * self.disk_interval
+                && cp - last.min(cp) >= self.disk_interval
+                && seq.prompt_len - cp >= 1024;
+            if seq.disk_checkpoints.contains(&cp) || periodic {
+                out.push(cp);
+                last = cp;
+            }
+        }
+        out
+    }
+
+    /// Queue an already-captured export (non-blocking).
+    fn submit_export(&mut self, tokens: &[u32], image_keys: &[ImageSpanKey], exp: crate::decoder::StateExport, ephemeral: bool) -> bool {
+        let Some(store) = self.kv_store.clone() else { return false };
+        let keys: Vec<ImageSpanKey> = image_keys.iter().copied().filter(|k| k.start + k.n_tokens <= tokens.len()).collect();
+        if exp.pos != tokens.len() || image_keys.iter().any(|k| k.start < tokens.len() && k.start + k.n_tokens > tokens.len()) {
+            return false;
+        }
+        if store.contains(tokens, &keys) {
+            return true;
+        }
+        self.disk_last_export = exp.bufs.total_bytes() + exp.meta.len() as u64;
+        store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral)
+    }
+
+    /// Remove the least-recently-used RAM entry, spilling its state to SSD first.
+    fn evict_ram_front(&mut self) {
+        if let Some(mut e) = self.prefix_cache.pop_front() {
+            if self.kv_store.is_some() && e.decoder.position() == Some(e.tokens.len()) {
+                let tokens = std::mem::take(&mut e.tokens);
+                let keys = std::mem::take(&mut e.image_keys);
+                self.persist_to_disk(&mut e.decoder, &tokens, &keys, true);
+            }
         }
     }
 
@@ -512,6 +654,7 @@ impl<'a> Scheduler<'a> {
         let mut best_miss_lcp = 0usize;
         let mut best_miss_len = 0usize;
         let mut best_miss_entry_idx: Option<usize> = None;
+        let mut disk_tokens = 0usize;
 
         if self.prefix_cache_cap > 0 && !tokens.is_empty() && max_new > 0 && tokens.len() <= self.context_limit {
             // (entry_idx, match_len, Option<snap_idx>)
@@ -553,6 +696,12 @@ impl<'a> Scheduler<'a> {
                         best = Some((idx, sp, Some(sidx)));
                     }
                 }
+            }
+            let ram_len = best.map_or(0, |(_, l, _)| l);
+            if let Some(entry) = self.try_disk_restore(id, &tokens, &new_image_keys, ram_len) {
+                disk_tokens = entry.tokens.len();
+                matched = Some((entry, true, true));
+                best = None;
             }
             if let Some((idx, _, rewind_snap)) = best {
                 // Under concurrent serving (`max_sequences > 1`), clone the warm GPU prefix
@@ -666,6 +815,12 @@ impl<'a> Scheduler<'a> {
                 }
             }
         }
+        if matched.is_none() && self.prefix_cache_cap == 0 && max_new > 0 && tokens.len() <= self.context_limit {
+            if let Some(entry) = self.try_disk_restore(id, &tokens, &new_image_keys, 0) {
+                disk_tokens = entry.tokens.len();
+                matched = Some((entry, true, true));
+            }
+        }
         let cached_len = matched.as_ref().map_or(0, |(e, _, _)| e.tokens.len());
         if std::env::var_os("EMLX_CACHE_DEBUG").is_some() {
             if cached_len == 0 && best_miss_len > 0 {
@@ -732,8 +887,21 @@ impl<'a> Scheduler<'a> {
             session.observe_tokens(suffix_u32);
             session.push_history(suffix_u32);
         }
-        let pending_checkpoints = if self.prefix_cache_cap > 0 {
+        let disk_enabled = self.kv_store.is_some();
+        let pending_checkpoints = if self.prefix_cache_cap > 0 || disk_enabled {
             select_prefill_checkpoints(checkpoints, cached_len, tokens.len(), &new_image_keys)
+        } else {
+            Vec::new()
+        };
+        // SSD persistence points: the first semantic boundary (system+tools, shared by
+        // every session of a harness) and the boundary before the final message.
+        let disk_checkpoints: Vec<usize> = if disk_enabled {
+            let sem: Vec<usize> = pending_checkpoints.iter().copied()
+                .filter(|cp| checkpoints.contains(cp) && *cp >= self.disk_min_tokens)
+                .collect();
+            let mut v: Vec<usize> = sem.first().copied().into_iter().chain(sem.last().copied()).collect();
+            v.dedup();
+            v
         } else {
             Vec::new()
         };
@@ -753,6 +921,8 @@ impl<'a> Scheduler<'a> {
             multimodal,
             snapshots,
             pending_checkpoints,
+            disk_checkpoints,
+            disk_last: cached_len,
             resume_drafting: 0,
             mtp_acc_ewma: 2.0,
         });
@@ -760,15 +930,73 @@ impl<'a> Scheduler<'a> {
             cached_tokens: cached_len,
             miss_lcp: if cached_len == 0 { best_miss_lcp } else { 0 },
             miss_cached_len: if cached_len == 0 { best_miss_len } else { 0 },
+            disk_tokens,
         })
     }
 
+    /// Lazily restore the longest SSD prefix of `tokens` into a fresh decoder when it
+    /// beats the best RAM prefix (`ram_len`). Any failure (corrupt/evicted file,
+    /// incompatible state) falls back transparently to the RAM tier or prefill.
+    fn try_disk_restore(&mut self, id: &str, tokens: &[u32], keys: &[ImageSpanKey], ram_len: usize) -> Option<PrefixEntry<'a>> {
+        let store = self.kv_store.clone()?;
+        let limit = self.context_limit.min(tokens.len().saturating_sub(1));
+        // A corrupt or concurrently evicted file is dropped from the index, so a
+        // retry falls through to the next-longest valid prefix.
+        for _ in 0..3 {
+            let Some(hit) = store.lookup_bounded(tokens, keys, limit) else { break };
+            if ram_len > 0 && hit.len() < ram_len.saturating_add(self.disk_min_gain.max(1)) {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let restored = (|| {
+                let mut decoder = self.checkpoint.decoder_with_max_model_len(self.max_model_len_override)?;
+                if self.builtin_mtp {
+                    decoder.enable_mtp()?;
+                }
+                let n = decoder.restore_hit(&store, &hit)?;
+                Ok::<_, String>((decoder, n))
+            })();
+            let (decoder, n) = match restored {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("warning: SSD prefix-cache restore of {} tokens failed for {id}: {e}; falling back", hit.len());
+                    continue;
+                }
+            };
+            if std::env::var_os("EMLX_CACHE_DEBUG").is_some() {
+                eprintln!("EMLX_CACHE_DEBUG disk-hit id={id} restored={n}/{} ram_best={ram_len} bytes={} ms={:.1}",
+                    tokens.len(), hit.bytes, started.elapsed().as_secs_f64() * 1e3);
+            }
+            let toks = hit.tokens.to_vec();
+            let dflash = self.dflash.and_then(|df| {
+                df.session().ok().map(|mut s| {
+                    s.skip_context(n);
+                    s.observe_tokens(&toks);
+                    s.push_history(&toks);
+                    s
+                })
+            });
+            return Some(PrefixEntry { tokens: toks, image_keys: hit.image_keys.clone(), decoder, dflash, snapshots: Vec::new() });
+        }
+        if ram_len == 0 {
+            store.record_miss();
+        }
+        None
+    }
+
     fn maybe_cache_sequence(&mut self, mut seq: Sequence<'a>) {
-        if self.prefix_cache_cap == 0 || seq.computed == 0 || seq.fed_tokens.len() != seq.computed {
+        if seq.computed == 0 || seq.fed_tokens.len() != seq.computed {
             return;
         }
-        let Some(decoder) = seq.decoder else { return };
+        let Some(mut decoder) = seq.decoder.take() else { return };
         if decoder.position() != Some(seq.computed) {
+            return;
+        }
+        // Keep the whole multi-turn prefix warm on SSD (turn end / cancel).
+        if self.kv_store.is_some() {
+            self.persist_to_disk(&mut decoder, &seq.fed_tokens, &seq.image_keys, true);
+        }
+        if self.prefix_cache_cap == 0 {
             return;
         }
         if self.dflash.is_some()
@@ -787,7 +1015,7 @@ impl<'a> Scheduler<'a> {
             self.prefix_cache.remove(pos);
         }
         while self.prefix_cache.len() >= self.prefix_cache_cap {
-            self.prefix_cache.pop_front();
+            self.evict_ram_front();
         }
         self.prefix_cache.push_back(PrefixEntry {
             tokens: seq.fed_tokens,
@@ -822,7 +1050,7 @@ impl<'a> Scheduler<'a> {
             self.prefix_cache.remove(pos);
         }
         while self.prefix_cache.len() >= self.prefix_cache_cap {
-            self.prefix_cache.pop_front();
+            self.evict_ram_front();
         }
         self.prefix_cache.push_back(PrefixEntry {
             tokens,
@@ -947,7 +1175,7 @@ impl<'a> Scheduler<'a> {
         // Bound both row count and total logits (16 MiB of f32 output). A
         // partial prompt never contributes a row, nor is trunk state retried.
         let group_size = (4_194_304 / self.vocab as usize).clamp(1, 8);
-        let prefix_cache_enabled = self.prefix_cache_cap > 0;
+        let prefix_cache_enabled = self.prefix_cache_cap > 0 || self.kv_store.is_some();
         let needs_checkpoint_split = |sequences: &HashMap<Handle, Sequence<'a>>, plan: &Plan, idx: usize| -> bool {
             if !prefix_cache_enabled || !plan.drafts(idx).is_empty() {
                 return false;
@@ -1013,6 +1241,7 @@ impl<'a> Scheduler<'a> {
             };
             let target_start = time_target.then(std::time::Instant::now);
             let mut mid_snaps: Vec<crate::decoder::PromptSnapshot> = Vec::new();
+            let mut mid_exports: Vec<(usize, crate::decoder::StateExport)> = Vec::new();
             let mut mid_clones: Vec<(usize, Decoder<'a>)> = Vec::new();
             let mut used_tree = false;
             let mut outputs = if verify {
@@ -1044,7 +1273,7 @@ impl<'a> Scheduler<'a> {
                         s.pending_tree = None;
                     }
                 }
-                let single_cps: Vec<usize> = if self.prefix_cache_cap > 0 && last - first == 1 && active.len() == 1 {
+                let single_cps: Vec<usize> = if prefix_cache_enabled && last - first == 1 && active.len() == 1 {
                     let h0 = plan.handles[first];
                     self.sequences.get(&h0).map_or_else(Vec::new, |seq| {
                         let c0 = seq.computed;
@@ -1064,6 +1293,8 @@ impl<'a> Scheduler<'a> {
                         .copied()
                         .filter(|&cp| self.deferred.iter().any(|d| d.wait_lcp == cp))
                         .collect();
+                    let disk_cps: Vec<usize> = self.sequences.get(&plan.handles[first])
+                        .map_or_else(Vec::new, |seq| self.disk_points(seq, &single_cps));
                     let (dec, toks) = &mut active[0];
                     let res = self.ordinary_with_checkpoints(
                         dec,
@@ -1073,7 +1304,9 @@ impl<'a> Scheduler<'a> {
                         capture_layers,
                         &single_cps,
                         &clone_cps,
+                        &disk_cps,
                         &mut mid_snaps,
+                        &mut mid_exports,
                         &mut mid_clones,
                     );
                     vec![res.map(|(ids, cap)| (ids, 0, 0, cap))]
@@ -1184,7 +1417,11 @@ impl<'a> Scheduler<'a> {
                             sequence.prompt_tokens.clear();
                         }
                         let mut publish_clones: Vec<(Vec<u32>, Vec<ImageSpanKey>, Decoder<'a>, Vec<Arc<crate::decoder::PromptSnapshot>>)> = Vec::new();
-                        if self.prefix_cache_cap > 0 {
+                        // SSD persistence work collected while `sequence` is borrowed.
+                        let mut disk_mid: Vec<(Vec<u32>, Vec<ImageSpanKey>, crate::decoder::StateExport, bool)> = Vec::new();
+                        let mut disk_end: Option<(Vec<u32>, Vec<ImageSpanKey>, bool)> = None;
+                        if self.prefix_cache_cap > 0 || self.kv_store.is_some() {
+                            let ram_snaps = self.prefix_cache_cap > 0;
                             if verify {
                                 sequence.fed_tokens.push(chunk_tokens[0]);
                                 sequence.fed_tokens.extend_from_slice(&ids[..advanced - 1]);
@@ -1192,9 +1429,21 @@ impl<'a> Scheduler<'a> {
                                 sequence.fed_tokens.extend_from_slice(&chunk_tokens[..advanced]);
                             }
                             if !verify {
+                                if !mid_exports.is_empty() && i == first {
+                                    for (cp, exp) in mid_exports.drain(..) {
+                                        if sequence.fed_tokens.len() >= cp && exp.pos == cp {
+                                            let eph = !sequence.disk_checkpoints.contains(&cp);
+                                            sequence.disk_last = sequence.disk_last.max(cp);
+                                            disk_mid.push((sequence.fed_tokens[..cp].to_vec(), sequence.image_keys.clone(), exp, eph));
+                                        }
+                                    }
+                                }
                                 if !mid_snaps.is_empty() && i == first {
                                     for s in mid_snaps.drain(..) {
-                                        push_snapshot(&mut sequence.snapshots, Arc::new(s));
+                                        // A position persisted to SSD needs no RAM rewind copy.
+                                        if ram_snaps && !disk_mid.iter().any(|d| d.2.pos == s.pos()) {
+                                            push_snapshot(&mut sequence.snapshots, Arc::new(s));
+                                        }
                                     }
                                 }
                                 if !mid_clones.is_empty() && i == first {
@@ -1216,7 +1465,27 @@ impl<'a> Scheduler<'a> {
                                     }
                                 }
                                 // Capture snapshot at every multi-chunk prefill boundary and at prompt_len!
-                                if sequence.computed > sequence.prefix_offset
+                                let c = sequence.computed;
+                                if self.kv_store.is_some()
+                                    && c > sequence.prefix_offset
+                                    && c <= sequence.prompt_len
+                                    && c >= self.disk_min_tokens
+                                    && sequence.fed_tokens.len() == c
+                                {
+                                    let semantic = sequence.disk_checkpoints.contains(&c);
+                                    let periodic = sequence.prompt_len >= 2 * self.disk_interval
+                                        && c - sequence.disk_last >= self.disk_interval
+                                        && sequence.prompt_len - c >= 1024;
+                                    if c == sequence.prompt_len || semantic || periodic {
+                                        // Prompt ends stay (next turns that strip reasoning rewind
+                                        // here); periodic progress points are superseded.
+                                        let keep = semantic || c == sequence.prompt_len;
+                                        disk_end = Some((sequence.fed_tokens.clone(), sequence.image_keys.clone(), !keep));
+                                    }
+                                }
+                                if ram_snaps
+                                    && disk_end.is_none()
+                                    && sequence.computed > sequence.prefix_offset
                                     && sequence.computed <= sequence.prompt_len
                                     && !sequence.snapshots.iter().any(|s| s.pos() == sequence.computed)
                                 {
@@ -1248,6 +1517,25 @@ impl<'a> Scheduler<'a> {
                                 trim_entry_snapshots(&mut sequence.snapshots, 6);
                             }
                         }
+                        if !disk_mid.is_empty() || disk_end.is_some() {
+                            for (toks, keys, exp, eph) in disk_mid {
+                                self.submit_export(&toks, &keys, exp, eph);
+                            }
+                            if let Some((toks, keys, eph)) = disk_end {
+                                let ok = self.persist_to_disk(&mut decoder, &toks, &keys, eph);
+                                let ram_snaps = self.prefix_cache_cap > 0;
+                                let seq = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
+                                if ok {
+                                    seq.disk_last = seq.disk_last.max(toks.len());
+                                } else if ram_snaps && !seq.snapshots.iter().any(|s| s.pos() == toks.len()) {
+                                    if let Some(s) = decoder.snapshot_prompt() {
+                                        push_snapshot(&mut seq.snapshots, Arc::new(s));
+                                        trim_entry_snapshots(&mut seq.snapshots, 6);
+                                    }
+                                }
+                            }
+                        }
+                        let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         let start = sampled.len();
                         sampled.extend(ids.iter().map(|&id| id as i32));
                         sequence.pending_tree = None;
@@ -1422,7 +1710,9 @@ impl<'a> Scheduler<'a> {
         capture_layers: Option<&[usize]>,
         checkpoints: &[usize],
         clone_at: &[usize],
+        disk_at: &[usize],
         snaps_out: &mut Vec<crate::decoder::PromptSnapshot>,
+        exports_out: &mut Vec<(usize, crate::decoder::StateExport)>,
         clones_out: &mut Vec<(usize, Decoder<'a>)>,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let mut captured_all = Vec::new();
@@ -1439,8 +1729,17 @@ impl<'a> Scheduler<'a> {
                 captured_all.clear();
             }
             captured_all.extend(cap);
-            if let Some(snap) = decoder.snapshot_prompt() {
-                snaps_out.push(snap);
+            let mut exported = false;
+            if disk_at.contains(&cp) && self.kv_store.as_ref().is_some_and(|s| s.has_room(self.disk_last_export)) {
+                if let Some(exp) = decoder.export_state() {
+                    exports_out.push((cp, exp));
+                    exported = true;
+                }
+            }
+            if self.prefix_cache_cap > 0 && !exported {
+                if let Some(snap) = decoder.snapshot_prompt() {
+                    snaps_out.push(snap);
+                }
             }
             if clone_at.contains(&cp) {
                 if let Some(cloned) = decoder.clone_live() {

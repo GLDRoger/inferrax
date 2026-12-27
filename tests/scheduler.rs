@@ -528,3 +528,189 @@ fn scheduler_max_model_len_error_reports_exact_limit_and_concurrent_checkpoints_
     assert_eq!(ev3[0].token, Some(0));
     assert!(ev3[0].finished);
 }
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (zero-RAM tier, cross-restart reuse).
+// ---------------------------------------------------------------------------
+
+struct DiskDir(PathBuf);
+impl DiskDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!("emlx-sched-disk-{tag}-{}-{}",
+            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&p);
+        Self(p)
+    }
+    fn files(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for sub in fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            for f in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+                if f.path().extension().and_then(|e| e.to_str()) == Some("kvcache") {
+                    out.push(f.path());
+                }
+            }
+        }
+        out
+    }
+}
+impl Drop for DiskDir {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn disk_scheduler<'a>(c: &'a Checkpoint, dir: &DiskDir, ram_entries: usize) -> Scheduler<'a> {
+    let mut s = Scheduler::new(c, 1, 16).unwrap();
+    s.set_prefix_cache_capacity(ram_entries);
+    s.set_disk_min_tokens(1);
+    s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+    s
+}
+
+fn cold(c: &Checkpoint, prompt: &[u32], max_new: usize) -> Vec<u32> {
+    let mut s = Scheduler::new(c, 1, 16).unwrap();
+    s.submit("ref", prompt.to_vec(), max_new).unwrap();
+    let events = drain(&mut s);
+    assert!(events.iter().all(|e| e.error.is_none()));
+    events.into_iter().filter_map(|e| e.token).collect()
+}
+
+#[test]
+fn scheduler_ssd_prefix_cache_restores_across_restart_bit_for_bit() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("restart");
+    let p1 = vec![0, 1, 0, 1, 1, 0];
+    // Server #1 (pure SSD mode: zero RAM prefix entries).
+    let out1 = {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        let l = s.submit_with_checkpoints("t1", p1.clone(), 3, &[2]).unwrap();
+        assert_eq!(l.cached_tokens, 0);
+        let out: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c, &p1, 3));
+        s.flush_disk_cache();
+        let st = s.prefix_cache_stats();
+        assert_eq!(st.entries, 0, "no warm decoder kept in RAM");
+        let disk = st.disk.unwrap();
+        // system checkpoint (2), prompt end (6) and turn end (8 = prompt + 2 fed outputs).
+        assert_eq!(disk.entries, 3, "{disk:?}");
+        assert_eq!(disk.misses, 1);
+        out
+    };
+    assert_eq!(dir.files().len(), 3);
+
+    // Server #2: brand-new scheduler + store on the same directory.
+    let mut s = disk_scheduler(&c, &dir, 0);
+    assert_eq!(s.prefix_cache_stats().disk.unwrap().entries, 3);
+    // Turn 2 extends turn 1's full fed history.
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&out1[..2]);
+    p2.push(1);
+    let l2 = s.submit_with_checkpoints("t2", p2.clone(), 4, &[2, 6]).unwrap();
+    assert_eq!((l2.cached_tokens, l2.disk_tokens), (8, 8));
+    let out2: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out2, cold(&c, &p2, 4), "SSD-restored output must match cold prefill bit-for-bit");
+
+    // Turn 3: previous assistant output stripped (diverges at turn 1's prompt end).
+    let mut p3 = p1.clone();
+    p3.extend_from_slice(&[if out1[0] == 0 { 1 } else { 0 }, 1, 0]);
+    let l3 = s.submit_with_checkpoints("t3", p3.clone(), 3, &[2, 6]).unwrap();
+    assert_eq!(l3.disk_tokens, 6);
+    let out3: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out3, cold(&c, &p3, 3));
+
+    // Branch: shares only the system checkpoint.
+    let p4 = vec![0, 1, 1, 1, 0, 1];
+    let l4 = s.submit_with_checkpoints("t4", p4.clone(), 3, &[2]).unwrap();
+    assert_eq!(l4.disk_tokens, 2);
+    let out4: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out4, cold(&c, &p4, 3));
+    let disk = s.prefix_cache_stats().disk.unwrap();
+    assert_eq!(disk.hits, 3);
+    assert_eq!(disk.tokens_restored, 8 + 6 + 2);
+    assert_eq!(disk.corrupt, 0);
+}
+
+#[test]
+fn scheduler_ssd_prefix_cache_corrupt_files_and_mismatched_runtime_fall_back_to_prefill() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("corrupt");
+    let p1 = vec![0, 1, 0, 1, 1, 0, 1, 1];
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        s.submit_with_checkpoints("t1", p1.clone(), 2, &[3]).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+    }
+    let files = dir.files();
+    assert!(files.len() >= 2);
+    // Flip a byte inside every snapshot: header, body or payload.
+    for (i, p) in files.iter().enumerate() {
+        let mut b = fs::read(p).unwrap();
+        let at = match i % 3 { 0 => 20, 1 => 140, _ => b.len() - 3 };
+        b[at] ^= 0x10;
+        fs::write(p, b).unwrap();
+    }
+    let mut p2 = p1.clone();
+    p2.push(0);
+    let mut s = disk_scheduler(&c, &dir, 0);
+    let l = s.submit_with_checkpoints("t2", p2.clone(), 3, &[3]).unwrap();
+    assert_eq!(l.cached_tokens, 0, "corrupt snapshots must never be restored");
+    let events = drain(&mut s);
+    assert!(events.iter().all(|e| e.error.is_none()), "corruption must not fail the request");
+    let out: Vec<u32> = events.into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out, cold(&c, &p2, 3));
+    s.flush_disk_cache();
+    for p in &files {
+        assert!(!p.exists() || inferrax::kv_store::read_header(p).is_ok(), "corrupt file {p:?} left behind");
+    }
+
+    // A different runtime configuration (KV precision / context geometry) never hits.
+    let mut c16 = f.open();
+    c16.set_kv_cache(inferrax::KvCacheMode::Fp16);
+    let mut s16 = disk_scheduler(&c16, &dir, 0);
+    let l16 = s16.submit_with_cache("k16", p2.clone(), 2).unwrap();
+    assert_eq!(l16, 0);
+    let _ = drain(&mut s16);
+    let f32ctx = Fixture::new(32, &[], false);
+    let c32 = f32ctx.open();
+    let mut s32 = disk_scheduler(&c32, &dir, 0);
+    assert_eq!(s32.submit_with_cache("ctx", p2, 2).unwrap(), 0);
+    let _ = drain(&mut s32);
+}
+
+#[test]
+fn scheduler_ssd_tier_complements_ram_tier_and_spills_on_eviction() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("tiers");
+    let mut s = disk_scheduler(&c, &dir, 1);
+    s.set_disk_min_gain(1);
+    let pa = vec![0, 1, 0, 0, 1];
+    s.submit("a", pa.clone(), 2).unwrap();
+    let out_a: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    // Hot RAM hit for the immediate continuation (no SSD read).
+    let mut pa2 = pa.clone();
+    pa2.push(out_a[0]);
+    pa2.push(1);
+    let l = s.submit_with_checkpoints("a2", pa2.clone(), 2, &[]).unwrap();
+    assert_eq!((l.cached_tokens, l.disk_tokens), (6, 0));
+    assert_eq!(drain(&mut s).into_iter().filter_map(|e| e.token).collect::<Vec<_>>(), cold(&c, &pa2, 2));
+    // An unrelated conversation evicts the single RAM slot (spilled to SSD).
+    let pb = vec![1, 1, 1, 0];
+    s.submit("b", pb, 2).unwrap();
+    let _ = drain(&mut s);
+    s.flush_disk_cache();
+    assert_eq!(s.prefix_cache_stats().entries, 1);
+    // Returning to conversation A is served from SSD.
+    let mut pa3 = pa2.clone();
+    pa3.push(0);
+    let l3 = s.submit_with_checkpoints("a3", pa3.clone(), 2, &[]).unwrap();
+    assert!(l3.disk_tokens >= pa.len(), "{l3:?}");
+    assert_eq!(drain(&mut s).into_iter().filter_map(|e| e.token).collect::<Vec<_>>(), cold(&c, &pa3, 2));
+    // Clearing the disk tier removes every file.
+    s.flush_disk_cache();
+    let (n, _) = s.clear_disk_cache();
+    assert!(n >= 1);
+    assert!(dir.files().is_empty());
+}
