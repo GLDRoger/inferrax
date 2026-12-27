@@ -241,6 +241,95 @@ kernel void ds_affine_proj(constant DsAffineShape &s [[buffer(0)]],
     if (lane == 0u) y[ulong(tok) * s.rows + row] = sum;
 }
 
+// Fast coalesced batched 6-bit affine g64 projection (BF16 or F16 scales/biases, cols % 128 == 0).
+// 128 weights = 2 groups of 64 = 24 uint32 words; each lane owns 4 contiguous 6-bit codes (24 bits)
+// inside ONE group via `seq3_extract`! 4 SIMDs/TG x 2 rows = 8 rows/TG, up to 8 tokens/TG!
+// Grid: (ceil(rows / 8), ceil(count / 8), 1), TG: (128, 1, 1).
+template <uint N>
+inline void ds_affine6_g64_proj_run(constant DsAffineShape &s,
+                                    device const float4 *x4,
+                                    device const uint *w0, device const uint *w1,
+                                    device const ushort *sc0, device const ushort *sc1,
+                                    device const ushort *bi0, device const ushort *bi1,
+                                    device float *y, uint row0, uint tok0,
+                                    bool has_r1, uint lane) {
+    uint cols4 = s.cols >> 2;
+    uint lg = lane >> 4;
+    float acc0[N] = {};
+    float acc1[N] = {};
+    for (uint col = 0u; col < s.cols; col += 128u) {
+        uint wb = (col >> 7) * 24u;
+        uint gi = (col >> 6) + lg;
+        uint raw0 = (lane < 24u) ? w0[wb + lane] : 0u;
+        uint raw1 = (lane < 24u) ? w1[wb + lane] : 0u;
+        uint p0 = seq3_extract(raw0, lane);
+        uint p1 = seq3_extract(raw1, lane);
+        float s0_v = (s.fmt == 2u) ? unpack_bf16_1(sc0[gi]) : float(as_type<half>(sc0[gi]));
+        float b0_v = (s.fmt == 2u) ? unpack_bf16_1(bi0[gi]) : float(as_type<half>(bi0[gi]));
+        float s1_v = (s.fmt == 2u) ? unpack_bf16_1(sc1[gi]) : float(as_type<half>(sc1[gi]));
+        float b1_v = (s.fmt == 2u) ? unpack_bf16_1(bi1[gi]) : float(as_type<half>(bi1[gi]));
+        float4 w0v = fma(float4(p0 & 63u, (p0 >> 6) & 63u, (p0 >> 12) & 63u, (p0 >> 18) & 63u), s0_v, b0_v);
+        float4 w1v = fma(float4(p1 & 63u, (p1 >> 6) & 63u, (p1 >> 12) & 63u, (p1 >> 18) & 63u), s1_v, b1_v);
+        uint xo = (col >> 2) + lane;
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < N; ++t) {
+            float4 xv = x4[ulong(t) * cols4 + xo];
+            acc0[t] += dot(w0v, xv);
+            acc1[t] += dot(w1v, xv);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < N; ++t) {
+        float v0 = simd_sum(acc0[t]);
+        float v1 = simd_sum(acc1[t]);
+        if (lane == 0u) {
+            device float *dst = y + ulong(tok0 + t) * s.rows + row0;
+            dst[0] = v0;
+            if (has_r1) dst[1] = v1;
+        }
+    }
+}
+
+kernel void ds_affine6_g64_proj(constant DsAffineShape &s [[buffer(0)]],
+                                device const float *x [[buffer(1)]],
+                                device const uchar *packed [[buffer(2)]],
+                                device float *y [[buffer(3)]],
+                                device const uint *stop [[buffer(4)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint row0 = (group.x * 4u + sg) * 2u;
+    uint tok0 = group.y * 8u;
+    if (row0 >= s.rows || tok0 >= s.count) return;
+    uint row1 = min(row0 + 1u, s.rows - 1u);
+    bool has_r1 = (row0 + 1u < s.rows);
+    uint n_tok = min(8u, s.count - tok0);
+
+    ulong w_total = ulong(s.rows) * s.weight_stride;
+    ulong p_total = ulong(s.rows) * s.param_stride;
+    ulong s_off = (w_total + 255ul) & ~255ul;
+    ulong b_off = s_off + ((p_total + 255ul) & ~255ul);
+    uint w_words = uint(s.weight_stride >> 2);
+    uint p_words = s.cols >> 6;
+    device const uint *w0 = reinterpret_cast<device const uint *>(packed) + ulong(row0) * w_words;
+    device const uint *w1 = reinterpret_cast<device const uint *>(packed) + ulong(row1) * w_words;
+    device const ushort *sc0 = reinterpret_cast<device const ushort *>(packed + s_off) + ulong(row0) * p_words;
+    device const ushort *sc1 = reinterpret_cast<device const ushort *>(packed + s_off) + ulong(row1) * p_words;
+    device const ushort *bi0 = reinterpret_cast<device const ushort *>(packed + b_off) + ulong(row0) * p_words;
+    device const ushort *bi1 = reinterpret_cast<device const ushort *>(packed + b_off) + ulong(row1) * p_words;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x + ulong(tok0) * s.cols);
+
+    if (n_tok == 1u) ds_affine6_g64_proj_run<1>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+    else if (n_tok == 2u) ds_affine6_g64_proj_run<2>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+    else if (n_tok == 3u) ds_affine6_g64_proj_run<3>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+    else if (n_tok == 4u) ds_affine6_g64_proj_run<4>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+    else if (n_tok == 5u) ds_affine6_g64_proj_run<5>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+    else if (n_tok == 6u) ds_affine6_g64_proj_run<6>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+    else if (n_tok == 7u) ds_affine6_g64_proj_run<7>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+    else ds_affine6_g64_proj_run<8>(s, x4, w0, w1, sc0, sc1, bi0, bi1, y, row0, tok0, has_r1, lane);
+}
+
 // ---------------------------------------------------------------------------
 // Hyper-Connections (mHC) + Sinkhorn-Knopp + Pre-Collapse + RMSNorm + Post-Mix
 // ---------------------------------------------------------------------------
@@ -1674,13 +1763,18 @@ kernel void ds_group_slice(constant DsGroupSliceShape &s [[buffer(0)]],
                            device float *interleaved [[buffer(1)]],
                            device float *contig [[buffer(2)]],
                            device const uint *stop [[buffer(3)]],
-                           uint2 pos [[thread_position_in_grid]]) {
+                           uint3 pos [[thread_position_in_grid]]) {
     if (*stop) return;
     uint c = pos.x;
     uint tok = pos.y;
-    if (c >= s.width || tok >= s.count) return;
-    ulong i_idx = (ulong(tok) * s.o_groups + s.g) * s.width + c;
-    ulong c_idx = ulong(tok) * s.width + c;
+    uint gi = (s.pad0 != 0u) ? pos.z : 0u;
+    if (s.pad0 != 0u && gi >= s.pad0) return;
+    uint g = s.g + gi;
+    if (c >= s.width || tok >= s.count || g >= s.o_groups) return;
+    ulong i_idx = (ulong(tok) * s.o_groups + g) * s.width + c;
+    ulong c_idx = (s.pad0 != 0u)
+        ? ((ulong(gi) * s.count + tok) * s.width + c)
+        : (ulong(tok) * s.width + c);
     if (s.to_contig != 0u) contig[c_idx] = interleaved[i_idx];
     else interleaved[i_idx] = contig[c_idx];
 }
@@ -4763,3 +4857,1646 @@ kernel void ds_nax_swiglu_mxfp8_64x64_stop(device half *A [[buffer(0)]],
     ds_nax_swiglu_mxfp8_stop_impl<64, 64>(A, WG, SG, WU, SU, Y, p, tgid);
 }
 #endif // __METAL_VERSION__ >= 410 && ...
+
+// ===========================================================================
+// Native JANGT (v2_halfbits Viterbi Trellis L=12, V=2, H128) &
+// JANGH (jangtq2 2/3/4-bit Odd-Cubic Lloyd-Max + H32) Kernels
+// Zero intermediate materialization, 100% exact match to jjang-ai/jangq!
+// ===========================================================================
+
+struct DsJangProjParam {
+    uint kind;       // 0=none, 1=JANGT, 2=JANGH
+    uint kbits_x4;   // JANGT: 4=1.0, 5=1.25, 6=1.5, ..., 12=3.0, 14=3.5; JANGH: bits (2/3/4)
+    uint w_words;    // uint32 words per row
+    uint n_out_eff;  // JANGT: 0=no outliers, else n_out_disk (1..8)
+    uint has_cs;     // JANGT: 1 if per-expert jt_cs present inside plane
+    uint has_rot;    // 1 if WHT active (H128 for JANGT, H32 for JANGH)
+    uint off_scale;  // byte offset inside plane to jt_scale (F32) or tq2_scales (F16)
+    uint off_wout;   // byte offset inside plane to jt_wout (F16 [N, n_out_eff])
+    uint off_ocol;   // byte offset inside plane to jt_ocol (I32 [n_out_eff])
+    uint off_cs;     // byte offset inside plane to jt_cs (F32 [kin])
+    uint mult;       // JANGT 0-LUT hash multiplier
+    uint p_sum;      // bits per 4 steps (8 weights = 1 lane in 256-weight tile)
+    uint d1, d2, d3; // bit offsets of steps 1, 2, 3 within aligned word a0
+    uint xrot_by_slot; // 0 = index x_rot/x_sum by tok, 1 = index by slot
+    float mu0, mu1, isd0, isd1;
+};
+
+struct DsWhtShape {
+    uint cols, n_rows, has_su, check_sel;
+    uint plane_idx, n_out_eff, has_cs, off_ocol;
+    uint off_cs, pad0, pad1, pad2;
+};
+
+inline float4 ds_wht128_lane4(float4 v, uint lane) {
+    float a0 = v.x + v.y, a1 = v.x - v.y;
+    float a2 = v.z + v.w, a3 = v.z - v.w;
+    float v0 = a0 + a2;
+    float v1 = a1 + a3;
+    float v2 = a0 - a2;
+    float v3 = a1 - a3;
+    #pragma clang loop unroll(full)
+    for (uint s = 1u; s < 32u; s <<= 1u) {
+        float u0 = simd_shuffle_xor(v0, s);
+        float u1 = simd_shuffle_xor(v1, s);
+        float u2 = simd_shuffle_xor(v2, s);
+        float u3 = simd_shuffle_xor(v3, s);
+        bool hi = (lane & s) != 0u;
+        v0 = hi ? (u0 - v0) : (v0 + u0);
+        v1 = hi ? (u1 - v1) : (v1 + u1);
+        v2 = hi ? (u2 - v2) : (v2 + u2);
+        v3 = hi ? (u3 - v3) : (v3 + u3);
+    }
+    constexpr float INV_SQRT128 = 0.08838834764831845f;
+    return float4(v0, v1, v2, v3) * INV_SQRT128;
+}
+
+inline float ds_wht32_lane1(float v, uint lane) {
+    #pragma clang loop unroll(full)
+    for (uint s = 1u; s < 32u; s <<= 1u) {
+        float u = simd_shuffle_xor(v, s);
+        v = ((lane & s) != 0u) ? (u - v) : (v + u);
+    }
+    constexpr float INV_SQRT32 = 0.17677669529663687f;
+    return v * INV_SQRT32;
+}
+
+// Orthonormal blockwise WHT-128 on `n_rows` rows + optional `su` multiply + (SE, SO) sums!
+// Grid: (n_rows, 1, 1), TG: (256, 1, 1) (8 SIMDs loop over cols/128 blocks).
+kernel void ds_wht128_rows(constant DsWhtShape &s [[buffer(0)]],
+                           device const float *x_in [[buffer(1)]],
+                           device const float *su [[buffer(2)]],
+                           device float *x_rot [[buffer(3)]],
+                           device float2 *x_sum [[buffer(4)]],
+                           device const uint *stop [[buffer(5)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop || row >= s.n_rows) return;
+    threadgroup float tg_se[8], tg_so[8];
+    uint n_blocks = s.cols >> 7;
+    auto src4 = reinterpret_cast<device const float4 *>(x_in + ulong(row) * s.cols);
+    auto su4  = reinterpret_cast<device const float4 *>(su);
+    auto dst4 = reinterpret_cast<device float4 *>(x_rot + ulong(row) * s.cols);
+    float lse = 0.0f, lso = 0.0f;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        uint idx4 = (b << 5) + lane;
+        float4 v = src4[idx4];
+        if (s.has_su != 0u) v *= su4[idx4];
+        float4 r = ds_wht128_lane4(v, lane);
+        dst4[idx4] = r;
+        lse += r.x + r.z;
+        lso += r.y + r.w;
+    }
+    float sse = simd_sum(lse);
+    float sso = simd_sum(lso);
+    if (lane == 0u) { tg_se[sg] = sse; tg_so[sg] = sso; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gse = simd_sum(lane < 8u ? tg_se[lane] : 0.0f);
+        float gso = simd_sum(lane < 8u ? tg_so[lane] : 0.0f);
+        if (lane == 0u) x_sum[row] = float2(gse, gso);
+    }
+}
+
+// Per-slot WHT-128 fusing `su * cs[e]` + per-expert `ocol[e]` zeroing + (SE, SO) sums!
+// Used for down_proj (`plane_idx == 2`) and fallback per-expert gate/up (`plane_idx == 0/1`).
+// Grid: (n_rows, 1, 1), TG: (256, 1, 1).
+kernel void ds_wht128_slots(constant DsWhtShape &s [[buffer(0)]],
+                            device const float *x_in [[buffer(1)]],
+                            device const DsExpertPlane3 *selected [[buffer(2)]],
+                            device const float *su [[buffer(3)]],
+                            device float *x_rot [[buffer(4)]],
+                            device float2 *x_sum [[buffer(5)]],
+                            device const uint *stop [[buffer(6)]],
+                            uint slot [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop || slot >= s.n_rows) return;
+    DsExpertPlane3 pl = selected[slot];
+    device const uint *p_raw = (s.plane_idx == 0u) ? pl.w1 : (s.plane_idx == 1u) ? pl.w3 : pl.w2;
+    if (p_raw == nullptr) return;
+    device const uchar *p_bytes = reinterpret_cast<device const uchar *>(p_raw);
+    threadgroup int tg_oc[8];
+    threadgroup float tg_se[8], tg_so[8];
+    uint n_oc = min(s.n_out_eff, 8u);
+    if (tid < n_oc) {
+        device const int *oc_ptr = reinterpret_cast<device const int *>(p_bytes + s.off_ocol);
+        tg_oc[tid] = oc_ptr[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // For plane_idx 0/1 (gate/up per-expert fallback), x_in is indexed by tok = slot / top_k (passed in pad0).
+    uint src_row = (s.pad0 > 0u) ? (slot / s.pad0) : slot;
+    auto src4 = reinterpret_cast<device const float4 *>(x_in + ulong(src_row) * s.cols);
+    auto su4  = reinterpret_cast<device const float4 *>(su);
+    auto cs4  = (s.has_cs != 0u) ? reinterpret_cast<device const float4 *>(p_bytes + s.off_cs) : nullptr;
+    auto dst4 = reinterpret_cast<device float4 *>(x_rot + ulong(slot) * s.cols);
+    uint n_blocks = s.cols >> 7;
+    float lse = 0.0f, lso = 0.0f;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        uint idx4 = (b << 5) + lane;
+        float4 v = src4[idx4];
+        if (s.has_su != 0u) v *= su4[idx4];
+        if (cs4 != nullptr) v *= cs4[idx4];
+        if (n_oc > 0u) {
+            uint k0 = idx4 << 2;
+            for (uint j = 0u; j < n_oc; ++j) {
+                int c = tg_oc[j];
+                if (c >= 0) {
+                    uint cu = uint(c);
+                    if (cu >= k0 && cu < k0 + 4u) {
+                        uint r = cu - k0;
+                        if (r == 0u) v.x = 0.0f;
+                        else if (r == 1u) v.y = 0.0f;
+                        else if (r == 2u) v.z = 0.0f;
+                        else v.w = 0.0f;
+                    }
+                }
+            }
+        }
+        float4 r = ds_wht128_lane4(v, lane);
+        dst4[idx4] = r;
+        lse += r.x + r.z;
+        lso += r.y + r.w;
+    }
+    float sse = simd_sum(lse);
+    float sso = simd_sum(lso);
+    if (lane == 0u) { tg_se[sg] = sse; tg_so[sg] = sso; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gse = simd_sum(lane < 8u ? tg_se[lane] : 0.0f);
+        float gso = simd_sum(lane < 8u ? tg_so[lane] : 0.0f);
+        if (lane == 0u) x_sum[slot] = float2(gse, gso);
+    }
+}
+
+// Orthonormal blockwise WHT-32 on `n_rows` rows (for JANGH experts!).
+// Grid: (n_rows, 1, 1), TG: (256, 1, 1) (8 SIMDs loop over cols/32 blocks).
+kernel void ds_wht32_rows(constant DsWhtShape &s [[buffer(0)]],
+                          device const float *x_in [[buffer(1)]],
+                          device float *x_rot [[buffer(2)]],
+                          device const uint *stop [[buffer(3)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop || row >= s.n_rows) return;
+    uint n_blocks = s.cols >> 5;
+    device const float *src = x_in + ulong(row) * s.cols;
+    device float *dst = x_rot + ulong(row) * s.cols;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        uint idx = (b << 5) + lane;
+        dst[idx] = ds_wht32_lane1(src[idx], lane);
+    }
+}
+
+inline float2 ds_jangt_decode_raw(uint s, uint mult) {
+    uint p = ((s * mult) & 0x8FFF8FFFu) | 0x30003000u;
+    return float2(as_type<half2>(p));
+}
+
+inline void ds_jangt_extract_4(device const uint *row_w, uint m, constant DsJangProjParam &jp,
+                               thread uint &s0, thread uint &s1, thread uint &s2, thread uint &s3) {
+    uint bit0 = m * jp.p_sum;
+    uint wi = bit0 >> 5;
+    uint sh = bit0 & 31u;
+    uint a0 = uint((ulong(row_w[wi]) | (ulong(row_w[wi + 1u]) << 32)) >> sh);
+    s0 = a0 & 0xFFFu;
+    s1 = (a0 >> jp.d1) & 0xFFFu;
+    s2 = (a0 >> jp.d2) & 0xFFFu;
+    if (jp.d3 <= 20u) {
+        s3 = (a0 >> jp.d3) & 0xFFFu;
+    } else {
+        uint bit3 = bit0 + jp.d3;
+        uint wi3 = bit3 >> 5;
+        uint sh3 = bit3 & 31u;
+        uint a3 = uint((ulong(row_w[wi3]) | (ulong(row_w[wi3 + 1u]) << 32)) >> sh3);
+        s3 = a3 & 0xFFFu;
+    }
+}
+
+// Balanced 2-way FMA tree (cuts serial FMA latency in half vs 4-deep chain!).
+inline float ds_jangt_dot4(float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3) {
+    return fma(a0, b0, a1 * b1) + fma(a2, b2, a3 * b3);
+}
+
+inline float ds_jangt_outlier_add(device const uchar *p_bytes, constant DsJangProjParam &jp,
+                                  device const float *x_raw, uint row, float y) {
+    if (jp.n_out_eff == 0u) return y;
+    device const int *oc = reinterpret_cast<device const int *>(p_bytes + jp.off_ocol);
+    device const half *wo = reinterpret_cast<device const half *>(p_bytes + jp.off_wout) + ulong(row) * jp.n_out_eff;
+    for (uint j = 0u; j < jp.n_out_eff; ++j) {
+        int c = oc[j];
+        if (c >= 0) y = fma(x_raw[uint(c)], float(wo[j]), y);
+    }
+    return y;
+}
+
+// ---------------------------------------------------------------------------
+// Fused JANGT w1 + w3 + Clamped SwiGLU (M=1 decode fast path: 4 SIMDs x 2 rows = 8 rows/TG!)
+// Works with ZERO tail on BOTH kin=5120 (20x256) and kin=2304 (9x256) and any kin % 256 == 0!
+// Grid: (ceil(inter / 8), count * top_k, 1), TG: (128, 1, 1).
+// ---------------------------------------------------------------------------
+kernel void ds_moe_w13_swiglu_jangt(constant DsMoeShape &s [[buffer(0)]],
+                                    constant DsJangProjParam &pg [[buffer(1)]],
+                                    constant DsJangProjParam &pu [[buffer(2)]],
+                                    device const DsExpertPlane3 *selected [[buffer(3)]],
+                                    device const float *x_raw [[buffer(4)]],
+                                    device const float *x_rot_g [[buffer(5)]],
+                                    device const float2 *x_sum_g [[buffer(6)]],
+                                    device const float *x_rot_u [[buffer(7)]],
+                                    device const float2 *x_sum_u [[buffer(8)]],
+                                    device float *hidden [[buffer(9)]],
+                                    device const uint *stop [[buffer(10)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint row = (group.x * 4u + sg) * 2u;
+    uint slot = group.y;
+    if (row >= s.inter || slot >= s.count * s.top_k) return;
+    device const uint *w1 = selected[slot].w1;
+    device const uint *w3 = selected[slot].w3;
+    if (w1 == nullptr || w3 == nullptr) return;
+    uint tok = slot / s.top_k;
+    uint idx_g = (pg.xrot_by_slot != 0u) ? slot : tok;
+    uint idx_u = (pu.xrot_by_slot != 0u) ? slot : tok;
+    bool same_xr = (pg.xrot_by_slot == 0u && pu.xrot_by_slot == 0u);
+    auto xg4 = reinterpret_cast<device const float4 *>(x_rot_g + ulong(idx_g) * s.hidden);
+    auto xu4 = same_xr ? xg4 : reinterpret_cast<device const float4 *>(x_rot_u + ulong(idx_u) * s.hidden);
+
+    bool has_r1 = (row + 1u < s.inter);
+    uint r1 = has_r1 ? (row + 1u) : row;
+    device const uint *wg0 = w1 + ulong(row) * pg.w_words;
+    device const uint *wg1 = w1 + ulong(r1)  * pg.w_words;
+    device const uint *wu0 = w3 + ulong(row) * pu.w_words;
+    device const uint *wu1 = w3 + ulong(r1)  * pu.w_words;
+
+    float ag0_e = 0.0f, ag0_o = 0.0f, ag1_e = 0.0f, ag1_o = 0.0f;
+    float au0_e = 0.0f, au0_o = 0.0f, au1_e = 0.0f, au1_o = 0.0f;
+    uint n_tiles = s.hidden >> 8;
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        uint m = (ti << 5) + lane;
+        uint xb = m << 1;
+        float4 g_x0 = xg4[xb], g_x1 = xg4[xb + 1u];
+        float4 u_x0 = same_xr ? g_x0 : xu4[xb];
+        float4 u_x1 = same_xr ? g_x1 : xu4[xb + 1u];
+
+        uint s0, s1, s2, s3;
+        ds_jangt_extract_4(wg0, m, pg, s0, s1, s2, s3);
+        float2 d0 = ds_jangt_decode_raw(s0, pg.mult);
+        float2 d1 = ds_jangt_decode_raw(s1, pg.mult);
+        float2 d2 = ds_jangt_decode_raw(s2, pg.mult);
+        float2 d3 = ds_jangt_decode_raw(s3, pg.mult);
+        ag0_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, g_x0.x, g_x0.z, g_x1.x, g_x1.z);
+        ag0_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, g_x0.y, g_x0.w, g_x1.y, g_x1.w);
+
+        ds_jangt_extract_4(wg1, m, pg, s0, s1, s2, s3);
+        d0 = ds_jangt_decode_raw(s0, pg.mult);
+        d1 = ds_jangt_decode_raw(s1, pg.mult);
+        d2 = ds_jangt_decode_raw(s2, pg.mult);
+        d3 = ds_jangt_decode_raw(s3, pg.mult);
+        ag1_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, g_x0.x, g_x0.z, g_x1.x, g_x1.z);
+        ag1_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, g_x0.y, g_x0.w, g_x1.y, g_x1.w);
+
+        ds_jangt_extract_4(wu0, m, pu, s0, s1, s2, s3);
+        d0 = ds_jangt_decode_raw(s0, pu.mult);
+        d1 = ds_jangt_decode_raw(s1, pu.mult);
+        d2 = ds_jangt_decode_raw(s2, pu.mult);
+        d3 = ds_jangt_decode_raw(s3, pu.mult);
+        au0_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, u_x0.x, u_x0.z, u_x1.x, u_x1.z);
+        au0_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, u_x0.y, u_x0.w, u_x1.y, u_x1.w);
+
+        ds_jangt_extract_4(wu1, m, pu, s0, s1, s2, s3);
+        d0 = ds_jangt_decode_raw(s0, pu.mult);
+        d1 = ds_jangt_decode_raw(s1, pu.mult);
+        d2 = ds_jangt_decode_raw(s2, pu.mult);
+        d3 = ds_jangt_decode_raw(s3, pu.mult);
+        au1_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, u_x0.x, u_x0.z, u_x1.x, u_x1.z);
+        au1_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, u_x0.y, u_x0.w, u_x1.y, u_x1.w);
+    }
+    ag0_e = simd_sum(ag0_e); ag0_o = simd_sum(ag0_o);
+    ag1_e = simd_sum(ag1_e); ag1_o = simd_sum(ag1_o);
+    au0_e = simd_sum(au0_e); au0_o = simd_sum(au0_o);
+    au1_e = simd_sum(au1_e); au1_o = simd_sum(au1_o);
+    if (lane == 0u) {
+        float2 sg_sum = x_sum_g[idx_g];
+        float2 su_sum = same_xr ? sg_sum : x_sum_u[idx_u];
+        device const uchar *b1 = reinterpret_cast<device const uchar *>(w1);
+        device const uchar *b3 = reinterpret_cast<device const uchar *>(w3);
+        device const float *sc_g = reinterpret_cast<device const float *>(b1 + pg.off_scale);
+        device const float *sc_u = reinterpret_cast<device const float *>(b3 + pu.off_scale);
+        device const float *xr_tok = x_raw + ulong(tok) * s.hidden;
+
+        float g0 = ((ag0_e - pg.mu0 * sg_sum.x) * pg.isd0 + (ag0_o - pg.mu1 * sg_sum.y) * pg.isd1) * sc_g[row];
+        float u0 = ((au0_e - pu.mu0 * su_sum.x) * pu.isd0 + (au0_o - pu.mu1 * su_sum.y) * pu.isd1) * sc_u[row];
+        g0 = ds_jangt_outlier_add(b1, pg, xr_tok, row, g0);
+        u0 = ds_jangt_outlier_add(b3, pu, xr_tok, row, u0);
+        device float *dst = hidden + ulong(slot) * s.inter + row;
+        dst[0] = ds_clamped_swiglu_val(g0, u0, s.swiglu_limit);
+        if (has_r1) {
+            float g1 = ((ag1_e - pg.mu0 * sg_sum.x) * pg.isd0 + (ag1_o - pg.mu1 * sg_sum.y) * pg.isd1) * sc_g[r1];
+            float u1 = ((au1_e - pu.mu0 * su_sum.x) * pu.isd0 + (au1_o - pu.mu1 * su_sum.y) * pu.isd1) * sc_u[r1];
+            g1 = ds_jangt_outlier_add(b1, pg, xr_tok, r1, g1);
+            u1 = ds_jangt_outlier_add(b3, pu, xr_tok, r1, u1);
+            dst[1] = ds_clamped_swiglu_val(g1, u1, s.swiglu_limit);
+        }
+    }
+}
+
+// Grouped Fused JANGT w1 + w3 + Clamped SwiGLU (count > 1 verify / MTP / overlap_hits!)
+// Reads each unique expert ONCE across N in 1..8 slots, bit-exact K-order matching M=1!
+// Grid: (ceil(inter / 4), max_g, 1), TG: (128, 1, 1) -> 4 SIMDs x 1 row = 4 rows/TG!
+template <uint N>
+inline void ds_moe_w13_jangt_grp_run(constant DsMoeShape &s, constant DsJangProjParam &pg,
+                                     constant DsJangProjParam &pu, thread const DsExpertGroup3 &grp,
+                                     device const float *x_raw,
+                                     device const float *x_rot_g, device const float2 *x_sum_g,
+                                     device const float *x_rot_u, device const float2 *x_sum_u,
+                                     device float *hidden, uint row, uint lane) {
+    uint idx_g[N], idx_u[N], toks[N];
+    bool same_xr = (pg.xrot_by_slot == 0u && pu.xrot_by_slot == 0u);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < N; ++i) {
+        uint sl = grp.slots[i];
+        uint tk = sl / s.top_k;
+        toks[i] = tk;
+        idx_g[i] = (pg.xrot_by_slot != 0u) ? sl : tk;
+        idx_u[i] = (pu.xrot_by_slot != 0u) ? sl : tk;
+    }
+    device const uint *wg = grp.plane.w1 + ulong(row) * pg.w_words;
+    device const uint *wu = grp.plane.w3 + ulong(row) * pu.w_words;
+    auto xg4 = reinterpret_cast<device const float4 *>(x_rot_g);
+    auto xu4 = same_xr ? xg4 : reinterpret_cast<device const float4 *>(x_rot_u);
+    uint cols4 = s.hidden >> 2;
+    uint n_tiles = s.hidden >> 8;
+
+    float ag_e[N] = {}, ag_o[N] = {}, au_e[N] = {}, au_o[N] = {};
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        uint m = (ti << 5) + lane;
+        uint xb = m << 1;
+        uint s0, s1, s2, s3;
+        ds_jangt_extract_4(wg, m, pg, s0, s1, s2, s3);
+        float2 g0 = ds_jangt_decode_raw(s0, pg.mult);
+        float2 g1 = ds_jangt_decode_raw(s1, pg.mult);
+        float2 g2 = ds_jangt_decode_raw(s2, pg.mult);
+        float2 g3 = ds_jangt_decode_raw(s3, pg.mult);
+
+        ds_jangt_extract_4(wu, m, pu, s0, s1, s2, s3);
+        float2 u0 = ds_jangt_decode_raw(s0, pu.mult);
+        float2 u1 = ds_jangt_decode_raw(s1, pu.mult);
+        float2 u2 = ds_jangt_decode_raw(s2, pu.mult);
+        float2 u3 = ds_jangt_decode_raw(s3, pu.mult);
+
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < N; ++i) {
+            ulong bg = ulong(idx_g[i]) * cols4 + xb;
+            float4 gx0 = xg4[bg], gx1 = xg4[bg + 1u];
+            ag_e[i] += ds_jangt_dot4(g0.x, g1.x, g2.x, g3.x, gx0.x, gx0.z, gx1.x, gx1.z);
+            ag_o[i] += ds_jangt_dot4(g0.y, g1.y, g2.y, g3.y, gx0.y, gx0.w, gx1.y, gx1.w);
+            float4 ux0 = gx0, ux1 = gx1;
+            if (!same_xr) {
+                ulong bu = ulong(idx_u[i]) * cols4 + xb;
+                ux0 = xu4[bu]; ux1 = xu4[bu + 1u];
+            }
+            au_e[i] += ds_jangt_dot4(u0.x, u1.x, u2.x, u3.x, ux0.x, ux0.z, ux1.x, ux1.z);
+            au_o[i] += ds_jangt_dot4(u0.y, u1.y, u2.y, u3.y, ux0.y, ux0.w, ux1.y, ux1.w);
+        }
+    }
+    device const uchar *b1 = reinterpret_cast<device const uchar *>(grp.plane.w1);
+    device const uchar *b3 = reinterpret_cast<device const uchar *>(grp.plane.w3);
+    float sc_g = reinterpret_cast<device const float *>(b1 + pg.off_scale)[row];
+    float sc_u = reinterpret_cast<device const float *>(b3 + pu.off_scale)[row];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < N; ++i) {
+        float ge = simd_sum(ag_e[i]), go = simd_sum(ag_o[i]);
+        float ue = simd_sum(au_e[i]), uo = simd_sum(au_o[i]);
+        if (lane == 0u) {
+            float2 sg_sum = x_sum_g[idx_g[i]];
+            float2 su_sum = same_xr ? sg_sum : x_sum_u[idx_u[i]];
+            device const float *xr_tok = x_raw + ulong(toks[i]) * s.hidden;
+            float gv = ((ge - pg.mu0 * sg_sum.x) * pg.isd0 + (go - pg.mu1 * sg_sum.y) * pg.isd1) * sc_g;
+            float uv = ((ue - pu.mu0 * su_sum.x) * pu.isd0 + (uo - pu.mu1 * su_sum.y) * pu.isd1) * sc_u;
+            gv = ds_jangt_outlier_add(b1, pg, xr_tok, row, gv);
+            uv = ds_jangt_outlier_add(b3, pu, xr_tok, row, uv);
+            hidden[ulong(grp.slots[i]) * s.inter + row] = ds_clamped_swiglu_val(gv, uv, s.swiglu_limit);
+        }
+    }
+}
+
+kernel void ds_moe_w13_swiglu_jangt_grp(constant DsMoeShape &s [[buffer(0)]],
+                                        constant DsJangProjParam &pg [[buffer(1)]],
+                                        constant DsJangProjParam &pu [[buffer(2)]],
+                                        device const DsExpertGroup3 *groups [[buffer(3)]],
+                                        device const uint *group_count [[buffer(4)]],
+                                        device const float *x_raw [[buffer(5)]],
+                                        device const float *x_rot_g [[buffer(6)]],
+                                        device const float2 *x_sum_g [[buffer(7)]],
+                                        device const float *x_rot_u [[buffer(8)]],
+                                        device const float2 *x_sum_u [[buffer(9)]],
+                                        device float *hidden [[buffer(10)]],
+                                        device const uint *stop [[buffer(11)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint g = group.y;
+    if (g >= *group_count) return;
+    uint row = group.x * 4u + sg;
+    if (row >= s.inter) return;
+    DsExpertGroup3 grp = groups[g];
+    if (grp.plane.w1 == nullptr || grp.plane.w3 == nullptr) return;
+    if (grp.n == 8u) ds_moe_w13_jangt_grp_run<8>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+    else if (grp.n == 7u) ds_moe_w13_jangt_grp_run<7>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+    else if (grp.n == 6u) ds_moe_w13_jangt_grp_run<6>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+    else if (grp.n == 5u) ds_moe_w13_jangt_grp_run<5>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+    else if (grp.n == 4u) ds_moe_w13_jangt_grp_run<4>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+    else if (grp.n == 3u) ds_moe_w13_jangt_grp_run<3>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+    else if (grp.n == 2u) ds_moe_w13_jangt_grp_run<2>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+    else ds_moe_w13_jangt_grp_run<1>(s, pg, pu, grp, x_raw, x_rot_g, x_sum_g, x_rot_u, x_sum_u, hidden, row, lane);
+}
+
+// ---------------------------------------------------------------------------
+// Fused JANGT w2 + Weighted Combine + Shared Add (M=1 decode fast path!)
+// 4 rows per TG, 1 SIMD per top_k rank (reads h_rot[slot] ONCE across 4 rows!).
+// Grid: (ceil(hidden / 4), count, 1), TG: (top_k * 32, 1, 1).
+// ---------------------------------------------------------------------------
+kernel void ds_moe_w2_combine_jangt(constant DsMoeShape &s [[buffer(0)]],
+                                    constant DsJangProjParam &pd [[buffer(1)]],
+                                    device const DsExpertPlane3 *selected [[buffer(2)]],
+                                    device const float *weights [[buffer(3)]],
+                                    device const float *h_raw [[buffer(4)]],
+                                    device const float *h_rot [[buffer(5)]],
+                                    device const float2 *h_sum [[buffer(6)]],
+                                    device const float *shared_out [[buffer(7)]],
+                                    device float *mixture [[buffer(8)]],
+                                    device atomic_uint *invalid [[buffer(9)]],
+                                    device const uint *stop [[buffer(10)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    threadgroup float p0[16], p1[16], p2[16], p3[16], tg_w[16];
+    uint row = group.x * 4u;
+    uint tok = group.y;
+    if (row >= s.hidden || tok >= s.count || sg >= s.top_k) return;
+    uint slot = tok * s.top_k + sg;
+    device const uint *w2 = selected[slot].w2;
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+    if (w2 != nullptr) {
+        uint row1 = min(row + 1u, s.hidden - 1u);
+        uint row2 = min(row + 2u, s.hidden - 1u);
+        uint row3 = min(row + 3u, s.hidden - 1u);
+        device const uint *wr0 = w2 + ulong(row)  * pd.w_words;
+        device const uint *wr1 = w2 + ulong(row1) * pd.w_words;
+        device const uint *wr2 = w2 + ulong(row2) * pd.w_words;
+        device const uint *wr3 = w2 + ulong(row3) * pd.w_words;
+        auto h4 = reinterpret_cast<device const float4 *>(h_rot + ulong(slot) * s.inter);
+        float a0_e = 0.0f, a0_o = 0.0f, a1_e = 0.0f, a1_o = 0.0f;
+        float a2_e = 0.0f, a2_o = 0.0f, a3_e = 0.0f, a3_o = 0.0f;
+        uint n_tiles = s.inter >> 8;
+        for (uint ti = 0u; ti < n_tiles; ++ti) {
+            uint m = (ti << 5) + lane;
+            uint xb = m << 1;
+            float4 x0 = h4[xb], x1 = h4[xb + 1u];
+            uint s0, s1, s2, s3;
+
+            ds_jangt_extract_4(wr0, m, pd, s0, s1, s2, s3);
+            float2 d0 = ds_jangt_decode_raw(s0, pd.mult);
+            float2 d1 = ds_jangt_decode_raw(s1, pd.mult);
+            float2 d2 = ds_jangt_decode_raw(s2, pd.mult);
+            float2 d3 = ds_jangt_decode_raw(s3, pd.mult);
+            a0_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, x0.x, x0.z, x1.x, x1.z);
+            a0_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, x0.y, x0.w, x1.y, x1.w);
+
+            ds_jangt_extract_4(wr1, m, pd, s0, s1, s2, s3);
+            d0 = ds_jangt_decode_raw(s0, pd.mult);
+            d1 = ds_jangt_decode_raw(s1, pd.mult);
+            d2 = ds_jangt_decode_raw(s2, pd.mult);
+            d3 = ds_jangt_decode_raw(s3, pd.mult);
+            a1_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, x0.x, x0.z, x1.x, x1.z);
+            a1_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, x0.y, x0.w, x1.y, x1.w);
+
+            ds_jangt_extract_4(wr2, m, pd, s0, s1, s2, s3);
+            d0 = ds_jangt_decode_raw(s0, pd.mult);
+            d1 = ds_jangt_decode_raw(s1, pd.mult);
+            d2 = ds_jangt_decode_raw(s2, pd.mult);
+            d3 = ds_jangt_decode_raw(s3, pd.mult);
+            a2_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, x0.x, x0.z, x1.x, x1.z);
+            a2_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, x0.y, x0.w, x1.y, x1.w);
+
+            ds_jangt_extract_4(wr3, m, pd, s0, s1, s2, s3);
+            d0 = ds_jangt_decode_raw(s0, pd.mult);
+            d1 = ds_jangt_decode_raw(s1, pd.mult);
+            d2 = ds_jangt_decode_raw(s2, pd.mult);
+            d3 = ds_jangt_decode_raw(s3, pd.mult);
+            a3_e += ds_jangt_dot4(d0.x, d1.x, d2.x, d3.x, x0.x, x0.z, x1.x, x1.z);
+            a3_o += ds_jangt_dot4(d0.y, d1.y, d2.y, d3.y, x0.y, x0.w, x1.y, x1.w);
+        }
+        a0_e = simd_sum(a0_e); a0_o = simd_sum(a0_o);
+        a1_e = simd_sum(a1_e); a1_o = simd_sum(a1_o);
+        a2_e = simd_sum(a2_e); a2_o = simd_sum(a2_o);
+        a3_e = simd_sum(a3_e); a3_o = simd_sum(a3_o);
+        if (lane == 0u) {
+            float2 hs = h_sum[slot];
+            device const uchar *b2 = reinterpret_cast<device const uchar *>(w2);
+            device const float *sc = reinterpret_cast<device const float *>(b2 + pd.off_scale);
+            device const float *hr = h_raw + ulong(slot) * s.inter;
+            r0 = ds_jangt_outlier_add(b2, pd, hr, row,  ((a0_e - pd.mu0 * hs.x) * pd.isd0 + (a0_o - pd.mu1 * hs.y) * pd.isd1) * sc[row]);
+            r1 = ds_jangt_outlier_add(b2, pd, hr, row1, ((a1_e - pd.mu0 * hs.x) * pd.isd0 + (a1_o - pd.mu1 * hs.y) * pd.isd1) * sc[row1]);
+            r2 = ds_jangt_outlier_add(b2, pd, hr, row2, ((a2_e - pd.mu0 * hs.x) * pd.isd0 + (a2_o - pd.mu1 * hs.y) * pd.isd1) * sc[row2]);
+            r3 = ds_jangt_outlier_add(b2, pd, hr, row3, ((a3_e - pd.mu0 * hs.x) * pd.isd0 + (a3_o - pd.mu1 * hs.y) * pd.isd1) * sc[row3]);
+        }
+    }
+    if (lane == 0u) {
+        p0[sg] = r0; p1[sg] = r1; p2[sg] = r2; p3[sg] = r3; tg_w[sg] = weights[slot];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 4u) {
+        uint out_r = row + lane;
+        if (out_r < s.hidden) {
+            ulong idx = ulong(tok) * s.hidden + out_r;
+            float total = (s.filter_mode == 2u)
+                ? mixture[idx]
+                : ((s.add_shared != 0u && shared_out != nullptr) ? shared_out[idx] : 0.0f);
+            for (uint r = 0u; r < s.top_k; ++r) {
+                float pv = (lane == 0u) ? p0[r] : (lane == 1u) ? p1[r] : (lane == 2u) ? p2[r] : p3[r];
+                total = fma(pv, tg_w[r], total);
+            }
+            if (!isfinite(total)) atomic_fetch_or_explicit(invalid, 1u << (tok & 31u), memory_order_relaxed);
+            mixture[idx] = total;
+        }
+    }
+}
+
+// Grouped JANGT w2 (count > 1 verify / MTP / overlap_hits! 4 SIMDs x 2 rows = 8 rows/TG!)
+template <uint N>
+inline void ds_moe_w2_jangt_grp_run(constant DsMoeShape &s, constant DsJangProjParam &pd,
+                                    thread const DsExpertGroup3 &grp,
+                                    device const float *h_raw, device const float *h_rot,
+                                    device const float2 *h_sum, device float *slot_out,
+                                    uint row, uint lane) {
+    bool has_r1 = (row + 1u < s.hidden);
+    uint r1 = has_r1 ? (row + 1u) : row;
+    device const uint *wr0 = grp.plane.w2 + ulong(row) * pd.w_words;
+    device const uint *wr1 = grp.plane.w2 + ulong(r1)  * pd.w_words;
+    auto h4 = reinterpret_cast<device const float4 *>(h_rot);
+    uint cols4 = s.inter >> 2;
+    uint n_tiles = s.inter >> 8;
+
+    float a0_e[N] = {}, a0_o[N] = {}, a1_e[N] = {}, a1_o[N] = {};
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        uint m = (ti << 5) + lane;
+        uint xb = m << 1;
+        uint s0, s1, s2, s3;
+        ds_jangt_extract_4(wr0, m, pd, s0, s1, s2, s3);
+        float2 d00 = ds_jangt_decode_raw(s0, pd.mult);
+        float2 d01 = ds_jangt_decode_raw(s1, pd.mult);
+        float2 d02 = ds_jangt_decode_raw(s2, pd.mult);
+        float2 d03 = ds_jangt_decode_raw(s3, pd.mult);
+
+        ds_jangt_extract_4(wr1, m, pd, s0, s1, s2, s3);
+        float2 d10 = ds_jangt_decode_raw(s0, pd.mult);
+        float2 d11 = ds_jangt_decode_raw(s1, pd.mult);
+        float2 d12 = ds_jangt_decode_raw(s2, pd.mult);
+        float2 d13 = ds_jangt_decode_raw(s3, pd.mult);
+
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < N; ++i) {
+            ulong base4 = ulong(grp.slots[i]) * cols4 + xb;
+            float4 x0 = h4[base4], x1 = h4[base4 + 1u];
+            a0_e[i] += ds_jangt_dot4(d00.x, d01.x, d02.x, d03.x, x0.x, x0.z, x1.x, x1.z);
+            a0_o[i] += ds_jangt_dot4(d00.y, d01.y, d02.y, d03.y, x0.y, x0.w, x1.y, x1.w);
+            a1_e[i] += ds_jangt_dot4(d10.x, d11.x, d12.x, d13.x, x0.x, x0.z, x1.x, x1.z);
+            a1_o[i] += ds_jangt_dot4(d10.y, d11.y, d12.y, d13.y, x0.y, x0.w, x1.y, x1.w);
+        }
+    }
+    device const uchar *b2 = reinterpret_cast<device const uchar *>(grp.plane.w2);
+    device const float *sc = reinterpret_cast<device const float *>(b2 + pd.off_scale);
+    float sc0 = sc[row], sc1 = sc[r1];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < N; ++i) {
+        float e0 = simd_sum(a0_e[i]), o0 = simd_sum(a0_o[i]);
+        float e1 = simd_sum(a1_e[i]), o1 = simd_sum(a1_o[i]);
+        if (lane == 0u) {
+            uint sl = grp.slots[i];
+            float2 hs = h_sum[sl];
+            device const float *hr = h_raw + ulong(sl) * s.inter;
+            device float *dst = slot_out + ulong(sl) * s.hidden + row;
+            float y0 = ((e0 - pd.mu0 * hs.x) * pd.isd0 + (o0 - pd.mu1 * hs.y) * pd.isd1) * sc0;
+            dst[0] = ds_jangt_outlier_add(b2, pd, hr, row, y0);
+            if (has_r1) {
+                float y1 = ((e1 - pd.mu0 * hs.x) * pd.isd0 + (o1 - pd.mu1 * hs.y) * pd.isd1) * sc1;
+                dst[1] = ds_jangt_outlier_add(b2, pd, hr, r1, y1);
+            }
+        }
+    }
+}
+
+kernel void ds_moe_w2_jangt_grp(constant DsMoeShape &s [[buffer(0)]],
+                                constant DsJangProjParam &pd [[buffer(1)]],
+                                device const DsExpertGroup3 *groups [[buffer(2)]],
+                                device const uint *group_count [[buffer(3)]],
+                                device const float *h_raw [[buffer(4)]],
+                                device const float *h_rot [[buffer(5)]],
+                                device const float2 *h_sum [[buffer(6)]],
+                                device float *slot_out [[buffer(7)]],
+                                device const uint *stop [[buffer(8)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint g = group.y;
+    if (g >= *group_count) return;
+    uint row = (group.x * 4u + sg) * 2u;
+    if (row >= s.hidden) return;
+    DsExpertGroup3 grp = groups[g];
+    if (grp.plane.w2 == nullptr) return;
+    if (grp.n == 8u) ds_moe_w2_jangt_grp_run<8>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+    else if (grp.n == 7u) ds_moe_w2_jangt_grp_run<7>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+    else if (grp.n == 6u) ds_moe_w2_jangt_grp_run<6>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+    else if (grp.n == 5u) ds_moe_w2_jangt_grp_run<5>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+    else if (grp.n == 4u) ds_moe_w2_jangt_grp_run<4>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+    else if (grp.n == 3u) ds_moe_w2_jangt_grp_run<3>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+    else if (grp.n == 2u) ds_moe_w2_jangt_grp_run<2>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+    else ds_moe_w2_jangt_grp_run<1>(s, pd, grp, h_raw, h_rot, h_sum, slot_out, row, lane);
+}
+
+// ---------------------------------------------------------------------------
+// JANGH (2/3/4-bit Odd-Cubic Lloyd-Max + Optional WHT-32) Decode & Grouped Kernels
+// ---------------------------------------------------------------------------
+inline float ds_jangh_level(uint q, uint bits) {
+    if (bits == 2u) {
+        constexpr float CB2[4] = {-1.5104438f, -0.45283124f, 0.45283124f, 1.5104438f};
+        return CB2[q & 3u];
+    }
+    float half_lv = float((1u << bits) - 1u) * 0.5f;
+    float u = float(q) - half_lv;
+    float a = (bits == 3u) ? 0.47124999999999995f : 0.2405f;
+    float b = (bits == 3u) ? 0.011599999999999997f : 0.002100000000000002f;
+    return u * fma(b, u * u, a);
+}
+
+inline float4 ds_jangh_decode4(device const uint *wr, uint col0, uint bits) {
+    uint mask = (1u << bits) - 1u;
+    uint bit0 = col0 * bits;
+    uint wi = bit0 >> 5;
+    uint sh = bit0 & 31u;
+    uint w0 = wr[wi];
+    uint w1 = (sh + bits * 4u > 32u) ? wr[wi + 1u] : 0u;
+    uint a0 = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
+    return float4(
+        ds_jangh_level(a0 & mask, bits),
+        ds_jangh_level((a0 >> bits) & mask, bits),
+        ds_jangh_level((a0 >> (bits * 2u)) & mask, bits),
+        ds_jangh_level((a0 >> (bits * 3u)) & mask, bits));
+}
+
+// Single-token JANGH w1 + w3 + Clamped SwiGLU (4 SIMDs x 2 rows = 8 rows/TG!)
+kernel void ds_moe_w13_swiglu_jangh(constant DsMoeShape &s [[buffer(0)]],
+                                    constant DsJangProjParam &pg [[buffer(1)]],
+                                    constant DsJangProjParam &pu [[buffer(2)]],
+                                    device const DsExpertPlane3 *selected [[buffer(3)]],
+                                    device const float *x_rot [[buffer(4)]],
+                                    device float *hidden [[buffer(5)]],
+                                    device const uint *stop [[buffer(6)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint row = (group.x * 4u + sg) * 2u;
+    uint slot = group.y;
+    if (row >= s.inter || slot >= s.count * s.top_k) return;
+    device const uint *w1 = selected[slot].w1;
+    device const uint *w3 = selected[slot].w3;
+    if (w1 == nullptr || w3 == nullptr) return;
+    uint tok = slot / s.top_k;
+    auto x4 = reinterpret_cast<device const float4 *>(x_rot + ulong(tok) * s.hidden);
+    bool has_r1 = (row + 1u < s.inter);
+    uint r1 = has_r1 ? (row + 1u) : row;
+    device const uint *wg0 = w1 + ulong(row) * pg.w_words;
+    device const uint *wg1 = w1 + ulong(r1)  * pg.w_words;
+    device const uint *wu0 = w3 + ulong(row) * pu.w_words;
+    device const uint *wu1 = w3 + ulong(r1)  * pu.w_words;
+    uint bg = pg.kbits_x4, bu = pu.kbits_x4;
+    float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+    for (uint col = lane * 4u; col < s.hidden; col += 128u) {
+        float4 xv = x4[col >> 2];
+        ag0 += dot(ds_jangh_decode4(wg0, col, bg), xv);
+        ag1 += dot(ds_jangh_decode4(wg1, col, bg), xv);
+        au0 += dot(ds_jangh_decode4(wu0, col, bu), xv);
+        au1 += dot(ds_jangh_decode4(wu1, col, bu), xv);
+    }
+    ag0 = simd_sum(ag0); ag1 = simd_sum(ag1);
+    au0 = simd_sum(au0); au1 = simd_sum(au1);
+    if (lane == 0u) {
+        device const half *scg = reinterpret_cast<device const half *>(reinterpret_cast<device const uchar *>(w1) + pg.off_scale);
+        device const half *scu = reinterpret_cast<device const half *>(reinterpret_cast<device const uchar *>(w3) + pu.off_scale);
+        device float *dst = hidden + ulong(slot) * s.inter + row;
+        dst[0] = ds_clamped_swiglu_val(ag0 * float(scg[row]), au0 * float(scu[row]), s.swiglu_limit);
+        if (has_r1) dst[1] = ds_clamped_swiglu_val(ag1 * float(scg[r1]), au1 * float(scu[r1]), s.swiglu_limit);
+    }
+}
+
+kernel void ds_moe_w13_swiglu_jangh_grp(constant DsMoeShape &s [[buffer(0)]],
+                                        constant DsJangProjParam &pg [[buffer(1)]],
+                                        constant DsJangProjParam &pu [[buffer(2)]],
+                                        device const DsExpertGroup3 *groups [[buffer(3)]],
+                                        device const uint *group_count [[buffer(4)]],
+                                        device const float *x_rot [[buffer(5)]],
+                                        device float *hidden [[buffer(6)]],
+                                        device const uint *stop [[buffer(7)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint g = group.y;
+    if (g >= *group_count) return;
+    uint row = group.x * 4u + sg;
+    if (row >= s.inter) return;
+    DsExpertGroup3 grp = groups[g];
+    if (grp.plane.w1 == nullptr || grp.plane.w3 == nullptr) return;
+    uint n = grp.n;
+    uint toks[8];
+    for (uint i = 0u; i < n; ++i) toks[i] = grp.slots[i] / s.top_k;
+    device const uint *wg = grp.plane.w1 + ulong(row) * pg.w_words;
+    device const uint *wu = grp.plane.w3 + ulong(row) * pu.w_words;
+    auto x4 = reinterpret_cast<device const float4 *>(x_rot);
+    uint cols4 = s.hidden >> 2;
+    uint bg = pg.kbits_x4, bu = pu.kbits_x4;
+    float ag[8] = {}, au[8] = {};
+    for (uint col = lane * 4u; col < s.hidden; col += 128u) {
+        float4 vg = ds_jangh_decode4(wg, col, bg);
+        float4 vu = ds_jangh_decode4(wu, col, bu);
+        uint c4 = col >> 2;
+        for (uint i = 0u; i < n; ++i) {
+            float4 xv = x4[ulong(toks[i]) * cols4 + c4];
+            ag[i] += dot(vg, xv);
+            au[i] += dot(vu, xv);
+        }
+    }
+    float scg = float(reinterpret_cast<device const half *>(reinterpret_cast<device const uchar *>(grp.plane.w1) + pg.off_scale)[row]);
+    float scu = float(reinterpret_cast<device const half *>(reinterpret_cast<device const uchar *>(grp.plane.w3) + pu.off_scale)[row]);
+    for (uint i = 0u; i < n; ++i) {
+        float gv = simd_sum(ag[i]) * scg;
+        float uv = simd_sum(au[i]) * scu;
+        if (lane == 0u) hidden[ulong(grp.slots[i]) * s.inter + row] = ds_clamped_swiglu_val(gv, uv, s.swiglu_limit);
+    }
+}
+
+kernel void ds_moe_w2_combine_jangh(constant DsMoeShape &s [[buffer(0)]],
+                                    constant DsJangProjParam &pd [[buffer(1)]],
+                                    device const DsExpertPlane3 *selected [[buffer(2)]],
+                                    device const float *weights [[buffer(3)]],
+                                    device const float *h_rot [[buffer(4)]],
+                                    device const float *shared_out [[buffer(5)]],
+                                    device float *mixture [[buffer(6)]],
+                                    device atomic_uint *invalid [[buffer(7)]],
+                                    device const uint *stop [[buffer(8)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    threadgroup float p0[16], p1[16], p2[16], p3[16], tg_w[16];
+    uint row = group.x * 4u;
+    uint tok = group.y;
+    if (row >= s.hidden || tok >= s.count || sg >= s.top_k) return;
+    uint slot = tok * s.top_k + sg;
+    device const uint *w2 = selected[slot].w2;
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+    if (w2 != nullptr) {
+        uint row1 = min(row + 1u, s.hidden - 1u);
+        uint row2 = min(row + 2u, s.hidden - 1u);
+        uint row3 = min(row + 3u, s.hidden - 1u);
+        device const uint *wr0 = w2 + ulong(row)  * pd.w_words;
+        device const uint *wr1 = w2 + ulong(row1) * pd.w_words;
+        device const uint *wr2 = w2 + ulong(row2) * pd.w_words;
+        device const uint *wr3 = w2 + ulong(row3) * pd.w_words;
+        auto h4 = reinterpret_cast<device const float4 *>(h_rot + ulong(slot) * s.inter);
+        uint bd = pd.kbits_x4;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint col = lane * 4u; col < s.inter; col += 128u) {
+            float4 hv = h4[col >> 2];
+            a0 += dot(ds_jangh_decode4(wr0, col, bd), hv);
+            a1 += dot(ds_jangh_decode4(wr1, col, bd), hv);
+            a2 += dot(ds_jangh_decode4(wr2, col, bd), hv);
+            a3 += dot(ds_jangh_decode4(wr3, col, bd), hv);
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        if (lane == 0u) {
+            device const half *sc = reinterpret_cast<device const half *>(reinterpret_cast<device const uchar *>(w2) + pd.off_scale);
+            r0 = a0 * float(sc[row]);
+            r1 = a1 * float(sc[row1]);
+            r2 = a2 * float(sc[row2]);
+            r3 = a3 * float(sc[row3]);
+        }
+    }
+    if (lane == 0u) { p0[sg] = r0; p1[sg] = r1; p2[sg] = r2; p3[sg] = r3; tg_w[sg] = weights[slot]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 4u) {
+        uint out_r = row + lane;
+        if (out_r < s.hidden) {
+            ulong idx = ulong(tok) * s.hidden + out_r;
+            float total = (s.filter_mode == 2u)
+                ? mixture[idx]
+                : ((s.add_shared != 0u && shared_out != nullptr) ? shared_out[idx] : 0.0f);
+            for (uint r = 0u; r < s.top_k; ++r) {
+                float pv = (lane == 0u) ? p0[r] : (lane == 1u) ? p1[r] : (lane == 2u) ? p2[r] : p3[r];
+                total = fma(pv, tg_w[r], total);
+            }
+            if (!isfinite(total)) atomic_fetch_or_explicit(invalid, 1u << (tok & 31u), memory_order_relaxed);
+            mixture[idx] = total;
+        }
+    }
+}
+
+kernel void ds_moe_w2_jangh_grp(constant DsMoeShape &s [[buffer(0)]],
+                                constant DsJangProjParam &pd [[buffer(1)]],
+                                device const DsExpertGroup3 *groups [[buffer(2)]],
+                                device const uint *group_count [[buffer(3)]],
+                                device const float *h_rot [[buffer(4)]],
+                                device float *slot_out [[buffer(5)]],
+                                device const uint *stop [[buffer(6)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint g = group.y;
+    if (g >= *group_count) return;
+    uint row = (group.x * 4u + sg) * 2u;
+    if (row >= s.hidden) return;
+    DsExpertGroup3 grp = groups[g];
+    if (grp.plane.w2 == nullptr) return;
+    uint n = grp.n;
+    bool has_r1 = (row + 1u < s.hidden);
+    uint r1 = has_r1 ? (row + 1u) : row;
+    device const uint *wr0 = grp.plane.w2 + ulong(row) * pd.w_words;
+    device const uint *wr1 = grp.plane.w2 + ulong(r1)  * pd.w_words;
+    auto h4 = reinterpret_cast<device const float4 *>(h_rot);
+    uint cols4 = s.inter >> 2;
+    uint bd = pd.kbits_x4;
+    float a0[8] = {}, a1[8] = {};
+    for (uint col = lane * 4u; col < s.inter; col += 128u) {
+        float4 v0 = ds_jangh_decode4(wr0, col, bd);
+        float4 v1 = ds_jangh_decode4(wr1, col, bd);
+        uint c4 = col >> 2;
+        for (uint i = 0u; i < n; ++i) {
+            float4 hv = h4[ulong(grp.slots[i]) * cols4 + c4];
+            a0[i] += dot(v0, hv);
+            a1[i] += dot(v1, hv);
+        }
+    }
+    device const half *sc = reinterpret_cast<device const half *>(reinterpret_cast<device const uchar *>(grp.plane.w2) + pd.off_scale);
+    float sc0 = float(sc[row]), sc1 = float(sc[r1]);
+    for (uint i = 0u; i < n; ++i) {
+        float y0 = simd_sum(a0[i]) * sc0;
+        float y1 = simd_sum(a1[i]) * sc1;
+        if (lane == 0u) {
+            device float *dst = slot_out + ulong(grp.slots[i]) * s.hidden + row;
+            dst[0] = y0;
+            if (has_r1) dst[1] = y1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Pass Prefill JANGT Gather/Rotate + Metal 4.1 NAX (BM=128/64/16) + SIMT Fallback!
+// ---------------------------------------------------------------------------
+
+// Gather `full_xnorm[row_toks[row]] * su (* cs, zero ocol)` -> WHT-128 -> `x_packed` (FP16 for NAX)!
+// `s.pad0 == 0` uses `w1` (gate_proj), `s.pad0 == 1` uses `w3` (up_proj).
+// Grid: (total_rows, 1, 1), TG: (256, 1, 1).
+kernel void ds_prefill_gather_wht128_f16(constant DsGatherShape &s [[buffer(0)]],
+                                         constant DsJangProjParam &jp [[buffer(1)]],
+                                         device const DsExpertPlane3 *planes [[buffer(2)]],
+                                         device const uint *row_exp [[buffer(3)]],
+                                         device const float *full_xnorm [[buffer(4)]],
+                                         device const float *su [[buffer(5)]],
+                                         device const uint *row_toks [[buffer(6)]],
+                                         device half *x_packed [[buffer(7)]],
+                                         uint row [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (row >= s.total_rows) return;
+    threadgroup int tg_oc[8];
+    uint n_oc = (jp.xrot_by_slot != 0u) ? min(jp.n_out_eff, 8u) : 0u;
+    device const uchar *bp = nullptr;
+    if (jp.xrot_by_slot != 0u && (jp.has_cs != 0u || n_oc > 0u)) {
+        DsExpertPlane3 pl = planes[row_exp[row]];
+        device const uint *wp = (s.pad0 == 0u) ? pl.w1 : pl.w3;
+        bp = reinterpret_cast<device const uchar *>(wp);
+        if (bp != nullptr && tid < n_oc) {
+            tg_oc[tid] = reinterpret_cast<device const int *>(bp + jp.off_ocol)[tid];
+        } else if (tid < n_oc) {
+            tg_oc[tid] = -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint tok = row_toks[row];
+    auto src4 = reinterpret_cast<device const float4 *>(full_xnorm + ulong(tok) * s.dim);
+    auto su4  = reinterpret_cast<device const float4 *>(su);
+    auto cs4  = (jp.has_cs != 0u && bp != nullptr) ? reinterpret_cast<device const float4 *>(bp + jp.off_cs) : nullptr;
+    auto dst4 = reinterpret_cast<device half4 *>(x_packed + ulong(row) * s.dim);
+    uint n_blocks = s.dim >> 7;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        uint idx4 = (b << 5) + lane;
+        float4 v = src4[idx4] * su4[idx4];
+        if (cs4 != nullptr) v *= cs4[idx4];
+        if (n_oc > 0u) {
+            uint k0 = idx4 << 2;
+            for (uint j = 0u; j < n_oc; ++j) {
+                int c = tg_oc[j];
+                if (c >= 0) {
+                    uint cu = uint(c);
+                    if (cu >= k0 && cu < k0 + 4u) {
+                        uint r = cu - k0;
+                        if (r == 0u) v.x = 0.0f;
+                        else if (r == 1u) v.y = 0.0f;
+                        else if (r == 2u) v.z = 0.0f;
+                        else v.w = 0.0f;
+                    }
+                }
+            }
+        }
+        float4 r = ds_wht128_lane4(v, lane);
+        dst4[idx4] = half4(clamp(r, -65504.0f, 65504.0f));
+    }
+}
+
+// Same for Metal 3.2 SIMT fallback: writes FP32 `x_packed_f32` + `(SE, SO)` in `x_sum`!
+kernel void ds_prefill_gather_wht128_f32(constant DsGatherShape &s [[buffer(0)]],
+                                         constant DsJangProjParam &jp [[buffer(1)]],
+                                         device const DsExpertPlane3 *planes [[buffer(2)]],
+                                         device const uint *row_exp [[buffer(3)]],
+                                         device const float *full_xnorm [[buffer(4)]],
+                                         device const float *su [[buffer(5)]],
+                                         device const uint *row_toks [[buffer(6)]],
+                                         device float *x_packed_f32 [[buffer(7)]],
+                                         device float2 *x_sum [[buffer(8)]],
+                                         uint row [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (row >= s.total_rows) return;
+    threadgroup float tg_se[8], tg_so[8];
+    threadgroup int tg_oc[8];
+    uint n_oc = (jp.xrot_by_slot != 0u) ? min(jp.n_out_eff, 8u) : 0u;
+    device const uchar *bp = nullptr;
+    if (jp.xrot_by_slot != 0u && (jp.has_cs != 0u || n_oc > 0u)) {
+        DsExpertPlane3 pl = planes[row_exp[row]];
+        device const uint *wp = (s.pad0 == 0u) ? pl.w1 : pl.w3;
+        bp = reinterpret_cast<device const uchar *>(wp);
+        if (bp != nullptr && tid < n_oc) {
+            tg_oc[tid] = reinterpret_cast<device const int *>(bp + jp.off_ocol)[tid];
+        } else if (tid < n_oc) {
+            tg_oc[tid] = -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint tok = row_toks[row];
+    auto src4 = reinterpret_cast<device const float4 *>(full_xnorm + ulong(tok) * s.dim);
+    auto su4  = reinterpret_cast<device const float4 *>(su);
+    auto cs4  = (jp.has_cs != 0u && bp != nullptr) ? reinterpret_cast<device const float4 *>(bp + jp.off_cs) : nullptr;
+    auto dst4 = reinterpret_cast<device float4 *>(x_packed_f32 + ulong(row) * s.dim);
+    uint n_blocks = s.dim >> 7;
+    float lse = 0.0f, lso = 0.0f;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        uint idx4 = (b << 5) + lane;
+        float4 v = src4[idx4] * su4[idx4];
+        if (cs4 != nullptr) v *= cs4[idx4];
+        if (n_oc > 0u) {
+            uint k0 = idx4 << 2;
+            for (uint j = 0u; j < n_oc; ++j) {
+                int c = tg_oc[j];
+                if (c >= 0) {
+                    uint cu = uint(c);
+                    if (cu >= k0 && cu < k0 + 4u) {
+                        uint r = cu - k0;
+                        if (r == 0u) v.x = 0.0f;
+                        else if (r == 1u) v.y = 0.0f;
+                        else if (r == 2u) v.z = 0.0f;
+                        else v.w = 0.0f;
+                    }
+                }
+            }
+        }
+        float4 r = ds_wht128_lane4(v, lane);
+        dst4[idx4] = r;
+        lse += r.x + r.z;
+        lso += r.y + r.w;
+    }
+    float sse = simd_sum(lse), sso = simd_sum(lso);
+    if (lane == 0u) { tg_se[sg] = sse; tg_so[sg] = sso; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gse = simd_sum(lane < 8u ? tg_se[lane] : 0.0f);
+        float gso = simd_sum(lane < 8u ? tg_so[lane] : 0.0f);
+        if (lane == 0u) x_sum[row] = float2(gse, gso);
+    }
+}
+
+// In-place per-row `mb_h` (FP16) -> save `<=8` raw outliers in `mb_hout` -> `* su * cs` (zero ocol) -> WHT-128 -> FP16 `mb_h`!
+// Grid: (total_rows, 1, 1), TG: (256, 1, 1).
+kernel void ds_prefill_jangt_hrot_f16(constant DsGatherShape &s [[buffer(0)]],
+                                      constant DsJangProjParam &pd [[buffer(1)]],
+                                      device const DsExpertPlane3 *planes [[buffer(2)]],
+                                      device const uint *row_exp [[buffer(3)]],
+                                      device const float *su [[buffer(4)]],
+                                      device half *mb_h [[buffer(5)]],
+                                      device float *mb_hout [[buffer(6)]],
+                                      uint row [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (row >= s.total_rows) return;
+    device const uint *w2 = planes[row_exp[row]].w2;
+    if (w2 == nullptr) return;
+    device const uchar *b2 = reinterpret_cast<device const uchar *>(w2);
+    device half *h_row = mb_h + ulong(row) * s.dim;
+    threadgroup int tg_oc[8];
+    uint n_oc = min(pd.n_out_eff, 8u);
+    if (tid < n_oc) {
+        int c = reinterpret_cast<device const int *>(b2 + pd.off_ocol)[tid];
+        tg_oc[tid] = c;
+        mb_hout[ulong(row) * 8ul + tid] = (c >= 0) ? float(h_row[uint(c)]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto h4  = reinterpret_cast<device half4 *>(h_row);
+    auto su4 = reinterpret_cast<device const float4 *>(su);
+    auto cs4 = (pd.has_cs != 0u) ? reinterpret_cast<device const float4 *>(b2 + pd.off_cs) : nullptr;
+    uint n_blocks = s.dim >> 7;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        uint idx4 = (b << 5) + lane;
+        float4 v = float4(h4[idx4]) * su4[idx4];
+        if (cs4 != nullptr) v *= cs4[idx4];
+        if (n_oc > 0u) {
+            uint k0 = idx4 << 2;
+            for (uint j = 0u; j < n_oc; ++j) {
+                int c = tg_oc[j];
+                if (c >= 0) {
+                    uint cu = uint(c);
+                    if (cu >= k0 && cu < k0 + 4u) {
+                        uint r = cu - k0;
+                        if (r == 0u) v.x = 0.0f;
+                        else if (r == 1u) v.y = 0.0f;
+                        else if (r == 2u) v.z = 0.0f;
+                        else v.w = 0.0f;
+                    }
+                }
+            }
+        }
+        float4 r = ds_wht128_lane4(v, lane);
+        h4[idx4] = half4(clamp(r, -65504.0f, 65504.0f));
+    }
+}
+
+// Same for Metal 3.2 SIMT fallback on FP32 `mb_h_f32` + `(SE, SO)` in `mb_hsum`!
+kernel void ds_prefill_jangt_hrot_f32(constant DsGatherShape &s [[buffer(0)]],
+                                      constant DsJangProjParam &pd [[buffer(1)]],
+                                      device const DsExpertPlane3 *planes [[buffer(2)]],
+                                      device const uint *row_exp [[buffer(3)]],
+                                      device const float *su [[buffer(4)]],
+                                      device float *mb_h [[buffer(5)]],
+                                      device float *mb_hout [[buffer(6)]],
+                                      device float2 *mb_hsum [[buffer(7)]],
+                                      uint row [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (row >= s.total_rows) return;
+    device const uint *w2 = planes[row_exp[row]].w2;
+    if (w2 == nullptr) return;
+    device const uchar *b2 = reinterpret_cast<device const uchar *>(w2);
+    device float *h_row = mb_h + ulong(row) * s.dim;
+    threadgroup int tg_oc[8];
+    threadgroup float tg_se[8], tg_so[8];
+    uint n_oc = min(pd.n_out_eff, 8u);
+    if (tid < n_oc) {
+        int c = reinterpret_cast<device const int *>(b2 + pd.off_ocol)[tid];
+        tg_oc[tid] = c;
+        mb_hout[ulong(row) * 8ul + tid] = (c >= 0) ? h_row[uint(c)] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto h4  = reinterpret_cast<device float4 *>(h_row);
+    auto su4 = reinterpret_cast<device const float4 *>(su);
+    auto cs4 = (pd.has_cs != 0u) ? reinterpret_cast<device const float4 *>(b2 + pd.off_cs) : nullptr;
+    uint n_blocks = s.dim >> 7;
+    float lse = 0.0f, lso = 0.0f;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        uint idx4 = (b << 5) + lane;
+        float4 v = h4[idx4] * su4[idx4];
+        if (cs4 != nullptr) v *= cs4[idx4];
+        if (n_oc > 0u) {
+            uint k0 = idx4 << 2;
+            for (uint j = 0u; j < n_oc; ++j) {
+                int c = tg_oc[j];
+                if (c >= 0) {
+                    uint cu = uint(c);
+                    if (cu >= k0 && cu < k0 + 4u) {
+                        uint r = cu - k0;
+                        if (r == 0u) v.x = 0.0f;
+                        else if (r == 1u) v.y = 0.0f;
+                        else if (r == 2u) v.z = 0.0f;
+                        else v.w = 0.0f;
+                    }
+                }
+            }
+        }
+        float4 r = ds_wht128_lane4(v, lane);
+        h4[idx4] = r;
+        lse += r.x + r.z;
+        lso += r.y + r.w;
+    }
+    float sse = simd_sum(lse), sso = simd_sum(lso);
+    if (lane == 0u) { tg_se[sg] = sse; tg_so[sg] = sso; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gse = simd_sum(lane < 8u ? tg_se[lane] : 0.0f);
+        float gso = simd_sum(lane < 8u ? tg_so[lane] : 0.0f);
+        if (lane == 0u) mb_hsum[row] = float2(gse, gso);
+    }
+}
+
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+// Dequantize 64 rows x 64 columns of UNIT-VARIANCE JANGT `(raw - mu) * isd` -> `W_tg[64*64]` half!
+// Per-row `jt_scale` is applied in FP32 in the NAX epilogue -> full 11-bit FP16 dynamic range!
+inline void ds_jangt_dequant_tile_64(device const uint *base, constant DsJangProjParam &jp,
+                                     uint rows, uint n0, uint k0, threadgroup half *W_tg, uint tid) {
+    uint r_local = tid >> 1; // 0..63
+    uint half_k  = tid & 1u; // 0 = cols 0..31, 1 = cols 32..63
+    uint row_g   = min(n0 + r_local, rows - 1u);
+    device const uint *wr = base + ulong(row_g) * jp.w_words;
+    uint m0 = (k0 + half_k * 32u) >> 3; // 4 steps per m, 4 iterations = 16 steps = 32 weights!
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + half_k * 32u);
+    float mu0 = jp.mu0, mu1 = jp.mu1, isd0 = jp.isd0, isd1 = jp.isd1;
+    uint mult = jp.mult;
+    #pragma clang loop unroll(full)
+    for (uint q = 0u; q < 4u; ++q) {
+        uint s0, s1, s2, s3;
+        ds_jangt_extract_4(wr, m0 + q, jp, s0, s1, s2, s3);
+        float2 d0 = ds_jangt_decode_raw(s0, mult);
+        float2 d1 = ds_jangt_decode_raw(s1, mult);
+        float2 d2 = ds_jangt_decode_raw(s2, mult);
+        float2 d3 = ds_jangt_decode_raw(s3, mult);
+        dst4[q * 2u + 0u] = half4(
+            half((d0.x - mu0) * isd0), half((d0.y - mu1) * isd1),
+            half((d1.x - mu0) * isd0), half((d1.y - mu1) * isd1));
+        dst4[q * 2u + 1u] = half4(
+            half((d2.x - mu0) * isd0), half((d2.y - mu1) * isd1),
+            half((d3.x - mu0) * isd0), half((d3.y - mu1) * isd1));
+    }
+}
+
+// 256-thread version for NSG=8 w2_nax_128: all 256 threads cooperate (2x faster W_tg dequant!).
+inline void ds_jangt_dequant_tile_64_256(device const uint *base, constant DsJangProjParam &jp,
+                                         uint rows, uint n0, uint k0, threadgroup half *W_tg, uint tid) {
+    uint r_local = tid >> 2; // 0..63
+    uint q_blk   = tid & 3u; // 0..3 -> 16 weights = 2 iterations of 8 weights!
+    uint row_g   = min(n0 + r_local, rows - 1u);
+    device const uint *wr = base + ulong(row_g) * jp.w_words;
+    uint m0 = (k0 + q_blk * 16u) >> 3;
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + q_blk * 16u);
+    float mu0 = jp.mu0, mu1 = jp.mu1, isd0 = jp.isd0, isd1 = jp.isd1;
+    uint mult = jp.mult;
+    #pragma clang loop unroll(full)
+    for (uint q = 0u; q < 2u; ++q) {
+        uint s0, s1, s2, s3;
+        ds_jangt_extract_4(wr, m0 + q, jp, s0, s1, s2, s3);
+        float2 d0 = ds_jangt_decode_raw(s0, mult);
+        float2 d1 = ds_jangt_decode_raw(s1, mult);
+        float2 d2 = ds_jangt_decode_raw(s2, mult);
+        float2 d3 = ds_jangt_decode_raw(s3, mult);
+        dst4[q * 2u + 0u] = half4(
+            half((d0.x - mu0) * isd0), half((d0.y - mu1) * isd1),
+            half((d1.x - mu0) * isd0), half((d1.y - mu1) * isd1));
+        dst4[q * 2u + 1u] = half4(
+            half((d2.x - mu0) * isd0), half((d2.y - mu1) * isd1),
+            half((d3.x - mu0) * isd0), half((d3.y - mu1) * isd1));
+    }
+}
+
+template <int BM, int NSG>
+inline void ds_prefill_jangt_w13_nax_impl(constant DsPrefillMoeShape &s,
+                                          constant DsJangProjParam &pg,
+                                          constant DsJangProjParam &pu,
+                                          device const DsExpertPlane3 *planes,
+                                          device const DsPrefillTile *tiles,
+                                          device const uint *row_toks,
+                                          device const float *full_xnorm,
+                                          device half *x_packed_g,
+                                          device half *x_packed_u,
+                                          device half *h_packed,
+                                          threadgroup half (*W_tg)[64 * 64],
+                                          threadgroup int *tg_oc_g,
+                                          threadgroup int *tg_oc_u,
+                                          uint tile_id, uint tid) {
+    if (tile_id >= s.n_tiles) return;
+    DsPrefillTile tile = tiles[tile_id];
+    uint m_rem = tile.m_count;
+    uint n0 = tile.n_start;
+    uint n_rem = min(64u, s.inter - n0);
+    if (m_rem == 0u || n_rem == 0u) return;
+    DsExpertPlane3 pl = planes[tile.exp_idx];
+    if (pl.w1 == nullptr || pl.w3 == nullptr) return;
+
+    device const uchar *b1 = reinterpret_cast<device const uchar *>(pl.w1);
+    device const uchar *b3 = reinterpret_cast<device const uchar *>(pl.w3);
+    uint nog = min(pg.n_out_eff, 8u);
+    uint nou = min(pu.n_out_eff, 8u);
+    if (tid < nog) tg_oc_g[tid] = reinterpret_cast<device const int *>(b1 + pg.off_ocol)[tid];
+    if (tid < nou) tg_oc_u[tid] = reinterpret_cast<device const int *>(b3 + pu.off_ocol)[tid];
+
+    constexpr int BN = 64, BK = 64;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto tA_proto = tensor<device half, dextents<int, 2>, tensor_inline>(
+        x_packed_g, dextents<int, 2>(BK, int(m_rem)), array<int, 2>{1, int(s.hidden)});
+    auto tW0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[0], dextents<int, 2>(BK, BN));
+    auto tW1 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[1], dextents<int, 2>(BK, BN));
+    auto cG = op.template get_destination_cooperative_tensor<decltype(tA_proto), decltype(tW0), float>();
+    auto cU = op.template get_destination_cooperative_tensor<decltype(tA_proto), decltype(tW1), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+        if (cG.is_valid_element(i)) { cG[i] = 0.0f; cU[i] = 0.0f; }
+    }
+
+    device half *ag_base = x_packed_g + ulong(tile.row_start) * s.hidden;
+    device half *au_base = x_packed_u + ulong(tile.row_start) * s.hidden;
+    for (uint k = 0u; k < s.hidden; k += 64u) {
+        if (NSG == 8) {
+            if (tid < 128u) ds_jangt_dequant_tile_64(pl.w1, pg, s.inter, n0, k, W_tg[0], tid);
+            else            ds_jangt_dequant_tile_64(pl.w3, pu, s.inter, n0, k, W_tg[1], tid - 128u);
+        } else {
+            ds_jangt_dequant_tile_64(pl.w1, pg, s.inter, n0, k, W_tg[0], tid);
+            ds_jangt_dequant_tile_64(pl.w3, pu, s.inter, n0, k, W_tg[1], tid);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tAg = tensor<device half, dextents<int, 2>, tensor_inline>(
+            ag_base + k, dextents<int, 2>(BK, int(m_rem)), array<int, 2>{1, int(s.hidden)});
+        op.run(tAg, tW0, cG);
+        if (x_packed_u == x_packed_g) {
+            op.run(tAg, tW1, cU);
+        } else {
+            auto tAu = tensor<device half, dextents<int, 2>, tensor_inline>(
+                au_base + k, dextents<int, 2>(BK, int(m_rem)), array<int, 2>{1, int(s.hidden)});
+            op.run(tAu, tW1, cU);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device const float *sc_g = reinterpret_cast<device const float *>(b1 + pg.off_scale);
+    device const float *sc_u = reinterpret_cast<device const float *>(b3 + pu.off_scale);
+    device const half *wo_g = (nog > 0u) ? reinterpret_cast<device const half *>(b1 + pg.off_wout) : nullptr;
+    device const half *wo_u = (nou > 0u) ? reinterpret_cast<device const half *>(b3 + pu.off_wout) : nullptr;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+        if (cG.is_valid_element(i)) {
+            auto idx = cG.get_multidimensional_index(i);
+            uint r = uint(idx[1]);
+            uint col = n0 + uint(idx[0]);
+            if (r < m_rem && col < s.inter) {
+                float gv = cG[i] * sc_g[col];
+                float uv = cU[i] * sc_u[col];
+                if (nog > 0u || nou > 0u) {
+                    uint tok = row_toks[tile.row_start + r];
+                    device const float *xr = full_xnorm + ulong(tok) * s.hidden;
+                    for (uint j = 0u; j < nog; ++j) {
+                        int c = tg_oc_g[j];
+                        if (c >= 0) gv = fma(xr[uint(c)], float(wo_g[ulong(col) * nog + j]), gv);
+                    }
+                    for (uint j = 0u; j < nou; ++j) {
+                        int c = tg_oc_u[j];
+                        if (c >= 0) uv = fma(xr[uint(c)], float(wo_u[ulong(col) * nou + j]), uv);
+                    }
+                }
+                float v = ds_clamped_swiglu_val(gv, uv, s.swiglu_limit);
+                h_packed[ulong(tile.row_start + r) * s.inter + col] = half(clamp(v, -65504.0f, 65504.0f));
+            }
+        }
+    }
+}
+
+kernel void ds_prefill_jangt_w13_nax_128(constant DsPrefillMoeShape &s [[buffer(0)]],
+                                         constant DsJangProjParam &pg [[buffer(1)]],
+                                         constant DsJangProjParam &pu [[buffer(2)]],
+                                         device const DsExpertPlane3 *planes [[buffer(3)]],
+                                         device const DsPrefillTile *tiles [[buffer(4)]],
+                                         device const uint *row_toks [[buffer(5)]],
+                                         device const float *full_xnorm [[buffer(6)]],
+                                         device half *x_packed_g [[buffer(7)]],
+                                         device half *x_packed_u [[buffer(8)]],
+                                         device half *h_packed [[buffer(9)]],
+                                         uint tile_id [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    threadgroup int tg_oc_g[8], tg_oc_u[8];
+    ds_prefill_jangt_w13_nax_impl<128, 8>(s, pg, pu, planes, tiles, row_toks, full_xnorm, x_packed_g, x_packed_u, h_packed, W_tg, tg_oc_g, tg_oc_u, tile_id, tid);
+}
+
+kernel void ds_prefill_jangt_w13_nax_64(constant DsPrefillMoeShape &s [[buffer(0)]],
+                                        constant DsJangProjParam &pg [[buffer(1)]],
+                                        constant DsJangProjParam &pu [[buffer(2)]],
+                                        device const DsExpertPlane3 *planes [[buffer(3)]],
+                                        device const DsPrefillTile *tiles [[buffer(4)]],
+                                        device const uint *row_toks [[buffer(5)]],
+                                        device const float *full_xnorm [[buffer(6)]],
+                                        device half *x_packed_g [[buffer(7)]],
+                                        device half *x_packed_u [[buffer(8)]],
+                                        device half *h_packed [[buffer(9)]],
+                                        uint tile_id [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    threadgroup int tg_oc_g[8], tg_oc_u[8];
+    ds_prefill_jangt_w13_nax_impl<64, 4>(s, pg, pu, planes, tiles, row_toks, full_xnorm, x_packed_g, x_packed_u, h_packed, W_tg, tg_oc_g, tg_oc_u, tile_id, tid);
+}
+
+kernel void ds_prefill_jangt_w13_nax_16(constant DsPrefillMoeShape &s [[buffer(0)]],
+                                        constant DsJangProjParam &pg [[buffer(1)]],
+                                        constant DsJangProjParam &pu [[buffer(2)]],
+                                        device const DsExpertPlane3 *planes [[buffer(3)]],
+                                        device const DsPrefillTile *tiles [[buffer(4)]],
+                                        device const uint *row_toks [[buffer(5)]],
+                                        device const float *full_xnorm [[buffer(6)]],
+                                        device half *x_packed_g [[buffer(7)]],
+                                        device half *x_packed_u [[buffer(8)]],
+                                        device half *h_packed [[buffer(9)]],
+                                        uint tile_id [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    threadgroup int tg_oc_g[8], tg_oc_u[8];
+    ds_prefill_jangt_w13_nax_impl<16, 4>(s, pg, pu, planes, tiles, row_toks, full_xnorm, x_packed_g, x_packed_u, h_packed, W_tg, tg_oc_g, tg_oc_u, tile_id, tid);
+}
+
+template <int BM, int NSG>
+inline void ds_prefill_jangt_w2_nax_impl(constant DsPrefillMoeShape &s,
+                                         constant DsJangProjParam &pd,
+                                         device const DsExpertPlane3 *planes,
+                                         device const DsPrefillTile *tiles,
+                                         device half *h_packed,
+                                         device const float *mb_hout,
+                                         device float *y_packed,
+                                         threadgroup half (*W_tg)[64 * 64],
+                                         threadgroup int *tg_oc_d,
+                                         uint tile_id, uint tid) {
+    if (tile_id >= s.n_tiles) return;
+    DsPrefillTile tile = tiles[tile_id];
+    uint m_rem = tile.m_count;
+    uint n0 = tile.n_start;
+    uint n_rem = min(64u, s.hidden - n0);
+    if (m_rem == 0u || n_rem == 0u) return;
+    DsExpertPlane3 pl = planes[tile.exp_idx];
+    if (pl.w2 == nullptr) return;
+
+    device const uchar *b2 = reinterpret_cast<device const uchar *>(pl.w2);
+    uint nod = min(pd.n_out_eff, 8u);
+    if (tid < nod) tg_oc_d[tid] = reinterpret_cast<device const int *>(b2 + pd.off_ocol)[tid];
+
+    constexpr int BN = 64, BK = 64;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto tA_proto = tensor<device half, dextents<int, 2>, tensor_inline>(
+        h_packed, dextents<int, 2>(BK, int(m_rem)), array<int, 2>{1, int(s.inter)});
+    auto tW0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[0], dextents<int, 2>(BK, BN));
+    auto tW1 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(W_tg[1], dextents<int, 2>(BK, BN));
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA_proto), decltype(tW0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    if (NSG == 8) ds_jangt_dequant_tile_64_256(pl.w2, pd, s.hidden, n0, 0u, W_tg[0], tid);
+    else          ds_jangt_dequant_tile_64(pl.w2, pd, s.hidden, n0, 0u, W_tg[0], tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device half *a_base = h_packed + ulong(tile.row_start) * s.inter;
+    int buf = 0;
+    for (uint k = 0u; k < s.inter; k += 64u) {
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            a_base + k, dextents<int, 2>(BK, int(m_rem)), array<int, 2>{1, int(s.inter)});
+        if (buf == 0) op.run(tA, tW0, cT);
+        else          op.run(tA, tW1, cT);
+        uint nk = k + 64u;
+        if (nk < s.inter) {
+            if (NSG == 8) ds_jangt_dequant_tile_64_256(pl.w2, pd, s.hidden, n0, nk, W_tg[buf ^ 1], tid);
+            else          ds_jangt_dequant_tile_64(pl.w2, pd, s.hidden, n0, nk, W_tg[buf ^ 1], tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf ^= 1;
+        }
+    }
+
+    device const float *sc_d = reinterpret_cast<device const float *>(b2 + pd.off_scale);
+    device const half *wo_d = (nod > 0u) ? reinterpret_cast<device const half *>(b2 + pd.off_wout) : nullptr;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint r = uint(idx[1]);
+            uint col = n0 + uint(idx[0]);
+            if (r < m_rem && col < s.hidden) {
+                float yv = cT[i] * sc_d[col];
+                if (nod > 0u) {
+                    device const float *ho = mb_hout + ulong(tile.row_start + r) * 8ul;
+                    for (uint j = 0u; j < nod; ++j) {
+                        if (tg_oc_d[j] >= 0) yv = fma(ho[j], float(wo_d[ulong(col) * nod + j]), yv);
+                    }
+                }
+                y_packed[ulong(tile.row_start + r) * s.hidden + col] = yv;
+            }
+        }
+    }
+}
+
+kernel void ds_prefill_jangt_w2_nax_128(constant DsPrefillMoeShape &s [[buffer(0)]],
+                                        constant DsJangProjParam &pd [[buffer(1)]],
+                                        device const DsExpertPlane3 *planes [[buffer(2)]],
+                                        device const DsPrefillTile *tiles [[buffer(3)]],
+                                        device half *h_packed [[buffer(4)]],
+                                        device const float *mb_hout [[buffer(5)]],
+                                        device float *y_packed [[buffer(6)]],
+                                        uint tile_id [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    threadgroup int tg_oc_d[8];
+    ds_prefill_jangt_w2_nax_impl<128, 8>(s, pd, planes, tiles, h_packed, mb_hout, y_packed, W_tg, tg_oc_d, tile_id, tid);
+}
+
+kernel void ds_prefill_jangt_w2_nax_64(constant DsPrefillMoeShape &s [[buffer(0)]],
+                                       constant DsJangProjParam &pd [[buffer(1)]],
+                                       device const DsExpertPlane3 *planes [[buffer(2)]],
+                                       device const DsPrefillTile *tiles [[buffer(3)]],
+                                       device half *h_packed [[buffer(4)]],
+                                       device const float *mb_hout [[buffer(5)]],
+                                       device float *y_packed [[buffer(6)]],
+                                       uint tile_id [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    threadgroup int tg_oc_d[8];
+    ds_prefill_jangt_w2_nax_impl<64, 4>(s, pd, planes, tiles, h_packed, mb_hout, y_packed, W_tg, tg_oc_d, tile_id, tid);
+}
+
+kernel void ds_prefill_jangt_w2_nax_16(constant DsPrefillMoeShape &s [[buffer(0)]],
+                                       constant DsJangProjParam &pd [[buffer(1)]],
+                                       device const DsExpertPlane3 *planes [[buffer(2)]],
+                                       device const DsPrefillTile *tiles [[buffer(3)]],
+                                       device half *h_packed [[buffer(4)]],
+                                       device const float *mb_hout [[buffer(5)]],
+                                       device float *y_packed [[buffer(6)]],
+                                       uint tile_id [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    threadgroup int tg_oc_d[8];
+    ds_prefill_jangt_w2_nax_impl<16, 4>(s, pd, planes, tiles, h_packed, mb_hout, y_packed, W_tg, tg_oc_d, tile_id, tid);
+}
+#endif // __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+
+// Metal 3.2 SIMT Fallbacks for Single-Pass JANGT Prefill (exact FP32!)
+// Grid: (ceil(inter / 4), n_tiles, 1), TG: (128, 1, 1), each tile holds 1..8 rows.
+kernel void ds_prefill_jangt_w13_simt(constant DsPrefillSimtShape &s [[buffer(0)]],
+                                      constant DsJangProjParam &pg [[buffer(1)]],
+                                      constant DsJangProjParam &pu [[buffer(2)]],
+                                      device const DsExpertPlane3 *planes [[buffer(3)]],
+                                      device const DsPrefillSimtTile *tiles [[buffer(4)]],
+                                      device const uint *row_toks [[buffer(5)]],
+                                      device const float *full_xnorm [[buffer(6)]],
+                                      device const float *x_packed_g [[buffer(7)]],
+                                      device const float2 *x_sum_g [[buffer(8)]],
+                                      device const float *x_packed_u [[buffer(9)]],
+                                      device const float2 *x_sum_u [[buffer(10)]],
+                                      device float *h_packed_f32 [[buffer(11)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint tid_idx = group.y;
+    if (tid_idx >= s.n_tiles) return;
+    uint row = group.x * 4u + sg;
+    if (row >= s.inter) return;
+    DsPrefillSimtTile t = tiles[tid_idx];
+    DsExpertPlane3 pl = planes[t.exp_idx];
+    if (pl.w1 == nullptr || pl.w3 == nullptr || t.m_count == 0u) return;
+    uint n = min(t.m_count, 8u);
+    device const uint *wg = pl.w1 + ulong(row) * pg.w_words;
+    device const uint *wu = pl.w3 + ulong(row) * pu.w_words;
+    auto xg4 = reinterpret_cast<device const float4 *>(x_packed_g);
+    auto xu4 = reinterpret_cast<device const float4 *>(x_packed_u);
+    bool same_x = (x_packed_g == x_packed_u);
+    uint cols4 = s.hidden >> 2;
+    uint n_tiles = s.hidden >> 8;
+
+    float ag_e[8] = {}, ag_o[8] = {}, au_e[8] = {}, au_o[8] = {};
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        uint m = (ti << 5) + lane;
+        uint xb = m << 1;
+        uint s0, s1, s2, s3;
+        ds_jangt_extract_4(wg, m, pg, s0, s1, s2, s3);
+        float2 g0 = ds_jangt_decode_raw(s0, pg.mult);
+        float2 g1 = ds_jangt_decode_raw(s1, pg.mult);
+        float2 g2 = ds_jangt_decode_raw(s2, pg.mult);
+        float2 g3 = ds_jangt_decode_raw(s3, pg.mult);
+        ds_jangt_extract_4(wu, m, pu, s0, s1, s2, s3);
+        float2 u0 = ds_jangt_decode_raw(s0, pu.mult);
+        float2 u1 = ds_jangt_decode_raw(s1, pu.mult);
+        float2 u2 = ds_jangt_decode_raw(s2, pu.mult);
+        float2 u3 = ds_jangt_decode_raw(s3, pu.mult);
+        for (uint i = 0u; i < n; ++i) {
+            ulong base4 = ulong(t.row_start + i) * cols4 + xb;
+            float4 gx0 = xg4[base4], gx1 = xg4[base4 + 1u];
+            ag_e[i] = fma(g0.x, gx0.x, fma(g1.x, gx0.z, fma(g2.x, gx1.x, fma(g3.x, gx1.z, ag_e[i]))));
+            ag_o[i] = fma(g0.y, gx0.y, fma(g1.y, gx0.w, fma(g2.y, gx1.y, fma(g3.y, gx1.w, ag_o[i]))));
+            float4 ux0 = same_x ? gx0 : xu4[base4];
+            float4 ux1 = same_x ? gx1 : xu4[base4 + 1u];
+            au_e[i] = fma(u0.x, ux0.x, fma(u1.x, ux0.z, fma(u2.x, ux1.x, fma(u3.x, ux1.z, au_e[i]))));
+            au_o[i] = fma(u0.y, ux0.y, fma(u1.y, ux0.w, fma(u2.y, ux1.y, fma(u3.y, ux1.w, au_o[i]))));
+        }
+    }
+    device const uchar *b1 = reinterpret_cast<device const uchar *>(pl.w1);
+    device const uchar *b3 = reinterpret_cast<device const uchar *>(pl.w3);
+    float sc_g = reinterpret_cast<device const float *>(b1 + pg.off_scale)[row];
+    float sc_u = reinterpret_cast<device const float *>(b3 + pu.off_scale)[row];
+    for (uint i = 0u; i < n; ++i) {
+        float ge = simd_sum(ag_e[i]), go = simd_sum(ag_o[i]);
+        float ue = simd_sum(au_e[i]), uo = simd_sum(au_o[i]);
+        if (lane == 0u) {
+            uint ri = t.row_start + i;
+            float2 xsg = x_sum_g[ri];
+            float2 xsu = same_x ? xsg : x_sum_u[ri];
+            device const float *xr_tok = full_xnorm + ulong(row_toks[ri]) * s.hidden;
+            float gv = ((ge - pg.mu0 * xsg.x) * pg.isd0 + (go - pg.mu1 * xsg.y) * pg.isd1) * sc_g;
+            float uv = ((ue - pu.mu0 * xsu.x) * pu.isd0 + (uo - pu.mu1 * xsu.y) * pu.isd1) * sc_u;
+            gv = ds_jangt_outlier_add(b1, pg, xr_tok, row, gv);
+            uv = ds_jangt_outlier_add(b3, pu, xr_tok, row, uv);
+            h_packed_f32[ulong(ri) * s.inter + row] = ds_clamped_swiglu_val(gv, uv, s.swiglu_limit);
+        }
+    }
+}
+
+kernel void ds_prefill_jangt_w2_simt(constant DsPrefillSimtShape &s [[buffer(0)]],
+                                     constant DsJangProjParam &pd [[buffer(1)]],
+                                     device const DsExpertPlane3 *planes [[buffer(2)]],
+                                     device const DsPrefillSimtTile *tiles [[buffer(3)]],
+                                     device const float *h_packed_f32 [[buffer(4)]],
+                                     device const float *mb_hout [[buffer(5)]],
+                                     device const float2 *mb_hsum [[buffer(6)]],
+                                     device float *y_packed [[buffer(7)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint tid_idx = group.y;
+    if (tid_idx >= s.n_tiles) return;
+    uint row = group.x * 4u + sg;
+    if (row >= s.hidden) return;
+    DsPrefillSimtTile t = tiles[tid_idx];
+    DsExpertPlane3 pl = planes[t.exp_idx];
+    if (pl.w2 == nullptr || t.m_count == 0u) return;
+    uint n = min(t.m_count, 8u);
+    device const uint *wr = pl.w2 + ulong(row) * pd.w_words;
+    auto h4 = reinterpret_cast<device const float4 *>(h_packed_f32);
+    uint cols4 = s.inter >> 2;
+    uint n_tiles = s.inter >> 8;
+
+    float ae[8] = {}, ao[8] = {};
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        uint m = (ti << 5) + lane;
+        uint xb = m << 1;
+        uint s0, s1, s2, s3;
+        ds_jangt_extract_4(wr, m, pd, s0, s1, s2, s3);
+        float2 d0 = ds_jangt_decode_raw(s0, pd.mult);
+        float2 d1 = ds_jangt_decode_raw(s1, pd.mult);
+        float2 d2 = ds_jangt_decode_raw(s2, pd.mult);
+        float2 d3 = ds_jangt_decode_raw(s3, pd.mult);
+        for (uint i = 0u; i < n; ++i) {
+            ulong base4 = ulong(t.row_start + i) * cols4 + xb;
+            float4 x0 = h4[base4], x1 = h4[base4 + 1u];
+            ae[i] = fma(d0.x, x0.x, fma(d1.x, x0.z, fma(d2.x, x1.x, fma(d3.x, x1.z, ae[i]))));
+            ao[i] = fma(d0.y, x0.y, fma(d1.y, x0.w, fma(d2.y, x1.y, fma(d3.y, x1.w, ao[i]))));
+        }
+    }
+    device const uchar *b2 = reinterpret_cast<device const uchar *>(pl.w2);
+    float sc = reinterpret_cast<device const float *>(b2 + pd.off_scale)[row];
+    device const int *oc = (pd.n_out_eff > 0u) ? reinterpret_cast<device const int *>(b2 + pd.off_ocol) : nullptr;
+    device const half *wo = (pd.n_out_eff > 0u) ? (reinterpret_cast<device const half *>(b2 + pd.off_wout) + ulong(row) * pd.n_out_eff) : nullptr;
+    for (uint i = 0u; i < n; ++i) {
+        float ev = simd_sum(ae[i]), ov = simd_sum(ao[i]);
+        if (lane == 0u) {
+            uint ri = t.row_start + i;
+            float2 hs = mb_hsum[ri];
+            float yv = ((ev - pd.mu0 * hs.x) * pd.isd0 + (ov - pd.mu1 * hs.y) * pd.isd1) * sc;
+            if (pd.n_out_eff > 0u) {
+                device const float *ho = mb_hout + ulong(ri) * 8ul;
+                for (uint j = 0u; j < pd.n_out_eff; ++j) {
+                    if (oc[j] >= 0) yv = fma(ho[j], float(wo[j]), yv);
+                }
+            }
+            y_packed[ulong(ri) * s.hidden + row] = yv;
+        }
+    }
+}

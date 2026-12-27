@@ -719,16 +719,15 @@ fn engram_primes_and_numpy_pcg64_exact() {
         "PCG64 mismatch: got {r0:.17}"
     );
 
-    // 3. Odd positive multipliers within safe int64 product bound
+    // 3. Odd positive multipliers within safe int64 product bound (exact match to real `engram_aux.safetensors`!)
     let mults = compute_hash_multipliers(&[1, 14], 4, 99_092);
-    assert_eq!(mults.len(), 2);
-    for row in &mults {
-        assert_eq!(row.len(), 4);
-        for &m in row {
-            assert_eq!(m & 1, 1, "multiplier must be odd");
-            assert!(m < (i64::MAX as u64) / 99_092);
-        }
-    }
+    assert_eq!(
+        mults,
+        vec![
+            vec![76632096046245u64, 4839876093313, 35959672319349, 73987337458391],
+            vec![67716810739261u64, 51510806800915, 30921347202721, 82619226485591],
+        ]
+    );
 
     // 4. If real checkpoint tokenizer.json is present on disk, verify exact 99092 compressed vocab!
     let real_tok = PathBuf::from(
@@ -1425,6 +1424,949 @@ fn deepseek_v41_single_pass_nax_u3_prefill_and_prime_parity() {
         sp_seq, ord_seq,
         "V4.1 post-single-pass-prefill MTP decode must match ordinary greedy bit-for-bit"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_scheduler_mtp_survives_evictions_and_uses_full_cap() {
+    use inferrax::scheduler::{Scheduler, SchedulerOptions};
+
+    let dir = fresh_dir("v41_sched_mtp_evict");
+    build_synthetic_v41_shaped(&dir, true, 256, 256);
+    // Avoid random synthetic drafts colliding with `eos_token_id = 1` (vocab = 64)
+    // so Scheduler's `take_while(!stop_ids)` never truncates a full-cap proposal.
+    let mut cfg_val: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    cfg_val["eos_token_id"] = json!(99999);
+    fs::write(dir.join("config.json"), serde_json::to_string(&cfg_val).unwrap()).unwrap();
+
+    // Reference ordinary greedy decode (14 output tokens).
+    let prompt: Vec<u32> = vec![4, 11, 19, 27, 35, 42, 7, 15];
+    let max_new = 14usize;
+    let lookahead = 4usize;
+
+    let mut c_ref = unsafe { Checkpoint::open(&dir) }.expect("open v41 ref");
+    c_ref.set_kv_cache(KvCacheMode::Fp16);
+    let mut ref_dec = c_ref.decoder_with_max_model_len(Some(128)).expect("ref dec");
+    let mut expected = Vec::with_capacity(max_new);
+    let mut tok = ref_dec.greedy(&prompt).expect("ref prefill");
+    expected.push(tok);
+    for _ in 1..max_new {
+        tok = ref_dec.greedy(&[tok]).expect("ref step");
+        expected.push(tok);
+    }
+
+    let mut c = unsafe { Checkpoint::open(&dir) }.expect("open v41 sched");
+    c.set_kv_cache(KvCacheMode::Fp16);
+    c.set_expert_cache_bytes(64 << 20).expect("set 64 MiB slabbed expert cache");
+
+    let mut sched = Scheduler::with_options(
+        &c,
+        None,
+        SchedulerOptions {
+            max_sequences: 1,
+            token_budget: 256,
+            lookahead,
+            max_model_len: Some(128),
+            prefix_cache_entries: 0,
+        },
+    )
+    .expect("scheduler");
+    sched.submit("ds-mtp", prompt, max_new).expect("submit");
+
+    let mut got = Vec::new();
+    let mut prev_verified = 0usize;
+    let mut verify_ticks = 0usize;
+    let mut tick_idx = 0usize;
+
+    while !sched.is_empty() {
+        let emitted_before = got.len();
+        let events = sched.tick().expect("tick");
+        for ev in events {
+            assert!(ev.error.is_none(), "scheduler err: {:?}", ev.error);
+            if let Some(t) = ev.token {
+                got.push(t);
+            }
+        }
+        let verified_now = sched.draft_stats().verified;
+        let verified_delta = verified_now - prev_verified;
+        if tick_idx > 0 {
+            // Prior tick emitted up to `emitted_before` tokens; if more than 1 token
+            // remained to generate, the scheduler MUST have drafted full `cap` without
+            // eviction backoff or EWMA clamping (even after EWMA drops < 0.40!).
+            let want_drafts = lookahead.min(max_new.saturating_sub(emitted_before + 1));
+            assert_eq!(
+                verified_delta, want_drafts,
+                "tick {tick_idx}: DeepSeek-V4.1 MTP must keep drafting full cap ({want_drafts}) without EWMA clamp (got {verified_delta}, emitted_before={emitted_before})"
+            );
+            if want_drafts > 0 {
+                verify_ticks += 1;
+            }
+        }
+        prev_verified = verified_now;
+        tick_idx += 1;
+    }
+
+    assert_eq!(got, expected, "Scheduler DeepSeek-V4.1 MTP must match greedy bit-for-bit");
+    assert!(
+        verify_ticks >= 6,
+        "test must run enough verify ticks to drive EWMA below 0.40 without clamping (got {verify_ticks})"
+    );
+
+    // Also verify `recommended_cache_budgets` reflects `set_target_quant(Some(MxFp8))`.
+    let mut c_bud = unsafe { Checkpoint::open(&dir) }.expect("open v41 budget");
+    let (_, rec_native) = inferrax::server::recommended_cache_budgets(&c_bud);
+    c_bud.set_target_quant(Some(QuantFormat::MxFp8));
+    let (_, rec_mxfp8) = inferrax::server::recommended_cache_budgets(&c_bud);
+    if inferrax::server::total_memory_bytes() >= (48 << 30) {
+        assert!(
+            rec_mxfp8 >= rec_native,
+            "setting target_quant=MxFp8 before recommended_cache_budgets must preserve/increase expert budget ({rec_mxfp8} < {rec_native})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_affine6_g64_embed_and_head_oracle_parity() {
+    // Verify 6-bit affine g64 BF16 `embed` and `head` (`ds_affine6_g64_proj` fast path for
+    // M=1 decode, M=6 prefill, and MTP drafting) match exact CPU oracle bit-for-bit!
+    let dir = fresh_dir("v41_affine6");
+    build_synthetic_v41_shaped(&dir, true, 256, 128);
+
+    // Rewrite `language_model.embed` and `language_model.head` to 6-bit affine g64 BF16!
+    let mut rng = DetRng::new(0xA664_BEEF);
+    let raw_st = fs::read(dir.join("model.safetensors")).unwrap();
+    let st = safetensors::SafeTensors::deserialize(&raw_st).unwrap();
+    let mut entries: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    for (name, view) in st.tensors() {
+        if name == "language_model.embed.weight" || name == "language_model.head.weight" {
+            continue;
+        }
+        entries.insert(name, (view.dtype(), view.shape().to_vec(), view.data().to_vec()));
+    }
+    let vocab = 64usize;
+    let dim = 256usize;
+    for (base, scale) in [("language_model.embed", 0.25f32), ("language_model.head", 0.15f32)] {
+        let vals = rng.vec(vocab * dim, scale);
+        let (w, s, b) = quantize_affine_plane(vocab, dim, 6, 64, &vals);
+        entries.insert(format!("{base}.weight"), (Dtype::U32, vec![vocab, (dim * 6) / 32], w));
+        entries.insert(format!("{base}.scales"), (Dtype::BF16, vec![vocab, dim / 64], s));
+        entries.insert(format!("{base}.biases"), (Dtype::BF16, vec![vocab, dim / 64], b));
+    }
+    let views: Vec<(&str, TensorView<'_>)> = entries
+        .iter()
+        .map(|(k, (dt, sh, d))| (k.as_str(), TensorView::new(*dt, sh.clone(), d).unwrap()))
+        .collect();
+    fs::write(dir.join("model.safetensors"), safetensors::serialize(views, None).unwrap()).unwrap();
+
+    let mut cfg_val: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let qmods = cfg_val["omlx_deepseek_v41"]["quantized_modules"]
+        .as_object_mut()
+        .unwrap();
+    qmods.insert("language_model.embed".into(), json!({"bits": 6, "group_size": 64, "mode": "affine"}));
+    qmods.insert("language_model.head".into(), json!({"bits": 6, "group_size": 64, "mode": "affine"}));
+    fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg_val).unwrap()).unwrap();
+
+    let tokens: Vec<u32> = vec![3, 14, 27, 9, 41, 55];
+    let c_ref = unsafe { Checkpoint::open(&dir) }.expect("open a6 ref");
+    let cpu_logits = oracle::forward_v41_cpu(&c_ref, &tokens).expect("cpu oracle a6");
+    let cpu_tok = greedy_token(&cpu_logits).unwrap();
+
+    let mut c = unsafe { Checkpoint::open(&dir) }.expect("open a6 gpu");
+    c.set_shared_cache_bytes(256 << 20);
+    c.set_kv_cache(KvCacheMode::Fp32);
+
+    let mut dec_pre = c.decoder_with_max_model_len(Some(128)).expect("dec pre a6");
+    dec_pre.enable_mtp().expect("enable mtp a6");
+    let pre_logits = dec_pre.prefill(&tokens).expect("prefill a6");
+
+    let mut dec_step = c.decoder_with_max_model_len(Some(128)).expect("dec step a6");
+    let mut step_logits = Vec::new();
+    for &t in &tokens {
+        step_logits = dec_step.step(t).expect("step a6");
+    }
+
+    let pre_err = pre_logits.iter().zip(&cpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let step_err = step_logits.iter().zip(&cpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(pre_err < 5e-3, "6-bit affine prefill vs CPU oracle: max_err={pre_err}");
+    assert!(step_err < 5e-3, "6-bit affine step vs CPU oracle: max_err={step_err}");
+    assert_eq!(greedy_token(&pre_logits).unwrap(), cpu_tok);
+    assert_eq!(greedy_token(&step_logits).unwrap(), cpu_tok);
+
+    // Also test batched M=5 MTP drafting through 6-bit affine lm_head!
+    let drafts = dec_pre.propose_mtp(cpu_tok, 4).expect("propose mtp a6");
+    assert!(!drafts.is_empty());
+    let verified = dec_pre.verify_greedy(cpu_tok, &drafts).expect("verify a6");
+    assert!(!verified.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn jangt_words_for_test(kin: usize, kbits_x4: u32) -> usize {
+    let pat: [usize; 4] = match kbits_x4 {
+        4 => [2, 2, 2, 2],
+        6 => [4, 2, 4, 2],
+        8 => [4, 4, 4, 4],
+        10 => [6, 4, 6, 4],
+        12 => [6, 6, 6, 6],
+        _ => panic!("unsupported kbits_x4"),
+    };
+    let steps = kin / 2;
+    let mut off = 0usize;
+    for t in 1..steps {
+        off += pat[t & 3];
+    }
+    (off + 12).div_ceil(32) + 1
+}
+
+fn add_jangt_experts_3d(
+    tb: &mut TensorBuilder,
+    quant_map: &mut serde_json::Map<String, Value>,
+    outlier_map: &mut serde_json::Map<String, Value>,
+    base: &str,
+    n_exp: usize,
+    rows: usize,
+    cols: usize,
+    kbits_x4: u32,
+    n_out_disk: usize,
+    has_valid_out: bool,
+    with_cs: bool,
+    su_override: Option<&[f32]>,
+    rng: &mut DetRng,
+    scale_mag: f32,
+) -> Vec<f32> {
+    let w_words = jangt_words_for_test(cols, kbits_x4);
+    let mut packed = Vec::with_capacity(n_exp * rows * w_words * 4);
+    for _ in 0..n_exp {
+        for _ in 0..rows {
+            for wi in 0..w_words {
+                let word = if wi + 1 == w_words { 0u32 } else { (rng.next_u64() & 0xffff_ffff) as u32 };
+                packed.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    let mut scales = Vec::with_capacity(n_exp * rows * 4);
+    for _ in 0..(n_exp * rows) {
+        let s = (0.5 + rng.f32_range(0.4).abs()) * scale_mag;
+        scales.extend_from_slice(&s.to_le_bytes());
+    }
+    let su: Vec<f32> = match su_override {
+        Some(v) => v.to_vec(),
+        None => (0..cols).map(|_| if (rng.next_u64() & 1) == 0 { 1.0f32 } else { -1.0f32 }).collect(),
+    };
+    let su_bytes: Vec<u8> = su.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let n_out_store = n_out_disk.max(1);
+    let mut ocol = Vec::with_capacity(n_exp * n_out_store * 4);
+    let mut wout = Vec::with_capacity(n_exp * rows * n_out_store * 2);
+    for e in 0..n_exp {
+        let mut used = Vec::new();
+        for j in 0..n_out_store {
+            let col_idx: i32 = if has_valid_out && j < n_out_disk && !(n_out_disk == 2 && j == 1 && e % 2 == 1) {
+                let mut c = ((rng.next_u64() as usize) % cols) as i32;
+                while used.contains(&c) {
+                    c = (c + 7) % (cols as i32);
+                }
+                used.push(c);
+                c
+            } else {
+                -1
+            };
+            ocol.extend_from_slice(&col_idx.to_le_bytes());
+        }
+        for _ in 0..rows {
+            for j in 0..n_out_store {
+                let v = if has_valid_out && j < n_out_disk {
+                    rng.f32_range(scale_mag * 2.5)
+                } else {
+                    0.0f32
+                };
+                wout.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+        }
+    }
+
+    tb.entries.insert(format!("{base}.jt_packed"), (Dtype::U32, vec![n_exp, rows, w_words], packed));
+    tb.entries.insert(format!("{base}.jt_scale"), (Dtype::F32, vec![n_exp, rows], scales));
+    tb.entries.insert(format!("{base}.jt_su"), (Dtype::F32, vec![cols], su_bytes));
+    tb.entries.insert(format!("{base}.jt_ocol"), (Dtype::I32, vec![n_exp, n_out_store], ocol));
+    tb.entries.insert(format!("{base}.jt_wout"), (Dtype::F16, vec![n_exp, rows, n_out_store], wout));
+    if with_cs {
+        let cs: Vec<u8> = (0..(n_exp * cols))
+            .flat_map(|_| (0.75f32 + rng.f32_range(0.35).abs()).to_le_bytes())
+            .collect();
+        tb.entries.insert(format!("{base}.jt_cs"), (Dtype::F32, vec![n_exp, cols], cs));
+    }
+    let kbits_f = (kbits_x4 as f64) * 0.25;
+    quant_map.insert(base.to_owned(), json!({"format": "jangt", "kbits": kbits_f}));
+    outlier_map.insert(base.to_owned(), json!(if has_valid_out { n_out_disk } else { 0 }));
+    su
+}
+
+fn add_jangh_experts_3d(
+    tb: &mut TensorBuilder,
+    quant_map: &mut serde_json::Map<String, Value>,
+    base: &str,
+    n_exp: usize,
+    rows: usize,
+    cols: usize,
+    bits: usize,
+    rng: &mut DetRng,
+    scale_mag: f32,
+) {
+    assert_eq!((cols * bits) % 32, 0);
+    let w_words = (cols * bits) / 32;
+    let mut packed = Vec::with_capacity(n_exp * rows * w_words * 4);
+    for _ in 0..(n_exp * rows * w_words) {
+        packed.extend_from_slice(&((rng.next_u64() & 0xffff_ffff) as u32).to_le_bytes());
+    }
+    let mut scales = Vec::with_capacity(n_exp * rows * 2);
+    for _ in 0..(n_exp * rows) {
+        let s = (0.5 + rng.f32_range(0.4).abs()) * scale_mag;
+        scales.extend_from_slice(&half::f16::from_f32(s).to_le_bytes());
+    }
+    tb.entries.insert(format!("{base}.tq2_packed"), (Dtype::U32, vec![n_exp, rows, w_words], packed));
+    tb.entries.insert(format!("{base}.tq2_scales"), (Dtype::F16, vec![n_exp, rows], scales));
+    quant_map.insert(base.to_owned(), json!({"format": "jangh", "bits": bits}));
+}
+
+fn write_fp8_engram_sidecar(
+    dir: &PathBuf,
+    layer_id: usize,
+    rows: usize,
+    head_dim: usize,
+    vocab: usize,
+    rng: &mut DetRng,
+) {
+    let eng_dir = dir.join("engram");
+    fs::create_dir_all(&eng_dir).expect("create engram dir");
+
+    // 1. Raw safetensors with exact `"F8_E4M3"` weight + `"F8_E8M0"` singular `.scale`!
+    let w_bytes = rows * head_dim;
+    let s_bytes = rows * (head_dim / 32);
+    let mut w_data = Vec::with_capacity(w_bytes);
+    for _ in 0..w_bytes {
+        // Avoid E4M3FN NaN (0x7f, 0xff) and extreme exponents so values are clean ~[-1, 1]
+        let sign = ((rng.next_u64() & 1) as u8) << 7;
+        let exp = (3 + ((rng.next_u64() >> 1) % 5) as u8) << 3;
+        let mant = ((rng.next_u64() >> 4) & 7) as u8;
+        w_data.push(sign | exp | mant);
+    }
+    let mut s_data = Vec::with_capacity(s_bytes);
+    for _ in 0..s_bytes {
+        s_data.push(124 + ((rng.next_u64() % 4) as u8)); // 2^-3 .. 2^0
+    }
+    let hdr = json!({
+        format!("layers.{layer_id}.engram.embed.weight"): {
+            "dtype": "F8_E4M3",
+            "shape": [rows, head_dim],
+            "data_offsets": [0, w_bytes]
+        },
+        format!("layers.{layer_id}.engram.embed.scale"): {
+            "dtype": "F8_E8M0",
+            "shape": [rows, head_dim / 32],
+            "data_offsets": [w_bytes, w_bytes + s_bytes]
+        }
+    });
+    let mut h_str = hdr.to_string();
+    while h_str.len() % 8 != 0 {
+        h_str.push(' ');
+    }
+    let mut raw = Vec::with_capacity(8 + h_str.len() + w_bytes + s_bytes);
+    raw.extend_from_slice(&(h_str.len() as u64).to_le_bytes());
+    raw.extend_from_slice(h_str.as_bytes());
+    raw.extend_from_slice(&w_data);
+    raw.extend_from_slice(&s_data);
+    fs::write(eng_dir.join("model-00047-of-00048.safetensors"), raw).expect("write fp8 engram");
+
+    // 2. `engram/engram_aux.safetensors` with identity `token_map` I32 [vocab]
+    let tm_bytes: Vec<u8> = (0..vocab as i32).flat_map(|i| i.to_le_bytes()).collect();
+    let tv = TensorView::new(Dtype::I32, vec![vocab], &tm_bytes).unwrap();
+    fs::write(
+        eng_dir.join("engram_aux.safetensors"),
+        safetensors::serialize(vec![("token_map", tv)], None).unwrap(),
+    )
+    .expect("write engram_aux");
+}
+
+/// Build a full synthetic JANGHT1.4 DeepSeek-V4.1 checkpoint (root-level names, 6-bit affine embed/head,
+/// native MXFP8 attention including `wo_a`, mixed-rate JANGT 1.0..3.0 routed experts with `cs` & `ocol`,
+/// SSD FP8 Engram in `engram/`, and resident JANGT DSpark MTP in `dspark/dspark.safetensors`).
+fn build_synthetic_janght14(dir: &PathBuf, dim: usize, moe_inter: usize) {
+    let mut rng = DetRng::new(0x1A96_1400);
+    let mut tb = TensorBuilder::new();
+    let mut jang_quant = serde_json::Map::new();
+    let mut jang_out = serde_json::Map::new();
+
+    let vocab = 64usize;
+    let n_layers = 6usize;
+    let n_heads = 4usize;
+    let head_dim = 64usize;
+    let rope_dim = 16usize;
+    let idx_dim = 32usize;
+    let q_lora = 64usize;
+    let o_groups = 2usize;
+    let o_lora = 32usize;
+    let group_in = (n_heads / o_groups) * head_dim;
+    let hc_mult = 4usize;
+    let window_size = 6usize;
+    let idx_heads = 4usize;
+    let idx_topk = 4usize;
+    let cand_topk_blocks = 2usize;
+    let cand_block_size = 2usize;
+    let n_experts = 8usize;
+    let top_k = 2usize;
+
+    let engram_max_ngram = 4usize;
+    let engram_n_heads = 2usize;
+    let engram_head_dim = 32usize;
+    let engram_vocab_base = 12u64;
+    let engram_primes = engram_layer_primes(1, engram_max_ngram, engram_n_heads, engram_vocab_base);
+    let engram_rows: usize = engram_primes[0].iter().flat_map(|v| v.iter()).map(|&p| p as usize).sum();
+    let engram_in_dim = (engram_max_ngram - 1) * engram_n_heads * engram_head_dim;
+
+    // 6-bit affine g64 embed + head (NO `language_model.` prefix!)
+    tb.add_affine_2d("embed", vocab, dim, 6, 64, &rng.vec(vocab * dim, 0.25), false);
+    tb.add_bf16("norm.weight", vec![dim], &vec![1.0; dim]);
+    tb.add_affine_2d("head", vocab, dim, 6, 64, &rng.vec(vocab * dim, 0.15), false);
+    jang_quant.insert("embed".into(), json!({"bits": 6, "group_size": 64, "mode": "affine"}));
+    jang_quant.insert("head".into(), json!({"bits": 6, "group_size": 64, "mode": "affine"}));
+
+    // FP8 Engram sidecar on layer 1!
+    write_fp8_engram_sidecar(dir, 1, engram_rows, engram_head_dim, vocab, &mut rng);
+
+    let compress_ratios = [0usize, 0, 2, 2, 1, 1];
+    let kv_sources = [2usize, 4];
+    let idx_sources = [2usize, 4, 5];
+    // Exercise ALL 5 JANGT rates (1.0, 1.5, 2.0, 2.5, 3.0), dummy n_out=0, partial -1 ocol, and n_out=8!
+    let layer_rates: [(u32, usize, bool, u32, usize, bool); 6] = [
+        (4,  0, false, 6,  0, false), // L0: gu 1.0 (n_out=0), dn 1.5 (n_out=0 + cs)
+        (4,  2, true,  8,  5, true),  // L1: gu 1.0 (n_out=2 w/ -1 pad), dn 2.0 (n_out=5 + cs)
+        (6,  0, false, 10, 8, true),  // L2: gu 1.5 (n_out=0), dn 2.5 (n_out=8 + cs)
+        (8,  2, true,  12, 4, true),  // L3: gu 2.0 (n_out=2), dn 3.0 (n_out=4 + cs)
+        (6,  0, false, 6,  0, false), // L4: gu 1.5 (n_out=0), dn 1.5 (n_out=0 + cs)
+        (4,  1, true,  8,  8, true),  // L5: gu 1.0 (n_out=1), dn 2.0 (n_out=8 + cs)
+    ];
+
+    for li in 0..n_layers {
+        let lp = format!("layers.{li}");
+        let ratio = compress_ratios[li];
+        let is_kv = kv_sources.contains(&li);
+        let is_idx = idx_sources.contains(&li);
+
+        if li == 1 {
+            tb.add_mxfp8(
+                &format!("{lp}.engram.wkv"),
+                (hc_mult + 1) * dim,
+                engram_in_dim,
+                &rng.vec((hc_mult + 1) * dim * engram_in_dim, 0.12),
+            );
+            jang_quant.insert(format!("{lp}.engram.wkv"), json!({"bits": 8, "mode": "mxfp8"}));
+            tb.add_bf16(format!("{lp}.engram.q_weight"), vec![hc_mult, dim], &vec![1.0; hc_mult * dim]);
+            tb.add_bf16(format!("{lp}.engram.k_weight"), vec![hc_mult, dim], &vec![1.0; hc_mult * dim]);
+        }
+
+        let m_rows = (2 + hc_mult) * hc_mult;
+        for kind in ["attn", "ffn"] {
+            tb.add_f32(format!("{lp}.hc_{kind}_fn"), vec![m_rows, hc_mult * dim], &rng.vec(m_rows * hc_mult * dim, 0.05));
+            tb.add_f32(format!("{lp}.hc_{kind}_base"), vec![m_rows], &rng.vec(m_rows, 0.2));
+            tb.add_f32(format!("{lp}.hc_{kind}_scale"), vec![3], &[0.1, 0.1, 0.1]);
+        }
+        tb.add_bf16(format!("{lp}.attn_norm.weight"), vec![dim], &vec![1.0; dim]);
+        tb.add_bf16(format!("{lp}.ffn_norm.weight"), vec![dim], &vec![1.0; dim]);
+
+        tb.add_f32(format!("{lp}.attn.attn_sink"), vec![n_heads], &rng.vec(n_heads, 0.2));
+        tb.add_mxfp8(&format!("{lp}.attn.wq_a"), q_lora, dim, &rng.vec(q_lora * dim, 0.12));
+        tb.add_bf16(format!("{lp}.attn.q_norm.weight"), vec![q_lora], &vec![1.0; q_lora]);
+        tb.add_mxfp8(&format!("{lp}.attn.wq_b"), n_heads * head_dim, q_lora, &rng.vec(n_heads * head_dim * q_lora, 0.12));
+        tb.add_mxfp8(&format!("{lp}.attn.wkv"), head_dim, dim, &rng.vec(head_dim * dim, 0.12));
+        tb.add_bf16(format!("{lp}.attn.kv_norm.weight"), vec![head_dim], &vec![1.0; head_dim]);
+        // Native MXFP8 `wo_a` (exact match to JANGHT1.4!)
+        tb.add_mxfp8(&format!("{lp}.attn.wo_a"), o_groups * o_lora, group_in, &rng.vec(o_groups * o_lora * group_in, 0.12));
+        tb.add_mxfp8(&format!("{lp}.attn.wo_b"), dim, o_groups * o_lora, &rng.vec(dim * o_groups * o_lora, 0.12));
+        for m in ["wq_a", "wq_b", "wkv", "wo_a", "wo_b"] {
+            jang_quant.insert(format!("{lp}.attn.{m}"), json!({"bits": 8, "mode": "mxfp8"}));
+        }
+
+        if is_kv {
+            tb.add_bf16(format!("{lp}.attn.compressor.norm.weight"), vec![head_dim], &vec![1.0; head_dim]);
+            tb.add_bf16(format!("{lp}.attn.compressor.wkv.weight"), vec![head_dim, dim], &rng.vec(head_dim * dim, 0.12));
+            if ratio > 1 {
+                tb.add_bf16(format!("{lp}.attn.compressor.wgate.weight"), vec![head_dim, dim], &rng.vec(head_dim * dim, 0.15));
+            }
+        }
+        if is_idx {
+            tb.add_mxfp8(&format!("{lp}.attn.indexer.wq_b"), idx_heads * idx_dim, q_lora, &rng.vec(idx_heads * idx_dim * q_lora, 0.15));
+            jang_quant.insert(format!("{lp}.attn.indexer.wq_b"), json!({"bits": 8, "mode": "mxfp8"}));
+            tb.add_bf16(format!("{lp}.attn.indexer.weights_proj.weight"), vec![idx_heads, dim], &rng.vec(idx_heads * dim, 0.15));
+            if is_kv {
+                tb.add_bf16(format!("{lp}.attn.indexer.wk.weight"), vec![idx_dim, head_dim], &rng.vec(idx_dim * head_dim, 0.15));
+                tb.add_bf16(format!("{lp}.attn.indexer.k_norm.weight"), vec![idx_dim], &vec![1.0; idx_dim]);
+            }
+        }
+
+        tb.add_bf16(format!("{lp}.ffn.gate.weight"), vec![n_experts, dim], &rng.vec(n_experts * dim, 0.2));
+        tb.add_f32(format!("{lp}.ffn.gate.bias"), vec![n_experts], &rng.vec(n_experts, 0.05));
+        tb.add_mxfp8(&format!("{lp}.ffn.shared_experts.w1"), moe_inter, dim, &rng.vec(moe_inter * dim, 0.08));
+        tb.add_mxfp8(&format!("{lp}.ffn.shared_experts.w3"), moe_inter, dim, &rng.vec(moe_inter * dim, 0.08));
+        tb.add_mxfp8(&format!("{lp}.ffn.shared_experts.w2"), dim, moe_inter, &rng.vec(dim * moe_inter, 0.08));
+        for m in ["w1", "w2", "w3"] {
+            jang_quant.insert(format!("{lp}.ffn.shared_experts.{m}"), json!({"bits": 8, "mode": "mxfp8"}));
+        }
+
+        let (k_gu, n_og, v_og, k_dn, n_od, v_od) = layer_rates[li];
+        let su_gu = add_jangt_experts_3d(
+            &mut tb, &mut jang_quant, &mut jang_out,
+            &format!("{lp}.ffn.experts.gate_proj"), n_experts, moe_inter, dim,
+            k_gu, n_og, v_og, false, None, &mut rng, 0.06,
+        );
+        let _ = add_jangt_experts_3d(
+            &mut tb, &mut jang_quant, &mut jang_out,
+            &format!("{lp}.ffn.experts.up_proj"), n_experts, moe_inter, dim,
+            k_gu, n_og, v_og, false, Some(&su_gu), &mut rng, 0.06,
+        );
+        let _ = add_jangt_experts_3d(
+            &mut tb, &mut jang_quant, &mut jang_out,
+            &format!("{lp}.ffn.experts.down_proj"), n_experts, dim, moe_inter,
+            k_dn, n_od, v_od, true, None, &mut rng, 0.06,
+        );
+    }
+
+    // Write main `model.safetensors`!
+    let main_views: Vec<(&str, TensorView<'_>)> = tb
+        .entries
+        .iter()
+        .map(|(k, (dt, sh, d))| (k.as_str(), TensorView::new(*dt, sh.clone(), d).unwrap()))
+        .collect();
+    fs::write(dir.join("model.safetensors"), safetensors::serialize(main_views, None).unwrap()).unwrap();
+
+    // Write SEPARATE `dspark/dspark.safetensors` sidecar (exact JANGHT1.4 layout)!
+    let mut tb_mtp = TensorBuilder::new();
+    let dspark_targets = vec![4usize, 5usize];
+    let dspark_n_experts = 6usize;
+    let dspark_top_k = 2usize;
+    let dspark_markov_rank = 32usize;
+    let n_mtp = 2usize;
+    for mi in 0..n_mtp {
+        let mp = format!("mtp.{mi}");
+        if mi == 0 {
+            tb_mtp.add_mxfp8(&format!("{mp}.main_proj"), dim, dspark_targets.len() * dim, &rng.vec(dim * dspark_targets.len() * dim, 0.1));
+            jang_quant.insert(format!("{mp}.main_proj"), json!({"bits": 8, "mode": "mxfp8"}));
+            tb_mtp.add_bf16(format!("{mp}.main_norm.weight"), vec![dim], &vec![1.0; dim]);
+        }
+        if mi + 1 == n_mtp {
+            tb_mtp.add_bf16(format!("{mp}.norm.weight"), vec![dim], &vec![1.0; dim]);
+            tb_mtp.add_bf16(format!("{mp}.markov_head.embed.weight"), vec![vocab, dspark_markov_rank], &rng.vec(vocab * dspark_markov_rank, 0.2));
+            tb_mtp.add_bf16(format!("{mp}.markov_head.head.weight"), vec![vocab, dspark_markov_rank], &rng.vec(vocab * dspark_markov_rank, 0.2));
+            tb_mtp.add_f32(format!("{mp}.confidence_head.proj.weight"), vec![1, dim + dspark_markov_rank], &rng.vec(dim + dspark_markov_rank, 0.05));
+        }
+        let m_rows = (2 + hc_mult) * hc_mult;
+        for kind in ["attn", "ffn"] {
+            tb_mtp.add_f32(format!("{mp}.hc_{kind}_fn"), vec![m_rows, hc_mult * dim], &rng.vec(m_rows * hc_mult * dim, 0.05));
+            tb_mtp.add_f32(format!("{mp}.hc_{kind}_base"), vec![m_rows], &rng.vec(m_rows, 0.2));
+            tb_mtp.add_f32(format!("{mp}.hc_{kind}_scale"), vec![3], &[0.1, 0.1, 0.1]);
+        }
+        tb_mtp.add_bf16(format!("{mp}.attn_norm.weight"), vec![dim], &vec![1.0; dim]);
+        tb_mtp.add_bf16(format!("{mp}.ffn_norm.weight"), vec![dim], &vec![1.0; dim]);
+        tb_mtp.add_f32(format!("{mp}.attn.attn_sink"), vec![n_heads], &rng.vec(n_heads, 0.2));
+        tb_mtp.add_mxfp8(&format!("{mp}.attn.wq_a"), q_lora, dim, &rng.vec(q_lora * dim, 0.12));
+        tb_mtp.add_bf16(format!("{mp}.attn.q_norm.weight"), vec![q_lora], &vec![1.0; q_lora]);
+        tb_mtp.add_mxfp8(&format!("{mp}.attn.wq_b"), n_heads * head_dim, q_lora, &rng.vec(n_heads * head_dim * q_lora, 0.12));
+        tb_mtp.add_mxfp8(&format!("{mp}.attn.wkv"), head_dim, dim, &rng.vec(head_dim * dim, 0.12));
+        tb_mtp.add_bf16(format!("{mp}.attn.kv_norm.weight"), vec![head_dim], &vec![1.0; head_dim]);
+        tb_mtp.add_mxfp8(&format!("{mp}.attn.wo_a"), o_groups * o_lora, group_in, &rng.vec(o_groups * o_lora * group_in, 0.12));
+        tb_mtp.add_mxfp8(&format!("{mp}.attn.wo_b"), dim, o_groups * o_lora, &rng.vec(dim * o_groups * o_lora, 0.12));
+        for m in ["wq_a", "wq_b", "wkv", "wo_a", "wo_b"] {
+            jang_quant.insert(format!("{mp}.attn.{m}"), json!({"bits": 8, "mode": "mxfp8"}));
+        }
+        tb_mtp.add_bf16(format!("{mp}.ffn.gate.weight"), vec![dspark_n_experts, dim], &rng.vec(dspark_n_experts * dim, 0.2));
+        tb_mtp.add_f32(format!("{mp}.ffn.gate.bias"), vec![dspark_n_experts], &rng.vec(dspark_n_experts, 0.05));
+        tb_mtp.add_mxfp8(&format!("{mp}.ffn.shared_experts.w1"), moe_inter, dim, &rng.vec(moe_inter * dim, 0.08));
+        tb_mtp.add_mxfp8(&format!("{mp}.ffn.shared_experts.w3"), moe_inter, dim, &rng.vec(moe_inter * dim, 0.08));
+        tb_mtp.add_mxfp8(&format!("{mp}.ffn.shared_experts.w2"), dim, moe_inter, &rng.vec(dim * moe_inter, 0.08));
+        for m in ["w1", "w2", "w3"] {
+            jang_quant.insert(format!("{mp}.ffn.shared_experts.{m}"), json!({"bits": 8, "mode": "mxfp8"}));
+        }
+        let su_gu = add_jangt_experts_3d(
+            &mut tb_mtp, &mut jang_quant, &mut jang_out,
+            &format!("{mp}.ffn.experts.gate_proj"), dspark_n_experts, moe_inter, dim,
+            4, 0, false, false, None, &mut rng, 0.06,
+        );
+        let _ = add_jangt_experts_3d(
+            &mut tb_mtp, &mut jang_quant, &mut jang_out,
+            &format!("{mp}.ffn.experts.up_proj"), dspark_n_experts, moe_inter, dim,
+            4, 0, false, false, Some(&su_gu), &mut rng, 0.06,
+        );
+        let _ = add_jangt_experts_3d(
+            &mut tb_mtp, &mut jang_quant, &mut jang_out,
+            &format!("{mp}.ffn.experts.down_proj"), dspark_n_experts, dim, moe_inter,
+            6, 5, true, true, None, &mut rng, 0.06,
+        );
+    }
+    let dspark_dir = dir.join("dspark");
+    fs::create_dir_all(&dspark_dir).unwrap();
+    let mtp_views: Vec<(&str, TensorView<'_>)> = tb_mtp
+        .entries
+        .iter()
+        .map(|(k, (dt, sh, d))| (k.as_str(), TensorView::new(*dt, sh.clone(), d).unwrap()))
+        .collect();
+    fs::write(dspark_dir.join("dspark.safetensors"), safetensors::serialize(mtp_views, None).unwrap()).unwrap();
+
+    let config = json!({
+        "model_type": "deepseek_v41",
+        "bos_token_id": 0,
+        "eos_token_id": 99999,
+        "pad_token_id": 2,
+        "text_config": {
+            "model_type": "deepseek_v41_text",
+            "vocab_size": vocab,
+            "hidden_size": dim,
+            "moe_intermediate_size": moe_inter,
+            "num_hidden_layers": n_layers,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": 1,
+            "head_dim": head_dim,
+            "qk_rope_head_dim": rope_dim,
+            "q_lora_rank": q_lora,
+            "o_lora_rank": o_lora,
+            "o_groups": o_groups,
+            "swiglu_limit": 10.0,
+            "rms_norm_eps": 1e-20,
+            "max_position_embeddings": 1024,
+            "rope_theta": 10000,
+            "compress_rope_theta": 160000,
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": 16,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "original_max_position_embeddings": 64
+            },
+            "n_routed_experts": n_experts,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": top_k,
+            "scoring_func": "sqrtsoftplus",
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 1.5,
+            "sliding_window": window_size,
+            "compress_ratios": [0, 0, 2, 2, 1, 1, 0, 0],
+            "kv_source_layer_ids": kv_sources,
+            "index_source_layer_ids": idx_sources,
+            "index_n_heads": idx_heads,
+            "index_head_dim": idx_dim,
+            "index_topk": idx_topk,
+            "candidate_source_layer_id": 4,
+            "candidate_topk_blocks": cand_topk_blocks,
+            "candidate_block_size": cand_block_size,
+            "hc_mult": hc_mult,
+            "hc_sinkhorn_iters": 20,
+            "hc_eps": 1e-6,
+            "engram_layer_ids": [1],
+            "engram_num_embeddings": [engram_rows],
+            "engram_max_ngram_size": engram_max_ngram,
+            "engram_vocab_size": engram_vocab_base,
+            "engram_n_heads": engram_n_heads,
+            "engram_head_dim": engram_head_dim,
+            "engram_pad_token_id": 2,
+            "engram_compressed_vocab_size": vocab,
+            "num_nextn_predict_layers": n_mtp,
+            "dspark_block_size": 5,
+            "dspark_noise_token_id": 63,
+            "dspark_n_routed_experts": dspark_n_experts,
+            "dspark_num_experts_per_tok": dspark_top_k,
+            "dspark_target_layer_ids": dspark_targets,
+            "dspark_markov_rank": dspark_markov_rank
+        },
+        "quantization": Value::Object(jang_quant),
+        "jangt": {
+            "version": "v2_halfbits",
+            "L": 12,
+            "V": 2,
+            "hb": 128,
+            "outlier_columns": Value::Object(jang_out)
+        },
+        "runtime": {
+            "engram_tables": "disk",
+            "engram_dir": "engram",
+            "bundle_has_mtp": true,
+            "mtp_mode": "dspark_subdir_jangt",
+            "dspark_dir": "dspark"
+        }
+    });
+    fs::write(dir.join("config.json"), serde_json::to_string_pretty(&config).unwrap()).unwrap();
+}
+
+#[test]
+fn deepseek_v41_janght14_full_stack_decode_verify_mtp_and_prefill_parity() {
+    let dir = fresh_dir("v41_janght14_full");
+    build_synthetic_janght14(&dir, 256, 256);
+
+    let c_ref = unsafe { Checkpoint::open(&dir) }.expect("open janght ref");
+    assert!(c_ref.is_janght_deepseek_v41(), "must detect JANGHT1.4 DeepSeek-V4.1");
+    assert!(c_ref.has_deepseek_v41_mtp(), "must auto-load dspark/dspark.safetensors sidecar");
+
+    // 1. Short prompt: compare M=1 step, M=6 grouped prefill, AND slabbed overlap_hits against CPU oracle!
+    let short_tokens: Vec<u32> = vec![3, 17, 29, 8, 44, 51];
+    let cpu_logits = oracle::forward_v41_cpu(&c_ref, &short_tokens).expect("janght cpu oracle");
+    let cpu_tok = greedy_token(&cpu_logits).unwrap();
+
+    let mut c_gpu = unsafe { Checkpoint::open(&dir) }.expect("open janght gpu");
+    c_gpu.set_shared_cache_bytes(256 << 20);
+    c_gpu.set_expert_cache_bytes(64 << 20).expect("set 64 MiB slabbed expert cache");
+    c_gpu.set_kv_cache(KvCacheMode::Fp32);
+
+    let mut dec_step = c_gpu.decoder_with_max_model_len(Some(512)).expect("janght dec step");
+    let mut step_logits = Vec::new();
+    for &t in &short_tokens {
+        step_logits = dec_step.step(t).expect("janght step");
+    }
+    let mut dec_pre = c_gpu.decoder_with_max_model_len(Some(512)).expect("janght dec pre");
+    dec_pre.enable_mtp().expect("enable janght mtp");
+    let pre_logits = dec_pre.prefill(&short_tokens).expect("janght prefill");
+
+    let step_err = step_logits.iter().zip(&cpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let pre_err = pre_logits.iter().zip(&cpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(step_err < 1.5e-2, "JANGHT1.4 M=1 step vs CPU oracle max_err={step_err}");
+    assert!(pre_err < 1.5e-2, "JANGHT1.4 M=6 grouped vs CPU oracle max_err={pre_err}");
+    assert_eq!(greedy_token(&step_logits).unwrap(), cpu_tok);
+    assert_eq!(greedy_token(&pre_logits).unwrap(), cpu_tok);
+
+    // 2. Resident JANGT DSpark MTP speculation + verify + rollback must match ordinary greedy bit-for-bit!
+    let mut ref_seq = vec![cpu_tok];
+    for _ in 0..9 {
+        let nxt = dec_step.greedy(&[*ref_seq.last().unwrap()]).expect("janght ref greedy");
+        ref_seq.push(nxt);
+    }
+    let mut mtp_seq = vec![greedy_token(&pre_logits).unwrap()];
+    while mtp_seq.len() < ref_seq.len() {
+        let cur = *mtp_seq.last().unwrap();
+        let drafts = dec_pre.propose_mtp(cur, 4).expect("janght propose_mtp");
+        assert!(!drafts.is_empty());
+        let emitted = dec_pre.verify_greedy(cur, &drafts).expect("janght verify_greedy");
+        for tok in emitted {
+            if mtp_seq.len() < ref_seq.len() {
+                mtp_seq.push(tok);
+            }
+        }
+    }
+    assert_eq!(mtp_seq, ref_seq, "JANGHT1.4 DSpark MTP must match greedy bit-for-bit");
+
+    // 3. Single-pass streaming JANGT prefill (260 tokens -> exercises NAX on M4/M5 AND SIMT on Metal 3.2!)
+    let mut long_tokens = Vec::with_capacity(260);
+    for i in 0..260u32 {
+        long_tokens.push((i * 19 + 5) % 62);
+    }
+    let mut c_sp = unsafe { Checkpoint::open(&dir) }.expect("open janght sp");
+    c_sp.set_shared_cache_bytes(256 << 20);
+    c_sp.set_expert_cache_bytes(64 << 20).expect("set sp expert cache");
+    c_sp.set_kv_cache(KvCacheMode::Fp16);
+    let mut dec_sp = c_sp.decoder_with_max_model_len(Some(512)).expect("dec sp");
+    dec_sp.enable_mtp().expect("enable sp mtp");
+    let sp_logits = dec_sp.prefill(&long_tokens).expect("janght single-pass prefill");
+
+    // Compare against step-by-step / chunked ordinary prefill on the exact same 260 tokens!
+    let mut c_ord = unsafe { Checkpoint::open(&dir) }.expect("open janght ord");
+    c_ord.set_shared_cache_bytes(256 << 20);
+    c_ord.set_expert_cache_bytes(64 << 20).expect("set ord expert cache");
+    c_ord.set_kv_cache(KvCacheMode::Fp16);
+    let mut dec_ord = c_ord.decoder_with_max_model_len(Some(512)).expect("dec ord");
+    // Feed in 64-token chunks (< 256 so it bypasses single-pass and uses exact grouped FP32 JANGT!)
+    let mut ord_logits = Vec::new();
+    for chunk in long_tokens.chunks(64) {
+        ord_logits = dec_ord.prefill(chunk).expect("ord chunk prefill");
+    }
+    let sp_err = sp_logits.iter().zip(&ord_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(sp_err < 3e-2, "JANGHT1.4 single-pass prefill (NAX/SIMT) vs FP32 grouped max_err={sp_err}");
+    assert_eq!(
+        greedy_token(&sp_logits).unwrap(),
+        greedy_token(&ord_logits).unwrap(),
+        "JANGHT1.4 single-pass prefill greedy token must match grouped FP32"
+    );
+
+    // Post-single-pass decode + MTP must also match ordinary decode bit-for-bit!
+    let mut sp_tail = vec![greedy_token(&sp_logits).unwrap()];
+    let mut ord_tail = vec![greedy_token(&ord_logits).unwrap()];
+    for _ in 0..5 {
+        let nxt = dec_ord.greedy(&[*ord_tail.last().unwrap()]).expect("ord tail");
+        ord_tail.push(nxt);
+    }
+    while sp_tail.len() < ord_tail.len() {
+        let cur = *sp_tail.last().unwrap();
+        let drafts = dec_sp.propose_mtp(cur, 4).expect("sp tail mtp");
+        let emitted = dec_sp.verify_greedy(cur, &drafts).expect("sp tail verify");
+        for tok in emitted {
+            if sp_tail.len() < ord_tail.len() {
+                sp_tail.push(tok);
+            }
+        }
+    }
+    assert_eq!(sp_tail, ord_tail, "JANGHT1.4 post-single-pass MTP must match ordinary decode");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_jangh_2bit_3bit_mixed_oracle_parity() {
+    // Verify JANGH (`tq2_packed` / `tq2_scales` 2-bit Lloyd-Max + 3-bit odd-cubic + WHT-32)
+    // AND mixed `gu=JANGT, dn=JANGH` layers match CPU oracle on M=1 decode and M=6 grouped!
+    let dir = fresh_dir("v41_jangh_mixed");
+    let mut rng = DetRng::new(0x1A96_4321);
+    let mut tb = TensorBuilder::new();
+    let mut jang_quant = serde_json::Map::new();
+    let mut jang_out = serde_json::Map::new();
+
+    let vocab = 64usize;
+    let dim = 256usize;
+    let moe_inter = 256usize;
+    let n_layers = 3usize;
+    let n_heads = 4usize;
+    let head_dim = 64usize;
+    let rope_dim = 16usize;
+    let q_lora = 64usize;
+    let o_groups = 2usize;
+    let o_lora = 32usize;
+    let group_in = (n_heads / o_groups) * head_dim;
+    let hc_mult = 4usize;
+    let n_experts = 6usize;
+    let top_k = 2usize;
+
+    tb.add_bf16("embed.weight", vec![vocab, dim], &rng.vec(vocab * dim, 0.25));
+    tb.add_bf16("norm.weight", vec![dim], &vec![1.0; dim]);
+    tb.add_bf16("head.weight", vec![vocab, dim], &rng.vec(vocab * dim, 0.15));
+
+    for li in 0..n_layers {
+        let lp = format!("layers.{li}");
+        let m_rows = (2 + hc_mult) * hc_mult;
+        for kind in ["attn", "ffn"] {
+            tb.add_f32(format!("{lp}.hc_{kind}_fn"), vec![m_rows, hc_mult * dim], &rng.vec(m_rows * hc_mult * dim, 0.05));
+            tb.add_f32(format!("{lp}.hc_{kind}_base"), vec![m_rows], &rng.vec(m_rows, 0.2));
+            tb.add_f32(format!("{lp}.hc_{kind}_scale"), vec![3], &[0.1, 0.1, 0.1]);
+        }
+        tb.add_bf16(format!("{lp}.attn_norm.weight"), vec![dim], &vec![1.0; dim]);
+        tb.add_bf16(format!("{lp}.ffn_norm.weight"), vec![dim], &vec![1.0; dim]);
+        tb.add_f32(format!("{lp}.attn.attn_sink"), vec![n_heads], &rng.vec(n_heads, 0.2));
+        tb.add_mxfp8(&format!("{lp}.attn.wq_a"), q_lora, dim, &rng.vec(q_lora * dim, 0.12));
+        tb.add_bf16(format!("{lp}.attn.q_norm.weight"), vec![q_lora], &vec![1.0; q_lora]);
+        tb.add_mxfp8(&format!("{lp}.attn.wq_b"), n_heads * head_dim, q_lora, &rng.vec(n_heads * head_dim * q_lora, 0.12));
+        tb.add_mxfp8(&format!("{lp}.attn.wkv"), head_dim, dim, &rng.vec(head_dim * dim, 0.12));
+        tb.add_bf16(format!("{lp}.attn.kv_norm.weight"), vec![head_dim], &vec![1.0; head_dim]);
+        tb.add_mxfp8(&format!("{lp}.attn.wo_a"), o_groups * o_lora, group_in, &rng.vec(o_groups * o_lora * group_in, 0.12));
+        tb.add_mxfp8(&format!("{lp}.attn.wo_b"), dim, o_groups * o_lora, &rng.vec(dim * o_groups * o_lora, 0.12));
+        for m in ["wq_a", "wq_b", "wkv", "wo_a", "wo_b"] {
+            jang_quant.insert(format!("{lp}.attn.{m}"), json!({"bits": 8, "mode": "mxfp8"}));
+        }
+        tb.add_bf16(format!("{lp}.ffn.gate.weight"), vec![n_experts, dim], &rng.vec(n_experts * dim, 0.2));
+        tb.add_f32(format!("{lp}.ffn.gate.bias"), vec![n_experts], &rng.vec(n_experts, 0.05));
+        tb.add_mxfp8(&format!("{lp}.ffn.shared_experts.w1"), moe_inter, dim, &rng.vec(moe_inter * dim, 0.08));
+        tb.add_mxfp8(&format!("{lp}.ffn.shared_experts.w3"), moe_inter, dim, &rng.vec(moe_inter * dim, 0.08));
+        tb.add_mxfp8(&format!("{lp}.ffn.shared_experts.w2"), dim, moe_inter, &rng.vec(dim * moe_inter, 0.08));
+        for m in ["w1", "w2", "w3"] {
+            jang_quant.insert(format!("{lp}.ffn.shared_experts.{m}"), json!({"bits": 8, "mode": "mxfp8"}));
+        }
+
+        if li == 0 {
+            // Pure 2-bit JANGH (Lloyd-Max + WHT-32)
+            add_jangh_experts_3d(&mut tb, &mut jang_quant, &format!("{lp}.ffn.experts.gate_proj"), n_experts, moe_inter, dim, 2, &mut rng, 0.06);
+            add_jangh_experts_3d(&mut tb, &mut jang_quant, &format!("{lp}.ffn.experts.up_proj"), n_experts, moe_inter, dim, 2, &mut rng, 0.06);
+            add_jangh_experts_3d(&mut tb, &mut jang_quant, &format!("{lp}.ffn.experts.down_proj"), n_experts, dim, moe_inter, 2, &mut rng, 0.06);
+        } else if li == 1 {
+            // Pure 3-bit JANGH (odd-cubic + WHT-32)
+            add_jangh_experts_3d(&mut tb, &mut jang_quant, &format!("{lp}.ffn.experts.gate_proj"), n_experts, moe_inter, dim, 3, &mut rng, 0.06);
+            add_jangh_experts_3d(&mut tb, &mut jang_quant, &format!("{lp}.ffn.experts.up_proj"), n_experts, moe_inter, dim, 3, &mut rng, 0.06);
+            add_jangh_experts_3d(&mut tb, &mut jang_quant, &format!("{lp}.ffn.experts.down_proj"), n_experts, dim, moe_inter, 3, &mut rng, 0.06);
+        } else {
+            // Mixed layer: gu = 1.5-bit JANGT, dn = 2-bit JANGH!
+            let su = add_jangt_experts_3d(&mut tb, &mut jang_quant, &mut jang_out, &format!("{lp}.ffn.experts.gate_proj"), n_experts, moe_inter, dim, 6, 0, false, false, None, &mut rng, 0.06);
+            let _ = add_jangt_experts_3d(&mut tb, &mut jang_quant, &mut jang_out, &format!("{lp}.ffn.experts.up_proj"), n_experts, moe_inter, dim, 6, 0, false, false, Some(&su), &mut rng, 0.06);
+            add_jangh_experts_3d(&mut tb, &mut jang_quant, &format!("{lp}.ffn.experts.down_proj"), n_experts, dim, moe_inter, 2, &mut rng, 0.06);
+        }
+    }
+
+    let views: Vec<(&str, TensorView<'_>)> = tb
+        .entries
+        .iter()
+        .map(|(k, (dt, sh, d))| (k.as_str(), TensorView::new(*dt, sh.clone(), d).unwrap()))
+        .collect();
+    fs::write(dir.join("model.safetensors"), safetensors::serialize(views, None).unwrap()).unwrap();
+
+    let config = json!({
+        "model_type": "deepseek_v41",
+        "bos_token_id": 0,
+        "eos_token_id": 99999,
+        "pad_token_id": 2,
+        "text_config": {
+            "model_type": "deepseek_v41_text",
+            "vocab_size": vocab,
+            "hidden_size": dim,
+            "moe_intermediate_size": moe_inter,
+            "num_hidden_layers": n_layers,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": 1,
+            "head_dim": head_dim,
+            "qk_rope_head_dim": rope_dim,
+            "q_lora_rank": q_lora,
+            "o_lora_rank": o_lora,
+            "o_groups": o_groups,
+            "swiglu_limit": 10.0,
+            "rms_norm_eps": 1e-20,
+            "max_position_embeddings": 1024,
+            "rope_theta": 10000,
+            "compress_rope_theta": 160000,
+            "n_routed_experts": n_experts,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": top_k,
+            "scoring_func": "sqrtsoftplus",
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 1.5,
+            "sliding_window": 8,
+            "compress_ratios": [0, 0, 0],
+            "kv_source_layer_ids": [],
+            "index_source_layer_ids": [],
+            "index_n_heads": 4,
+            "index_head_dim": 32,
+            "index_topk": 4,
+            "candidate_topk_blocks": 2,
+            "candidate_block_size": 2,
+            "hc_mult": hc_mult,
+            "hc_sinkhorn_iters": 20,
+            "hc_eps": 1e-6,
+            "engram_layer_ids": [],
+            "num_nextn_predict_layers": 0
+        },
+        "quantization": Value::Object(jang_quant),
+        "jangt": {"version": "v2_halfbits", "L": 12, "V": 2, "hb": 128, "outlier_columns": Value::Object(jang_out)},
+        "jangtq": {"rotation": "hadamard32"}
+    });
+    fs::write(dir.join("config.json"), serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+    let tokens: Vec<u32> = vec![5, 19, 31, 11, 47, 2];
+    let c_ref = unsafe { Checkpoint::open(&dir) }.expect("open jangh ref");
+    let cpu_logits = oracle::forward_v41_cpu(&c_ref, &tokens).expect("jangh cpu oracle");
+    let cpu_tok = greedy_token(&cpu_logits).unwrap();
+
+    let mut c_gpu = unsafe { Checkpoint::open(&dir) }.expect("open jangh gpu");
+    c_gpu.set_shared_cache_bytes(256 << 20);
+    c_gpu.set_expert_cache_bytes(64 << 20).expect("set jangh cache");
+    c_gpu.set_kv_cache(KvCacheMode::Fp32);
+
+    let mut dec_step = c_gpu.decoder_with_max_model_len(Some(128)).expect("jangh step dec");
+    let mut step_logits = Vec::new();
+    for &t in &tokens {
+        step_logits = dec_step.step(t).expect("jangh step");
+    }
+    let mut dec_pre = c_gpu.decoder_with_max_model_len(Some(128)).expect("jangh pre dec");
+    let pre_logits = dec_pre.prefill(&tokens).expect("jangh prefill");
+
+    let step_err = step_logits.iter().zip(&cpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let pre_err = pre_logits.iter().zip(&cpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(step_err < 1.5e-2, "JANGH M=1 step vs CPU oracle max_err={step_err}");
+    assert!(pre_err < 1.5e-2, "JANGH M=6 grouped vs CPU oracle max_err={pre_err}");
+    assert_eq!(greedy_token(&step_logits).unwrap(), cpu_tok);
+    assert_eq!(greedy_token(&pre_logits).unwrap(), cpu_tok);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1 (mHC + Engram + Sliding/Compressed Sparse Attention + 3-bit MoE + DSpark/MTP)
 //! and DeepSeek-V3/V3.2/V4 (Absorbed-Latent MLA + Grouped MoE) GPU decoders for Apple Silicon.
 
-use crate::checkpoint::{Checkpoint, KvCacheMode};
+use crate::checkpoint::{Checkpoint, JangPlaneLayout, KvCacheMode};
 use crate::experts::MAX_RESIDENT_EXPERTS;
 use crate::linear::{BufferSnapshot, NativeProjection, Packed};
 use crate::metal_error;
@@ -13,7 +13,9 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::fs::FileExt;
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokenizers::{Normalizer, Tokenizer, normalizers};
@@ -21,6 +23,31 @@ use tokenizers::{Normalizer, Tokenizer, normalizers};
 // ============================================================================
 // Native Metal Bridge FFI (defined in native/deepseek.inc)
 // ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DsJangProjParam {
+    kind: u32,
+    kbits_x4: u32,
+    w_words: u32,
+    n_out_eff: u32,
+    has_cs: u32,
+    has_rot: u32,
+    off_scale: u32,
+    off_wout: u32,
+    off_ocol: u32,
+    off_cs: u32,
+    mult: u32,
+    p_sum: u32,
+    d1: u32,
+    d2: u32,
+    d3: u32,
+    xrot_by_slot: u32,
+    mu0: f32,
+    mu1: f32,
+    isd0: f32,
+    isd1: f32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -82,6 +109,8 @@ struct DsV41LayerDesc {
     sh_w1: NativeProjection,
     sh_w3: NativeProjection,
     sh_w2: NativeProjection,
+    jang: [DsJangProjParam; 3],
+    jang_su_buf: [*mut c_void; 3],
 }
 
 #[repr(C)]
@@ -373,6 +402,7 @@ unsafe extern "C" {
         max_mb_exps: u32,
         n_stage_slots: u32,
         stage_bytes_per_slot: usize,
+        jang_mode: u32,
         out_info: *mut DsPrefillInfo,
         error: *mut c_char,
         capacity: usize,
@@ -414,11 +444,13 @@ unsafe extern "C" {
         handle: *mut c_void,
         pf_ptr: *mut c_void,
         m: *const DsV41ModelDesc,
+        layer_desc: *const DsV41LayerDesc,
         slot: u32,
         stage_slot: u32,
         planes_u64: *const u64,
         n_exps: u32,
         row_toks: *const u32,
+        row_exp: *const u32,
         n_rows: u32,
         tiles_w13_128: *const DsPrefillTile,
         n_w13_128: u32,
@@ -872,6 +904,12 @@ enum EngramTableFormat {
         group: usize,
         p_dtype: Dtype,
     },
+    Fp8E4M3Ue8m0 {
+        w_off: u64,
+        w_stride: usize,
+        s_off: u64,
+        s_stride: usize,
+    },
     Dense {
         w_off: u64,
         w_stride: usize,
@@ -914,8 +952,154 @@ struct EngramTableReader {
     cache_vals: Vec<f32>,
 }
 
+/// Parse ONLY the 8-byte header length + JSON header of safetensors files inside `engram_dir`
+/// (NEVER mmap 189 GiB files or call SafeTensors::deserialize which rejects `F8_E8M0`!) to locate
+/// an FP8 E4M3 + UE8M0 Engram table `{base}.weight` + `{base}.scale`.
+fn find_fp8_engram_in_dir(
+    ckpt_dir: &Path,
+    engram_dir: &str,
+    base: &str,
+    head_dim: usize,
+) -> Result<Option<(PathBuf, usize, u64, usize, u64, usize)>, String> {
+    let mut comps = Path::new(engram_dir).components();
+    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+        return Ok(None);
+    }
+    let dir = ckpt_dir.join(engram_dir);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("read {}: {e}", dir.display()))?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                && p.file_name().and_then(|s| s.to_str()) != Some("engram_aux.safetensors")
+        })
+        .collect();
+    paths.sort();
+
+    let w_key = format!("{base}.weight");
+    let s_key_1 = format!("{base}.scale");
+    let s_key_2 = format!("{base}.scales");
+
+    for path in paths {
+        let mut f = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut len_buf = [0u8; 8];
+        if f.read_exact(&mut len_buf).is_err() {
+            continue;
+        }
+        let hdr_len = u64::from_le_bytes(len_buf);
+        if hdr_len == 0 || hdr_len > (64 << 20) {
+            continue;
+        }
+        let mut hdr_bytes = vec![0u8; hdr_len as usize];
+        if f.read_exact(&mut hdr_bytes).is_err() {
+            continue;
+        }
+        let Ok(hdr) = serde_json::from_slice::<Value>(&hdr_bytes) else {
+            continue;
+        };
+        let Some(w_obj) = hdr.get(&w_key) else {
+            continue;
+        };
+        let s_obj = hdr.get(&s_key_1).or_else(|| hdr.get(&s_key_2)).ok_or_else(|| {
+            format!("{}: found {w_key} but missing {s_key_1}/{s_key_2}", path.display())
+        })?;
+        let w_dtype = w_obj.get("dtype").and_then(Value::as_str).unwrap_or("");
+        let s_dtype = s_obj.get("dtype").and_then(Value::as_str).unwrap_or("");
+        if w_dtype != "F8_E4M3" || !matches!(s_dtype, "F8_E8M0" | "U8") {
+            return Err(format!(
+                "{}: unsupported FP8 Engram dtypes weight={w_dtype} scale={s_dtype}",
+                path.display()
+            ));
+        }
+        let w_shape = w_obj
+            .get("shape")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{}: missing {w_key} shape", path.display()))?;
+        let s_shape = s_obj
+            .get("shape")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{}: missing {s_key_1} shape", path.display()))?;
+        if w_shape.len() != 2 || s_shape.len() != 2 {
+            return Err(format!("{}: expected 2D FP8 Engram table", path.display()));
+        }
+        let rows = w_shape[0].as_u64().unwrap_or(0) as usize;
+        let w_cols = w_shape[1].as_u64().unwrap_or(0) as usize;
+        let s_rows = s_shape[0].as_u64().unwrap_or(0) as usize;
+        let s_cols = s_shape[1].as_u64().unwrap_or(0) as usize;
+        if rows == 0
+            || s_rows != rows
+            || w_cols != head_dim
+            || !head_dim.is_multiple_of(32)
+            || s_cols != head_dim / 32
+        {
+            return Err(format!(
+                "{}: invalid FP8 Engram shapes [{rows}, {w_cols}] / [{s_rows}, {s_cols}] for head_dim={head_dim}",
+                path.display()
+            ));
+        }
+        let parse_off = |obj: &Value| -> Result<(u64, u64), String> {
+            let arr = obj
+                .get("data_offsets")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| format!("{}: missing data_offsets", path.display()))?;
+            let a = arr[0].as_u64().ok_or("invalid offset")?;
+            let b = arr[1].as_u64().ok_or("invalid offset")?;
+            Ok((a, b))
+        };
+        let (wa, wb) = parse_off(w_obj)?;
+        let (sa, sb) = parse_off(s_obj)?;
+        let data_base = 8u64 + hdr_len;
+        let w_len = (wb - wa) as usize;
+        let s_len = (sb - sa) as usize;
+        if w_len != rows * w_cols || s_len != rows * s_cols {
+            return Err(format!("{}: FP8 Engram byte lengths mismatch", path.display()));
+        }
+        return Ok(Some((path, rows, data_base + wa, w_cols, data_base + sa, s_cols)));
+    }
+    Ok(None)
+}
+
 impl EngramTableReader {
     fn open(c: &Checkpoint, base: &str, head_dim: usize) -> Result<Self, String> {
+        if !c.has(&format!("{base}.weight")) {
+            let engram_dir = c
+                .config
+                .get("runtime")
+                .and_then(|r| r.get("engram_dir"))
+                .and_then(Value::as_str)
+                .unwrap_or("engram");
+            if let Some((path, rows, w_off, w_stride, s_off, s_stride)) =
+                find_fp8_engram_in_dir(c.checkpoint_dir(), engram_dir, base, head_dim)?
+            {
+                let w_file = File::open(&path)
+                    .map_err(|e| format!("open FP8 Engram {}: {e}", path.display()))?;
+                let s_file = w_file
+                    .try_clone()
+                    .map_err(|e| format!("clone FP8 Engram fd: {e}"))?;
+                configure_engram_fd(&w_file);
+                configure_engram_fd(&s_file);
+                return Ok(Self {
+                    w_file,
+                    s_file: Some(s_file),
+                    b_file: None,
+                    rows,
+                    head_dim,
+                    fmt: EngramTableFormat::Fp8E4M3Ue8m0 {
+                        w_off,
+                        w_stride,
+                        s_off,
+                        s_stride,
+                    },
+                    cache_keys: vec![u64::MAX; ENGRAM_CACHE_SLOTS],
+                    cache_vals: vec![0.0f32; ENGRAM_CACHE_SLOTS * head_dim],
+                });
+            }
+        }
         let (w_ref, w_off_sz, w_len, w_dtype, w_shape) =
             c.tensor_file_range(&format!("{base}.weight"))?;
         if w_shape.len() != 2 {
@@ -1079,6 +1263,55 @@ impl EngramTableReader {
                 }
                 Ok(())
             }
+            EngramTableFormat::Fp8E4M3Ue8m0 {
+                w_off,
+                w_stride,
+                s_off,
+                s_stride,
+            } => {
+                let mut wb = [0u8; 512];
+                let mut sb = [0u8; 64];
+                if w_stride <= wb.len() && s_stride <= sb.len() {
+                    let w_slice = &mut wb[..w_stride];
+                    let s_slice = &mut sb[..s_stride];
+                    self.w_file
+                        .read_exact_at(w_slice, w_off + (row as u64) * (w_stride as u64))
+                        .map_err(|e| format!("FP8 Engram pread w[{row}]: {e}"))?;
+                    self.s_file
+                        .as_ref()
+                        .unwrap()
+                        .read_exact_at(s_slice, s_off + (row as u64) * (s_stride as u64))
+                        .map_err(|e| format!("FP8 Engram pread s[{row}]: {e}"))?;
+                    for (g, &sb_byte) in s_slice.iter().enumerate() {
+                        let sc = crate::quant::ue8m0_to_f32(sb_byte);
+                        let chunk = &w_slice[g * 32..(g + 1) * 32];
+                        let out = &mut dst[g * 32..(g + 1) * 32];
+                        for (o, &b) in out.iter_mut().zip(chunk) {
+                            *o = crate::quant::fp8_e4m3_to_f32(b) * sc;
+                        }
+                    }
+                } else {
+                    let mut wv = vec![0u8; w_stride];
+                    let mut sv = vec![0u8; s_stride];
+                    self.w_file
+                        .read_exact_at(&mut wv, w_off + (row as u64) * (w_stride as u64))
+                        .map_err(|e| format!("FP8 Engram pread w[{row}]: {e}"))?;
+                    self.s_file
+                        .as_ref()
+                        .unwrap()
+                        .read_exact_at(&mut sv, s_off + (row as u64) * (s_stride as u64))
+                        .map_err(|e| format!("FP8 Engram pread s[{row}]: {e}"))?;
+                    for (g, &sb_byte) in sv.iter().enumerate() {
+                        let sc = crate::quant::ue8m0_to_f32(sb_byte);
+                        let chunk = &wv[g * 32..(g + 1) * 32];
+                        let out = &mut dst[g * 32..(g + 1) * 32];
+                        for (o, &b) in out.iter_mut().zip(chunk) {
+                            *o = crate::quant::fp8_e4m3_to_f32(b) * sc;
+                        }
+                    }
+                }
+                Ok(())
+            }
             EngramTableFormat::Dense {
                 w_off,
                 w_stride,
@@ -1224,10 +1457,48 @@ impl EngramRuntime {
         let head_dim = cfg.engram_head_dim;
         let n_hash_cols = (max_ng - 1) * n_heads;
 
-        // Build exact compressed token map from tokenizer.json when present;
-        // fallback to identity map ONLY for synthetic unit-test checkpoints without tokenizer.json!
+        // Fast-load precomputed `token_map` from `engram/engram_aux.safetensors` when present
+        // (saves ~150 ms startup & guarantees 100% bit-exact match with JANGHT1.4 sidecar);
+        // otherwise build exact compressed token map from tokenizer.json, or identity map for synthetic tests.
+        let engram_dir = c
+            .config
+            .get("runtime")
+            .and_then(|r| r.get("engram_dir"))
+            .and_then(Value::as_str)
+            .unwrap_or("engram");
+        let aux_path = c.checkpoint_dir().join(engram_dir).join("engram_aux.safetensors");
         let tok_path = c.checkpoint_dir().join("tokenizer.json");
-        let (token_map, compressed_vocab_size) = if tok_path.is_file() {
+        let (token_map, compressed_vocab_size) = if aux_path.is_file() {
+            let bytes = std::fs::read(&aux_path)
+                .map_err(|e| format!("read {}: {e}", aux_path.display()))?;
+            let st = safetensors::SafeTensors::deserialize(&bytes)
+                .map_err(|e| format!("parse {}: {e}", aux_path.display()))?;
+            let tm = st
+                .tensor("token_map")
+                .map_err(|e| format!("engram_aux token_map: {e}"))?;
+            let mut map: Vec<i64> = match tm.dtype() {
+                Dtype::I32 => tm
+                    .data()
+                    .chunks_exact(4)
+                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)
+                    .collect(),
+                Dtype::I64 => tm
+                    .data()
+                    .chunks_exact(8)
+                    .map(|b| i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                    .collect(),
+                other => return Err(format!("engram_aux token_map unexpected dtype {other:?}")),
+            };
+            let vlen = if cfg.engram_compressed_vocab_size > 0 {
+                cfg.engram_compressed_vocab_size
+            } else {
+                (map.iter().copied().max().unwrap_or(0) + 1).max(1) as usize
+            };
+            if map.len() < cfg.vocab_size {
+                map.resize(cfg.vocab_size, 0);
+            }
+            (map, vlen)
+        } else if tok_path.is_file() {
             let tok = Tokenizer::from_file(&tok_path)
                 .map_err(|e| format!("load tokenizer.json for Engram: {e}"))?;
             let (mut map, vlen) = build_compressed_token_map(&tok)?;
@@ -1924,15 +2195,74 @@ impl DeepSeekV3Config {
 
 struct LayerExpertBinding {
     names: [String; 3],
-    expert_kind: u32, // 0=u3, 1=mxfp4, 2=u4, 3=u8, 4=bf16
+    expert_kind: u32, // 0=u3, 1=mxfp4, 2=u4, 3=u8, 4=bf16, 5=jang (JANGT/JANGH)
     expected_bytes: [u32; 3],
     n_experts: usize,
     use_slabs: bool,
     table_buf: GpuBuf,
     table_host: Vec<[u64; 3]>,
     last_gens: [u64; 3],
-    /// Non-empty ONLY for tiny/unslabbed test checkpoints where ExpertCache slabs are disabled!
-    resident_buf: Option<GpuBuf>,
+    /// Non-empty for tiny/unslabbed test checkpoints AND shared resident JANGT DSpark MTP!
+    resident_buf: Option<std::rc::Rc<GpuBuf>>,
+    jang_layouts: Option<[JangPlaneLayout; 3]>,
+    jang_params: [DsJangProjParam; 3],
+    jang_su_bufs: [Option<GpuBuf>; 3],
+}
+
+fn build_jang_param(layout: &JangPlaneLayout, xrot_by_slot: u32) -> Result<DsJangProjParam, String> {
+    match layout {
+        JangPlaneLayout::Jangt(jt) => {
+            let (mult, pat, mu, isd) = crate::checkpoint::jangt_rate_constants(jt.kbits_x4)?;
+            let p_sum = pat[0] + pat[1] + pat[2] + pat[3];
+            let d1 = pat[1];
+            let d2 = pat[1] + pat[2];
+            let d3 = pat[1] + pat[2] + pat[3];
+            Ok(DsJangProjParam {
+                kind: 1,
+                kbits_x4: jt.kbits_x4,
+                w_words: jt.w_words as u32,
+                n_out_eff: jt.n_out_eff as u32,
+                has_cs: u32::from(jt.cs.is_some()),
+                has_rot: 1,
+                off_scale: jt.off_scale,
+                off_wout: jt.off_wout,
+                off_ocol: jt.off_ocol,
+                off_cs: jt.off_cs,
+                mult,
+                p_sum,
+                d1,
+                d2,
+                d3,
+                xrot_by_slot,
+                mu0: mu[0],
+                mu1: mu[1],
+                isd0: isd[0],
+                isd1: isd[1],
+            })
+        }
+        JangPlaneLayout::Jangh(jh) => Ok(DsJangProjParam {
+            kind: 2,
+            kbits_x4: jh.bits,
+            w_words: jh.w_words as u32,
+            n_out_eff: 0,
+            has_cs: 0,
+            has_rot: u32::from(jh.has_h32),
+            off_scale: jh.off_scales,
+            off_wout: 0,
+            off_ocol: 0,
+            off_cs: 0,
+            mult: 0,
+            p_sum: 0,
+            d1: 0,
+            d2: 0,
+            d3: 0,
+            xrot_by_slot: 0,
+            mu0: 0.0,
+            mu1: 0.0,
+            isd0: 1.0,
+            isd1: 1.0,
+        }),
+    }
 }
 
 fn detect_expert_kind(c: &Checkpoint, w1_base: &str) -> Result<(u32, [u32; 3]), String> {
@@ -1969,15 +2299,165 @@ impl LayerExpertBinding {
         names: [String; 3],
         n_experts: usize,
     ) -> Result<Self, String> {
+        Self::new_ex(c, handle, names, n_experts, 0, 0, false)
+    }
+
+    fn new_ex(
+        c: &Checkpoint,
+        handle: *mut c_void,
+        names: [String; 3],
+        n_experts: usize,
+        hidden: usize,
+        inter: usize,
+        force_resident: bool,
+    ) -> Result<Self, String> {
+        if hidden > 0 && inter > 0 {
+            if let Some(l0) = c.jang_plane_layout(&names[0], hidden)? {
+                let l1 = c
+                    .jang_plane_layout(&names[1], hidden)?
+                    .ok_or_else(|| format!("{}: missing JANG up_proj layout", names[1]))?;
+                let l2 = c
+                    .jang_plane_layout(&names[2], inter)?
+                    .ok_or_else(|| format!("{}: missing JANG down_proj layout", names[2]))?;
+                let expected_bytes = [l0.slab_bytes(), l1.slab_bytes(), l2.slab_bytes()];
+                let (gu_shared, su0_buf, su1_buf) = match (&l0, &l1) {
+                    (JangPlaneLayout::Jangt(g), JangPlaneLayout::Jangt(u)) => {
+                        let shared_ok = g.su == u.su
+                            && g.cs.is_none()
+                            && u.cs.is_none()
+                            && g.shared_ocol.is_some()
+                            && g.shared_ocol == u.shared_ocol;
+                        if shared_ok {
+                            let mut s_eff = g.su.clone();
+                            if let Some(ref ocs) = g.shared_ocol {
+                                for &col in ocs {
+                                    if col >= 0 && (col as usize) < s_eff.len() {
+                                        s_eff[col as usize] = 0.0;
+                                    }
+                                }
+                            }
+                            let b = GpuBuf::upload_f32(handle, &s_eff)?;
+                            (true, Some(b), None)
+                        } else {
+                            (
+                                false,
+                                Some(GpuBuf::upload_f32(handle, &g.su)?),
+                                Some(GpuBuf::upload_f32(handle, &u.su)?),
+                            )
+                        }
+                    }
+                    _ => (true, None, None),
+                };
+                let su2_buf = match &l2 {
+                    JangPlaneLayout::Jangt(d) => Some(GpuBuf::upload_f32(handle, &d.su)?),
+                    JangPlaneLayout::Jangh(_) => None,
+                };
+                let xrot_slot = u32::from(!gu_shared);
+                let jang_params = [
+                    build_jang_param(&l0, xrot_slot)?,
+                    build_jang_param(&l1, xrot_slot)?,
+                    build_jang_param(&l2, 0)?,
+                ];
+                let layouts = [l0, l1, l2];
+                let slabs_ok = !force_resident
+                    && c.slab_expert_cache().is_some()
+                    && expected_bytes.iter().all(|&b| b >= 16384 && b % 256 == 0)
+                    && n_experts <= MAX_RESIDENT_EXPERTS;
+
+                let mut table_host = vec![[0u64; 3]; n_experts.max(1)];
+                let mut resident_buf: Option<std::rc::Rc<GpuBuf>> = None;
+                if !slabs_ok {
+                    if force_resident {
+                        // Share read-only resident JANGT DSpark MTP buffers ONCE on `Checkpoint`
+                        // across all `Decoder`s and `prefix_cache` entries (saves 1.92 GiB/slot
+                        // and eliminates ~10s re-pack stall on every new `serve` request!).
+                        struct SharedResidentJang {
+                            buf: std::rc::Rc<GpuBuf>,
+                            table_host: Vec<[u64; 3]>,
+                        }
+                        let shared = c.get_or_init_resident_mtp(&names[0], || {
+                            let align = |n: usize| (n + 255) & !255;
+                            let p_stride: [usize; 3] = [
+                                align(layouts[0].used_bytes() as usize),
+                                align(layouts[1].used_bytes() as usize),
+                                align(layouts[2].used_bytes() as usize),
+                            ];
+                            let per_exp = p_stride[0] + p_stride[1] + p_stride[2];
+                            let mut blob = vec![0u8; n_experts * per_exp];
+                            for e in 0..n_experts {
+                                let mut cur = e * per_exp;
+                                for j in 0..3 {
+                                    c.pack_jang_expert_bytes(&layouts[j], e, &mut blob[cur..cur + p_stride[j]])?;
+                                    cur += p_stride[j];
+                                }
+                            }
+                            let buf = std::rc::Rc::new(GpuBuf::upload_bytes(handle, &blob)?);
+                            let base_addr = buf.gpu_addr();
+                            let mut th = vec![[0u64; 3]; n_experts.max(1)];
+                            for e in 0..n_experts {
+                                let off0 = (e * per_exp) as u64;
+                                let off1 = off0 + p_stride[0] as u64;
+                                let off2 = off1 + p_stride[1] as u64;
+                                th[e] = [base_addr + off0, base_addr + off1, base_addr + off2];
+                            }
+                            Ok(SharedResidentJang { buf, table_host: th })
+                        })?;
+                        table_host = shared.table_host.clone();
+                        resident_buf = Some(std::rc::Rc::clone(&shared.buf));
+                    } else {
+                        let align = |n: usize| (n + 255) & !255;
+                        let p_stride: [usize; 3] = [
+                            align(layouts[0].used_bytes() as usize),
+                            align(layouts[1].used_bytes() as usize),
+                            align(layouts[2].used_bytes() as usize),
+                        ];
+                        let per_exp = p_stride[0] + p_stride[1] + p_stride[2];
+                        let mut blob = vec![0u8; n_experts * per_exp];
+                        for e in 0..n_experts {
+                            let mut cur = e * per_exp;
+                            for j in 0..3 {
+                                c.pack_jang_expert_bytes(&layouts[j], e, &mut blob[cur..cur + p_stride[j]])?;
+                                cur += p_stride[j];
+                            }
+                        }
+                        let buf = std::rc::Rc::new(GpuBuf::upload_bytes(handle, &blob)?);
+                        let base_addr = buf.gpu_addr();
+                        for e in 0..n_experts {
+                            let off0 = (e * per_exp) as u64;
+                            let off1 = off0 + p_stride[0] as u64;
+                            let off2 = off1 + p_stride[1] as u64;
+                            table_host[e] = [base_addr + off0, base_addr + off1, base_addr + off2];
+                        }
+                        resident_buf = Some(buf);
+                    }
+                }
+                let table_buf = GpuBuf::upload_u64_triples(handle, &table_host)?;
+                return Ok(Self {
+                    names,
+                    expert_kind: 5,
+                    expected_bytes,
+                    n_experts,
+                    use_slabs: slabs_ok,
+                    table_buf,
+                    table_host,
+                    last_gens: [u64::MAX; 3],
+                    resident_buf,
+                    jang_layouts: Some(layouts),
+                    jang_params,
+                    jang_su_bufs: [su0_buf, su1_buf, su2_buf],
+                });
+            }
+        }
+
         let (expert_kind, expected_bytes) = detect_expert_kind(c, &names[0])?;
-        let slabs_ok = c.slab_expert_cache().is_some()
-            && expected_bytes.iter().all(|&b| b >= 256 && b % 256 == 0)
+        let slabs_ok = !force_resident
+            && c.slab_expert_cache().is_some()
+            && expected_bytes.iter().all(|&b| b >= 16384 && b % 256 == 0)
             && n_experts <= MAX_RESIDENT_EXPERTS;
 
         let mut table_host = vec![[0u64; 3]; n_experts.max(1)];
         let mut resident_buf = None;
         if !slabs_ok {
-            // Pack all experts contiguously into one Metal buffer (tiny synthetic test path!)
             let align = |n: usize| (n + 255) & !255;
             let p_stride: [usize; 3] = [
                 align(expected_bytes[0] as usize),
@@ -2003,7 +2483,7 @@ impl LayerExpertBinding {
                     cur += p_stride[j];
                 }
             }
-            let buf = GpuBuf::upload_bytes(handle, &blob)?;
+            let buf = std::rc::Rc::new(GpuBuf::upload_bytes(handle, &blob)?);
             let base_addr = buf.gpu_addr();
             for e in 0..n_experts {
                 let off0 = (e * per_exp) as u64;
@@ -2025,7 +2505,18 @@ impl LayerExpertBinding {
             table_host,
             last_gens: [u64::MAX; 3],
             resident_buf,
+            jang_layouts: None,
+            jang_params: [DsJangProjParam::default(); 3],
+            jang_su_bufs: [None, None, None],
         })
+    }
+
+    fn jang_su_ptrs(&self) -> [*mut c_void; 3] {
+        [
+            self.jang_su_bufs[0].as_ref().map_or(ptr::null_mut(), GpuBuf::as_ptr),
+            self.jang_su_bufs[1].as_ref().map_or(ptr::null_mut(), GpuBuf::as_ptr),
+            self.jang_su_bufs[2].as_ref().map_or(ptr::null_mut(), GpuBuf::as_ptr),
+        ]
     }
 
     /// Sync GPU `table_buf` from `ExpertCache::ready_addrs` ONLY when key generation changed!
@@ -2092,7 +2583,21 @@ impl LayerExpertBinding {
         if !self.use_slabs || unique_ids.is_empty() {
             return Ok(());
         }
-        if self.expert_kind == 1 {
+        if self.expert_kind == 5 {
+            let layouts = self
+                .jang_layouts
+                .as_ref()
+                .ok_or_else(|| format!("missing JANG layouts for {}", self.names[0]))?;
+            c.ensure_jang_experts_resident_3_with_cb(
+                &self.names,
+                layouts,
+                self.n_experts,
+                unique_ids,
+                hot_ids,
+                touch_hits,
+                on_early_progress,
+            )?;
+        } else if self.expert_kind == 1 {
             let ok = c.ensure_mxfp4_experts_resident_3(&self.names, unique_ids, self.expected_bytes)?;
             if !ok {
                 return Err(format!("MTP MXFP4 experts {:?} could not fit in slab cache", self.names[0]));
@@ -2186,6 +2691,47 @@ fn load_wo_a_and_groups(
 ) -> Result<(NativeProjection, [NativeProjection; 16], u32), String> {
     let mut groups = [NativeProjection::zeroed(); 16];
     if o_groups <= 16 {
+        // 1. Native on-disk MXFP8 / MXFP4 / NVFP4 `wo_a` (`[o_groups * o_lora_rank, group_in]`):
+        //    slice directly into `o_groups` per-group QuantMatrices (zero re-quantization, full NAX!).
+        if let Ok(m) = c.inspect_matrix(base) {
+            if let Some(nq) = m.native_quant {
+                if m.rows == o_groups * o_lora_rank
+                    && m.width == group_in
+                    && m.data.len().is_multiple_of(o_groups)
+                    && nq.scales.len().is_multiple_of(o_groups)
+                {
+                    let gpu = c.gpu()?;
+                    let w_per = m.data.len() / o_groups;
+                    let s_per = nq.scales.len() / o_groups;
+                    let mut g_owned = Vec::with_capacity(o_groups);
+                    let mut ok = true;
+                    for g in 0..o_groups {
+                        let w_sl = &m.data[g * w_per..(g + 1) * w_per];
+                        let s_sl = &nq.scales[g * s_per..(g + 1) * s_per];
+                        let qm = QuantMatrix::from_raw_planes(
+                            nq.format,
+                            o_lora_rank,
+                            group_in,
+                            w_sl,
+                            s_sl,
+                            nq.tensor_scale,
+                        )?;
+                        if let Some(pk) = gpu.upload_quant_packed(qm.as_bytes(), nq.format, qm.tensor_scale()) {
+                            groups[g] = NativeProjection::from_quant_packed(&pk, o_lora_rank, group_in)?;
+                            g_owned.push(pk);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        owned.extend(g_owned);
+                        return Ok((NativeProjection::zeroed(), groups, o_groups as u32));
+                    }
+                }
+            }
+        }
+        // 2. Runtime `--quant` on dense BF16/F16/F32 `wo_a`.
         if let Some(fmt) = c.target_quant() {
             if group_in.is_multiple_of(fmt.cols_alignment()) && o_lora_rank >= 64 {
                 let (dtype, shape, raw) = c.raw_tensor(&format!("{base}.weight"))?;
@@ -2577,12 +3123,30 @@ impl GpuDeepSeekV41 {
                 (NativeProjection::zeroed(), NativeProjection::zeroed(), NativeProjection::zeroed())
             };
 
-            let expert_names = [
-                format!("{lp}.ffn.experts.w1"),
-                format!("{lp}.ffn.experts.w3"),
-                format!("{lp}.ffn.experts.w2"),
-            ];
-            let experts = LayerExpertBinding::new(c, handle, expert_names, cfg.n_routed_experts)?;
+            let expert_names = if c.has(&format!("{lp}.ffn.experts.gate_proj.jt_packed"))
+                || c.has(&format!("{lp}.ffn.experts.gate_proj.tq2_packed"))
+            {
+                [
+                    format!("{lp}.ffn.experts.gate_proj"),
+                    format!("{lp}.ffn.experts.up_proj"),
+                    format!("{lp}.ffn.experts.down_proj"),
+                ]
+            } else {
+                [
+                    format!("{lp}.ffn.experts.w1"),
+                    format!("{lp}.ffn.experts.w3"),
+                    format!("{lp}.ffn.experts.w2"),
+                ]
+            };
+            let experts = LayerExpertBinding::new_ex(
+                c,
+                handle,
+                expert_names,
+                cfg.n_routed_experts,
+                cfg.dim,
+                cfg.moe_inter_dim,
+                false,
+            )?;
 
             let desc = DsV41LayerDesc {
                 layer_id: li as u32,
@@ -2642,6 +3206,8 @@ impl GpuDeepSeekV41 {
                 sh_w1,
                 sh_w3,
                 sh_w2,
+                jang: experts.jang_params,
+                jang_su_buf: experts.jang_su_ptrs(),
             };
             layer_descs.push(desc);
             layers.push(V41LayerState {
@@ -2832,12 +3398,37 @@ impl GpuDeepSeekV41 {
             let sh_w1 = load_proj(c, &format!("{mp}.ffn.shared_experts.w1"), &mut owned_projs)?;
             let sh_w3 = load_proj(c, &format!("{mp}.ffn.shared_experts.w3"), &mut owned_projs)?;
             let sh_w2 = load_proj(c, &format!("{mp}.ffn.shared_experts.w2"), &mut owned_projs)?;
-            let expert_names = [
-                format!("{mp}.ffn.experts.w1"),
-                format!("{mp}.ffn.experts.w3"),
-                format!("{mp}.ffn.experts.w2"),
-            ];
-            let experts = LayerExpertBinding::new(c, handle, expert_names, cfg.dspark_n_routed_experts)?;
+            let expert_names = if c.has(&format!("{mp}.ffn.experts.gate_proj.jt_packed"))
+                || c.has(&format!("{mp}.ffn.experts.gate_proj.tq2_packed"))
+            {
+                [
+                    format!("{mp}.ffn.experts.gate_proj"),
+                    format!("{mp}.ffn.experts.up_proj"),
+                    format!("{mp}.ffn.experts.down_proj"),
+                ]
+            } else {
+                [
+                    format!("{mp}.ffn.experts.w1"),
+                    format!("{mp}.ffn.experts.w3"),
+                    format!("{mp}.ffn.experts.w2"),
+                ]
+            };
+            // Resident JANGT DSpark MTP (`1.919 GiB` total across mtp.0..2): keep permanently in
+            // dedicated GPU buffers on 48+ GiB Macs so drafting has 0 SSD misses (< 5 ms) and
+            // zero cross-class slab interference with the 40 backbone layers!
+            let is_mtp_jang = c.has(&format!("{mp}.ffn.experts.gate_proj.jt_packed"))
+                || c.has(&format!("{mp}.ffn.experts.gate_proj.tq2_packed"));
+            let host_bytes = crate::server::total_memory_bytes();
+            let force_res_mtp = is_mtp_jang && (host_bytes == 0 || host_bytes >= (48 << 30));
+            let experts = LayerExpertBinding::new_ex(
+                c,
+                handle,
+                expert_names,
+                cfg.dspark_n_routed_experts,
+                cfg.dim,
+                cfg.moe_inter_dim,
+                force_res_mtp,
+            )?;
 
             let desc = DsV41LayerDesc {
                 layer_id: mi as u32,
@@ -2897,6 +3488,8 @@ impl GpuDeepSeekV41 {
                 sh_w1,
                 sh_w3,
                 sh_w2,
+                jang: experts.jang_params,
+                jang_su_buf: experts.jang_su_ptrs(),
             };
             layer_descs.push(desc);
             layers.push(V41LayerState {
@@ -3103,10 +3696,25 @@ impl GpuDeepSeekV41 {
         //  - Decode & Verify (with stop-aware Metal 4.1 NAX!): chain 3..n_layers consecutive hit
         //    layers with ZERO unnecessary CPU waits!
         let any_slabs = self.layers.iter().any(|l| l.experts.use_slabs);
+        let is_jang = self.layers.first().is_some_and(|l| l.experts.expert_kind == 5);
         let chunk = if count >= 2 && !save_verify_backup {
             1usize
         } else if !any_slabs {
             n_layers
+        } else if is_jang {
+            // JANGHT1.4 holds ~30-45% of experts in RAM so warm decode has 15-25 hit layers:
+            // fuse consecutive hit layers into multi-layer MTL4 CBs to avoid ~20 empty waits!
+            if self.ema_miss_layers >= 32.0 {
+                1usize
+            } else if self.ema_miss_layers >= 22.0 {
+                3usize
+            } else if self.ema_miss_layers >= 12.0 {
+                5usize
+            } else if self.ema_miss_layers >= 4.0 {
+                8usize
+            } else {
+                n_layers
+            }
         } else if self.ema_miss_layers >= 18.0 {
             // Streaming regime (>45% miss layers): chunk=1 (and eff_chunk=2 on resume_mode==2)
             // eliminates encoding/launching 2 extra stopped layers per CB while still fusing
@@ -3344,13 +3952,17 @@ impl GpuDeepSeekV41 {
                 let tio = if prof { Some(std::time::Instant::now()) } else { None };
                 let mut used_overlap = false;
                 if can_overlap {
-                    let is_mxfp4 = layers[miss_l].experts.expert_kind == 1;
-                    let (hits, n_miss_planes) = c.start_prefetch_experts_3(
-                        &layers[miss_l].experts.names,
-                        &uniq,
-                        layers[miss_l].experts.expected_bytes,
-                        is_mxfp4,
-                    )?;
+                    let (hits, n_miss_planes) = if let Some(ref jl) = layers[miss_l].experts.jang_layouts {
+                        c.start_prefetch_jang_experts_3(&layers[miss_l].experts.names, jl, &uniq)?
+                    } else {
+                        let is_mxfp4 = layers[miss_l].experts.expert_kind == 1;
+                        c.start_prefetch_experts_3(
+                            &layers[miss_l].experts.names,
+                            &uniq,
+                            layers[miss_l].experts.expected_bytes,
+                            is_mxfp4,
+                        )?
+                    };
                     if n_miss_planes > 0 && (hits > 0 || count < 16) {
                         let ov_ok = unsafe {
                             emlx_ds_v41_overlap_hits(
@@ -3390,7 +4002,13 @@ impl GpuDeepSeekV41 {
                     };
                     if max_pf > 0 {
                         let nl = &layers[miss_l + 1].experts;
-                        Some((nl.names.clone(), nl.expected_bytes, nl.expert_kind == 1, max_pf))
+                        Some((
+                            nl.names.clone(),
+                            nl.expected_bytes,
+                            nl.expert_kind == 1,
+                            nl.jang_layouts.clone(),
+                            max_pf,
+                        ))
                     } else {
                         None
                     }
@@ -3402,7 +4020,7 @@ impl GpuDeepSeekV41 {
                     if pf_enqueued {
                         return;
                     }
-                    let Some((ref next_names, next_exp_bytes, next_mxfp4, max_pf)) = next_pf_info else {
+                    let Some((ref next_names, next_exp_bytes, next_mxfp4, ref next_jang, max_pf)) = next_pf_info else {
                         return;
                     };
                     let n_slots = count * top_k;
@@ -3456,12 +4074,16 @@ impl GpuDeepSeekV41 {
                             }
                         }
                         if !pf_miss.is_empty() {
-                            let _ = c.start_prefetch_experts_3(
-                                next_names,
-                                &pf_miss,
-                                next_exp_bytes,
-                                next_mxfp4,
-                            );
+                            if let Some(jl) = next_jang {
+                                let _ = c.start_prefetch_jang_experts_3(next_names, jl, &pf_miss);
+                            } else {
+                                let _ = c.start_prefetch_experts_3(
+                                    next_names,
+                                    &pf_miss,
+                                    next_exp_bytes,
+                                    next_mxfp4,
+                                );
+                            }
                         }
                     }
                 };
@@ -3582,44 +4204,105 @@ impl GpuDeepSeekV41 {
         };
         let t_start = if prof { Some(std::time::Instant::now()) } else { None };
 
-        // Collect file layouts for all 40 layers x 3 planes (`w1`, `w3`, `w2`).
-        type PlaneLayout = ((usize, u64, usize), (usize, u64, usize), (usize, u64, usize));
-        let mut layer_layouts: Vec<[PlaneLayout; 3]> = Vec::with_capacity(n_layers);
+        // Collect per-layer file layouts for all layers x 3 planes (supports BOTH 3-bit affine AND JANGT!).
+        #[derive(Clone, Copy, Default)]
+        struct PlaneReadSpec {
+            segs: [(usize, u64, usize, usize); 5],
+            n_segs: usize,
+            used_bytes: usize,
+            slab_bytes: usize,
+        }
+        let align256 = |n: usize| (n + 255) & !255;
+        let is_jangt_sp = self.layers[0].experts.expert_kind == 5;
+        let mut layer_layouts: Vec<[PlaneReadSpec; 3]> = Vec::with_capacity(n_layers);
+        let mut layer_p_off: Vec<[usize; 3]> = Vec::with_capacity(n_layers);
+        let mut layer_exp_stride: Vec<usize> = Vec::with_capacity(n_layers);
+        let mut layer_per_exp_bytes: Vec<usize> = Vec::with_capacity(n_layers);
+        let mut max_exp_stride = 0usize;
         for li in 0..n_layers {
-            let mut pls = [((0, 0, 0), (0, 0, 0), (0, 0, 0)); 3];
-            for j in 0..3 {
-                let (w, s, b, n) = c.expert_affine_file_layout(&self.layers[li].experts.names[j])?;
-                if n != n_experts {
-                    return Err(format!("single-pass prefill expert count mismatch {n} != {n_experts}"));
+            let mut pls = [PlaneReadSpec::default(); 3];
+            if is_jangt_sp {
+                let jl = self.layers[li]
+                    .experts
+                    .jang_layouts
+                    .as_ref()
+                    .ok_or("missing JANG layout for single-pass prefill")?;
+                for j in 0..3 {
+                    let JangPlaneLayout::Jangt(ref jt) = jl[j] else {
+                        return Err("single-pass JANG prefill requires JANGT planes".into());
+                    };
+                    if jt.n_experts != n_experts {
+                        return Err(format!("single-pass prefill expert count mismatch {} != {n_experts}", jt.n_experts));
+                    }
+                    let mut sp = PlaneReadSpec {
+                        segs: [(0, 0, 0, 0); 5],
+                        n_segs: 0,
+                        used_bytes: jt.used_bytes as usize,
+                        slab_bytes: jt.slab_bytes as usize,
+                    };
+                    sp.segs[sp.n_segs] = (jt.packed.0, jt.packed.1, jt.packed.2, 0);
+                    sp.n_segs += 1;
+                    sp.segs[sp.n_segs] = (jt.scale.0, jt.scale.1, jt.scale.2, jt.off_scale as usize);
+                    sp.n_segs += 1;
+                    if jt.n_out_eff > 0 {
+                        sp.segs[sp.n_segs] = (jt.wout.0, jt.wout.1, jt.wout.2, jt.off_wout as usize);
+                        sp.n_segs += 1;
+                        sp.segs[sp.n_segs] = (jt.ocol.0, jt.ocol.1, jt.ocol.2, jt.off_ocol as usize);
+                        sp.n_segs += 1;
+                    }
+                    if let Some(cs) = jt.cs {
+                        sp.segs[sp.n_segs] = (cs.0, cs.1, cs.2, jt.off_cs as usize);
+                        sp.n_segs += 1;
+                    }
+                    pls[j] = sp;
                 }
-                pls[j] = (w, s, b);
+            } else {
+                for j in 0..3 {
+                    let (w, s, b, n) = c.expert_affine_file_layout(&self.layers[li].experts.names[j])?;
+                    if n != n_experts {
+                        return Err(format!("single-pass prefill expert count mismatch {n} != {n_experts}"));
+                    }
+                    let tot = w.2 + s.2 + b.2;
+                    pls[j] = PlaneReadSpec {
+                        segs: [
+                            (w.0, w.1, w.2, 0),
+                            (s.0, s.1, s.2, w.2),
+                            (b.0, b.1, b.2, w.2 + s.2),
+                            (0, 0, 0, 0),
+                            (0, 0, 0, 0),
+                        ],
+                        n_segs: 3,
+                        used_bytes: tot,
+                        slab_bytes: self.layers[li].experts.expected_bytes[j] as usize,
+                    };
+                }
             }
+            let po = [
+                0usize,
+                align256(pls[0].used_bytes),
+                align256(pls[0].used_bytes) + align256(pls[1].used_bytes),
+            ];
+            let es = po[2] + align256(pls[2].used_bytes);
+            let pe: usize = pls.iter().map(|p| p.used_bytes).sum();
+            max_exp_stride = max_exp_stride.max(es);
             layer_layouts.push(pls);
+            layer_p_off.push(po);
+            layer_exp_stride.push(es);
+            layer_per_exp_bytes.push(pe);
         }
 
-        let plane_bytes = self.layers[0].experts.expected_bytes;
-        let align256 = |n: usize| (n + 255) & !255;
-        let p_off = [
-            0usize,
-            align256(plane_bytes[0] as usize),
-            align256(plane_bytes[0] as usize) + align256(plane_bytes[1] as usize),
-        ];
-        let exp_stride = p_off[2] + align256(plane_bytes[2] as usize);
         let host_bytes = crate::server::total_memory_bytes();
         let avail_bytes = crate::server::available_memory_bytes();
         let big_stage = host_bytes >= (56 << 30)
             && total_tokens >= 2048
             && (avail_bytes == 0 || avail_bytes >= (16 << 30));
         let long_ctx = total_tokens >= 12288;
-        // At 4K, 4x24 = 96 experts (1.48 GiB) fits cleanly inside attn(1024..4K);
-        // at 16K/32K, 8x16 = 128 experts (1.98 GiB) keeps per-batch rows <= max_mb_rows (zero
-        // sub-batch GPU stalls!) while hiding ~6s of NVMe pread behind attn(1024..T)!
         let mb_exps: usize = (if long_ctx { 16 } else if big_stage { 24 } else { 16 }).min(n_experts).max(1);
         let n_stage_slots: usize = if long_ctx && big_stage { 8 } else if big_stage { 4 } else { 2 };
         let max_mb_rows: usize = (total_tokens * top_k)
             .min(if total_tokens >= 8192 { 16384 } else { 8192 })
             .max(1);
-        let stage_bytes_per_slot = mb_exps * exp_stride;
+        let stage_bytes_per_slot = mb_exps * max_exp_stride;
 
         let files = c.open_prefill_reader_files()?;
         let mut error_buf = [0u8; 2048];
@@ -3642,6 +4325,7 @@ impl GpuDeepSeekV41 {
                 mb_exps as u32,
                 n_stage_slots as u32,
                 stage_bytes_per_slot,
+                u32::from(is_jangt_sp),
                 &mut info,
                 error_buf.as_mut_ptr().cast(),
                 error_buf.len(),
@@ -3679,6 +4363,7 @@ impl GpuDeepSeekV41 {
         let mut tok_slot = vec![u32::MAX; total_tokens];
         let mut planes_u64: Vec<u64> = Vec::with_capacity(n_experts * 3);
         let mut row_toks: Vec<u32> = Vec::with_capacity(max_mb_rows);
+        let mut row_exp: Vec<u32> = Vec::with_capacity(max_mb_rows);
         let mut tiles_w13_128: Vec<DsPrefillTile> = Vec::new();
         let mut tiles_w13_64: Vec<DsPrefillTile> = Vec::new();
         let mut tiles_w13_16: Vec<DsPrefillTile> = Vec::new();
@@ -3691,20 +4376,26 @@ impl GpuDeepSeekV41 {
         let mut pre_set = vec![false; n_experts];
         let mut pre_counts = vec![0u32; n_experts];
 
-        // Cap prefill priming to scale with transient prefill arena size (10 GiB @ 4K,
-        // 8 GiB @ 16K, 6 GiB @ 32K) so 4K/16K/32K prefill ALWAYS stays at 0 B swap while
-        // seeding the hottest Zipf working set + full frequency histogram for post-prefill decode!
         let exp_budget = c.expert_cache_budget();
-        let per_exp_bytes: usize = plane_bytes.iter().map(|&b| b as usize).sum();
-        let prime_cap_bytes = if total_tokens >= 24576 {
+        let avg_per_exp_bytes: usize =
+            layer_per_exp_bytes.iter().sum::<usize>() / n_layers.max(1);
+        let prime_cap_bytes = if is_jangt_sp {
+            if total_tokens >= 24576 {
+                (exp_budget / 3).min(8 << 30)
+            } else if total_tokens >= 12288 {
+                (exp_budget / 2).min(10 << 30)
+            } else {
+                (exp_budget / 2).min(14 << 30)
+            }
+        } else if total_tokens >= 24576 {
             (exp_budget / 3).min(6 << 30)
         } else if total_tokens >= 12288 {
             (exp_budget / 2).min(8 << 30)
         } else {
             (exp_budget / 2).min(10 << 30)
         };
-        let prime_quota: usize = if exp_budget >= (256 << 20) && per_exp_bytes > 0 {
-            (prime_cap_bytes / (n_layers * per_exp_bytes)).min(n_experts)
+        let prime_quota: usize = if exp_budget >= (256 << 20) && avg_per_exp_bytes > 0 {
+            (prime_cap_bytes / (n_layers * avg_per_exp_bytes)).min(n_experts)
         } else {
             0
         };
@@ -3724,10 +4415,6 @@ impl GpuDeepSeekV41 {
         let mut total_res_exps = 0usize;
         let mut total_miss_exps = 0usize;
 
-        // Global-Dedup Async Background Engram Prefetcher:
-        // Deduplicates all Engram hash rows ONCE across the entire 4K/16K/32K prompt
-        // (eliminating 2x-5x duplicate n-gram reads across chunks!) and streams L1/L14
-        // in parallel with Layer 0 & Layers 1..13!
         type EngramLayerData = (usize, Vec<u64>, HashMap<u64, usize>, Vec<f32>);
         let engram_all_ids: Option<(Vec<usize>, usize, usize, Vec<Vec<u64>>)> =
             self.engram.as_ref().map(|eng| {
@@ -3739,7 +4426,9 @@ impl GpuDeepSeekV41 {
             wave_id: u64,
             shutdown: bool,
             batch: [usize; 32],
-            pls: [PlaneLayout; 3],
+            pls: [PlaneReadSpec; 3],
+            p_off: [usize; 3],
+            exp_stride: usize,
             stage_ptr: SendPtr,
             total_jobs: usize,
             active_workers: usize,
@@ -3766,7 +4455,9 @@ impl GpuDeepSeekV41 {
             wave_id: 0,
             shutdown: false,
             batch: [0; 32],
-            pls: [((0, 0, 0), (0, 0, 0), (0, 0, 0)); 3],
+            pls: [PlaneReadSpec::default(); 3],
+            p_off: [0; 3],
+            exp_stride: 0,
             stage_ptr: SendPtr(ptr::null_mut()),
             total_jobs: 0,
             active_workers: 0,
@@ -3777,8 +4468,6 @@ impl GpuDeepSeekV41 {
         let pool_next = AtomicUsize::new(0);
 
         let run_layers_res: Result<(), String> = std::thread::scope(|outer_sc| {
-            // Spawn ONE persistent 16-thread NVMe pread pool for the entire prefill (zero
-            // per-microbatch OS thread spawns across ~800 microbatches!).
             let _pool_guard = PoolShutdown {
                 st: &pool_state,
                 cv: &pool_start_cv,
@@ -3792,7 +4481,7 @@ impl GpuDeepSeekV41 {
                 outer_sc.spawn(move || {
                     let mut seen_gen = 0u64;
                     loop {
-                        let (batch, pls, sp, total_jobs) = {
+                        let (batch, pls, po, es, sp, total_jobs) = {
                             let mut g = st_ref.lock().unwrap();
                             while g.wave_id == seen_gen && !g.shutdown {
                                 g = start_cv.wait(g).unwrap();
@@ -3801,7 +4490,7 @@ impl GpuDeepSeekV41 {
                                 return;
                             }
                             seen_gen = g.wave_id;
-                            (g.batch, g.pls, g.stage_ptr, g.total_jobs)
+                            (g.batch, g.pls, g.p_off, g.exp_stride, g.stage_ptr, g.total_jobs)
                         };
                         let mut local_err: Option<String> = None;
                         loop {
@@ -3812,17 +4501,17 @@ impl GpuDeepSeekV41 {
                             let bi = job / 3;
                             let pj = job % 3;
                             let eid = batch[bi] as u64;
-                            let ((ws, w0, wl), (ss, s0, sl), (bs, b0, bl)) = pls[pj];
-                            let dst_base = unsafe { sp.0.add(bi * exp_stride + p_off[pj]) };
-                            let w_dst = unsafe { std::slice::from_raw_parts_mut(dst_base, wl) };
-                            let s_dst = unsafe { std::slice::from_raw_parts_mut(dst_base.add(wl), sl) };
-                            let b_dst = unsafe { std::slice::from_raw_parts_mut(dst_base.add(wl + sl), bl) };
-                            let res = files_ref[ws]
-                                .read_exact_at(w_dst, w0 + eid * (wl as u64))
-                                .and_then(|()| files_ref[ss].read_exact_at(s_dst, s0 + eid * (sl as u64)))
-                                .and_then(|()| files_ref[bs].read_exact_at(b_dst, b0 + eid * (bl as u64)));
-                            if let Err(e) = res {
-                                local_err = Some(format!("prefill pread failed: {e}"));
+                            let spec = pls[pj];
+                            let dst_base = unsafe { sp.0.add(bi * es + po[pj]) };
+                            for si in 0..spec.n_segs {
+                                let (sh, off0, len, dst_off) = spec.segs[si];
+                                let dst = unsafe { std::slice::from_raw_parts_mut(dst_base.add(dst_off), len) };
+                                if let Err(e) = files_ref[sh].read_exact_at(dst, off0 + eid * (len as u64)) {
+                                    local_err = Some(format!("prefill pread failed: {e}"));
+                                    break;
+                                }
+                            }
+                            if local_err.is_some() {
                                 break;
                             }
                         }
@@ -3838,7 +4527,12 @@ impl GpuDeepSeekV41 {
                 });
             }
 
-            let run_read_wave = |batch: &[usize], pls: [PlaneLayout; 3], sp: SendPtr| -> Result<(), String> {
+            let run_read_wave = |batch: &[usize],
+                                 pls: [PlaneReadSpec; 3],
+                                 po: [usize; 3],
+                                 es: usize,
+                                 sp: SendPtr|
+             -> Result<(), String> {
                 if batch.is_empty() {
                     return Ok(());
                 }
@@ -3848,6 +4542,8 @@ impl GpuDeepSeekV41 {
                     g.batch[i] = e;
                 }
                 g.pls = pls;
+                g.p_off = po;
+                g.exp_stride = es;
                 g.stage_ptr = sp;
                 g.total_jobs = batch.len() * 3;
                 g.active_workers = n_readers;
@@ -4073,6 +4769,9 @@ impl GpuDeepSeekV41 {
                     if pre_limit > 0 {
                         let tov = if prof { Some(std::time::Instant::now()) } else { None };
                         let pls = layer_layouts[li];
+                        let po = layer_p_off[li];
+                        let es = layer_exp_stride[li];
+                        let pe_b = layer_per_exp_bytes[li];
                         let n_pre_slots = pre_limit.div_ceil(mb_exps).min(n_stage_slots);
                         let mut striped: Vec<Vec<usize>> = (0..n_pre_slots)
                             .map(|_| Vec::with_capacity(mb_exps))
@@ -4084,8 +4783,8 @@ impl GpuDeepSeekV41 {
                             if ch.is_empty() {
                                 continue;
                             }
-                            run_read_wave(&ch, pls, SendPtr(info.stage_ptrs[si]))?;
-                            layer_ssd_bytes += ch.len() * per_exp_bytes;
+                            run_read_wave(&ch, pls, po, es, SendPtr(info.stage_ptrs[si]))?;
+                            layer_ssd_bytes += ch.len() * pe_b;
                             for &e in &ch {
                                 pre_set[e] = true;
                             }
@@ -4197,6 +4896,7 @@ impl GpuDeepSeekV41 {
                 total_miss_exps += miss_count_layer;
 
                 // Helper closure to build tiles + scatter + submit one sub-batch (<= max_mb_rows)!
+                let layer_desc_ref = &layer_descs[li];
                 let mut submit_subbatch = |slot: u32,
                                            stage_slot: u32,
                                            planes: &[u64],
@@ -4207,6 +4907,7 @@ impl GpuDeepSeekV41 {
                                            err_buf: &mut [u8]|
                  -> Result<(), String> {
                     row_toks.clear();
+                    row_exp.clear();
                     tiles_w13_128.clear();
                     tiles_w13_64.clear();
                     tiles_w13_16.clear();
@@ -4225,6 +4926,7 @@ impl GpuDeepSeekV41 {
                         for &(tok, wt) in slice {
                             let r_idx = row_toks.len() as u32;
                             row_toks.push(tok);
+                            row_exp.push(local_e);
                             let ts = tok_slot[tok as usize];
                             if ts == u32::MAX {
                                 let idx = scatter.len() as u32;
@@ -4314,11 +5016,13 @@ impl GpuDeepSeekV41 {
                             handle,
                             guard.pf_ptr,
                             model_desc,
+                            layer_desc_ref,
                             slot,
                             stage_slot,
                             planes.as_ptr(),
                             n_exps_p as u32,
                             row_toks.as_ptr(),
+                            row_exp.as_ptr(),
                             row_toks.len() as u32,
                             tiles_w13_128.as_ptr(),
                             tiles_w13_128.len() as u32,
@@ -4409,6 +5113,9 @@ impl GpuDeepSeekV41 {
                 //    100% CONCURRENTLY with zero serial GPU-wait while SSD sits idle!
                 if any_missing {
                     let pls = layer_layouts[li];
+                    let po = layer_p_off[li];
+                    let es = layer_exp_stride[li];
+                    let pe_b = layer_per_exp_bytes[li];
                     let mut primed_any = false;
                     let mut drained_res = false;
                     let mut stage_owner: [Option<u32>; 8] = [None; 8];
@@ -4493,9 +5200,9 @@ impl GpuDeepSeekV41 {
                             let ch = rem_chunks.next().unwrap();
                             let stage_ptr = SendPtr(info.stage_ptrs[s_idx as usize]);
                             let tpr = if prof { Some(std::time::Instant::now()) } else { None };
-                            run_read_wave(ch, pls, stage_ptr)?;
+                            run_read_wave(ch, pls, po, es, stage_ptr)?;
                             if let Some(tpr) = tpr { pread_ns += tpr.elapsed().as_nanos(); }
-                            layer_ssd_bytes += ch.len() * per_exp_bytes;
+                            layer_ssd_bytes += ch.len() * pe_b;
                             ready_q.push_back((s_idx, ch.to_vec()));
                         }
 
@@ -4531,10 +5238,10 @@ impl GpuDeepSeekV41 {
                         let stage_gpu = info.stage_gpu_addrs[s_idx as usize];
                         planes_u64.clear();
                         for bi in 0..batch.len() {
-                            let base = stage_gpu + (bi * exp_stride) as u64;
-                            planes_u64.push(base + p_off[0] as u64);
-                            planes_u64.push(base + p_off[1] as u64);
-                            planes_u64.push(base + p_off[2] as u64);
+                            let base = stage_gpu + (bi * es) as u64;
+                            planes_u64.push(base + po[0] as u64);
+                            planes_u64.push(base + po[1] as u64);
+                            planes_u64.push(base + po[2] as u64);
                         }
 
                         let mut sub_batches: Vec<Vec<(u32, &[(u32, f32)])>> = Vec::new();
@@ -4622,27 +5329,28 @@ impl GpuDeepSeekV41 {
                                     }
                                     let p0 = unsafe {
                                         std::slice::from_raw_parts(
-                                            stage_ptr.0.add(bi * exp_stride + p_off[0]),
-                                            plane_bytes[0] as usize,
+                                            stage_ptr.0.add(bi * es + po[0]),
+                                            pls[0].used_bytes,
                                         )
                                     };
                                     let p1 = unsafe {
                                         std::slice::from_raw_parts(
-                                            stage_ptr.0.add(bi * exp_stride + p_off[1]),
-                                            plane_bytes[1] as usize,
+                                            stage_ptr.0.add(bi * es + po[1]),
+                                            pls[1].used_bytes,
                                         )
                                     };
                                     let p2 = unsafe {
                                         std::slice::from_raw_parts(
-                                            stage_ptr.0.add(bi * exp_stride + p_off[2]),
-                                            plane_bytes[2] as usize,
+                                            stage_ptr.0.add(bi * es + po[2]),
+                                            pls[2].used_bytes,
                                         )
                                     };
                                     let freq_h = buckets[eid].len().min(u16::MAX as usize) as u16;
-                                    let _ = c.insert_preloaded_expert_3(
+                                    let _ = c.insert_preloaded_expert_3_padded(
                                         &layers[li].experts.names,
                                         eid,
                                         [p0, p1, p2],
+                                        [pls[0].slab_bytes, pls[1].slab_bytes, pls[2].slab_bytes],
                                         freq_h,
                                         true,
                                     )?;
@@ -4756,12 +5464,24 @@ impl GpuDeepSeekV41 {
             })
         };
         let sp_disabled = std::env::var_os("EMLX_DS_NO_SINGLE_PASS").is_some();
+        let all_u3_sp = !self.layers.is_empty()
+            && self.layers.iter().all(|l| l.experts.expert_kind == 0)
+            && c.expert_affine_file_layout(&self.layers[0].experts.names[0]).is_ok();
+        let all_jangt_sp = !self.layers.is_empty()
+            && self.cfg.dim.is_multiple_of(256)
+            && self.cfg.moe_inter_dim.is_multiple_of(256)
+            && self.layers.iter().all(|l| {
+                l.experts.expert_kind == 5
+                    && l.experts.jang_params[0].kind == 1
+                    && l.experts.jang_params[1].kind == 1
+                    && l.experts.jang_params[2].kind == 1
+                    && l.experts.jang_su_bufs[0].is_some()
+                    && l.experts.jang_su_bufs[2].is_some()
+            });
         let can_single_pass = !sp_disabled
             && total >= sp_min
             && self.cfg.top_k <= 6
-            && !self.layers.is_empty()
-            && self.layers.iter().all(|l| l.experts.expert_kind == 0)
-            && c.expert_affine_file_layout(&self.layers[0].experts.names[0]).is_ok();
+            && (all_u3_sp || all_jangt_sp);
 
         if can_single_pass {
             // Bound transient prefill arena (~120 KiB/tok + 1 GiB staging) to guarantee 0 B swap:
@@ -5005,6 +5725,10 @@ impl GpuDeepSeekV41 {
                     .unwrap_or_else(|| {
                         if exp_budget == 0 || exp_budget >= (220 << 30) {
                             0.0
+                        } else if c.is_janght_deepseek_v41() {
+                            // JANGHT1.4 has 3.3x smaller experts (~5.6 MiB) + ~80% hit rate +
+                            // resident ~6.6ms DSpark MTP: tau=0.45 hits exact min GB/tok & peak TG!
+                            0.45
                         } else {
                             0.72
                         }
@@ -6254,15 +6978,15 @@ pub mod oracle {
                     apply_rope(oh, rd, pos, inv_f, true);
                 }
 
-                // 6. Grouped wo_a -> wo_b -> HC post
-                let wo_a_vals = c.values(&format!("{lp}.attn.wo_a.weight"))?;
+                // 6. Grouped wo_a -> wo_b -> HC post (supports dense BF16/F16/F32 AND native MXFP8!)
                 let mut omid = vec![0.0f32; cfg.o_groups * cfg.o_lora_rank];
+                let wo_a_base = format!("{lp}.attn.wo_a");
                 for g in 0..cfg.o_groups {
                     let og = &o[g * group_in..(g + 1) * group_in];
                     for r in 0..cfg.o_lora_rank {
                         let row_idx = g * cfg.o_lora_rank + r;
-                        let wrow = &wo_a_vals[row_idx * group_in..(row_idx + 1) * group_in];
-                        omid[row_idx] = og.iter().zip(wrow).map(|(&a, &b)| a * b).sum();
+                        let wrow = c.row(&wo_a_base, row_idx)?;
+                        omid[row_idx] = og.iter().zip(&wrow).map(|(&a, &b)| a * b).sum();
                     }
                 }
                 let attn_out = c.linear(&format!("{lp}.attn.wo_b"), &omid)?;
@@ -6328,11 +7052,29 @@ pub mod oracle {
                 for w in &mut wts {
                     *w *= cfg.route_scale;
                 }
+                let jang_l0 = c.jang_plane_layout(&format!("{lp}.ffn.experts.gate_proj"), dim)?;
+                let jang_l1 = if jang_l0.is_some() {
+                    c.jang_plane_layout(&format!("{lp}.ffn.experts.up_proj"), dim)?
+                } else {
+                    None
+                };
+                let jang_l2 = if jang_l0.is_some() {
+                    c.jang_plane_layout(&format!("{lp}.ffn.experts.down_proj"), cfg.moe_inter_dim)?
+                } else {
+                    None
+                };
                 for (&eid, &wt) in chosen.iter().zip(&wts) {
-                    let g = c.expert(&format!("{lp}.ffn.experts.w1"), eid, &fx_norm)?;
-                    let u = c.expert(&format!("{lp}.ffn.experts.w3"), eid, &fx_norm)?;
-                    let h: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| clamped_swiglu(a, b, cfg.swiglu_limit)).collect();
-                    let d = c.expert(&format!("{lp}.ffn.experts.w2"), eid, &h)?;
+                    let d = if let (Some(l0), Some(l1), Some(l2)) = (&jang_l0, &jang_l1, &jang_l2) {
+                        let g = c.jang_expert_matvec_cpu(l0, eid, &fx_norm)?;
+                        let u = c.jang_expert_matvec_cpu(l1, eid, &fx_norm)?;
+                        let h: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| clamped_swiglu(a, b, cfg.swiglu_limit)).collect();
+                        c.jang_expert_matvec_cpu(l2, eid, &h)?
+                    } else {
+                        let g = c.expert(&format!("{lp}.ffn.experts.w1"), eid, &fx_norm)?;
+                        let u = c.expert(&format!("{lp}.ffn.experts.w3"), eid, &fx_norm)?;
+                        let h: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| clamped_swiglu(a, b, cfg.swiglu_limit)).collect();
+                        c.expert(&format!("{lp}.ffn.experts.w2"), eid, &h)?
+                    };
                     for i in 0..dim {
                         ffn_out[i] += wt * d[i];
                     }

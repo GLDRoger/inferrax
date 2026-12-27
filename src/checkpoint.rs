@@ -120,6 +120,7 @@ pub struct Checkpoint {
     mtp_path: Option<PathBuf>,
     dspark_format: QuantFormat,
     dspark_model: RefCell<Option<Rc<crate::dspark::DsparkModel>>>,
+    resident_mtp_cache: RefCell<HashMap<String, Rc<dyn std::any::Any>>>,
     prism: Option<Prism>,
     gpu: OnceCell<Linear>,
     is_rax: bool,
@@ -300,6 +301,61 @@ impl Checkpoint {
         if entries.is_empty() || (!mapping.is_empty() && mapping.len() != entries.len()) {
             return Err("missing tensor(s) in SafeTensors checkpoint".into());
         }
+        // Optional DeepSeek-V4.1 JANGHT DSpark MTP sidecar (`dspark/dspark.safetensors`).
+        if !entry_index.contains_key("mtp.0.main_proj.weight")
+            && !entry_index.contains_key("language_model.mtp.0.main_proj.weight")
+        {
+            let dspark_dir = config
+                .get("runtime")
+                .and_then(|r| r.get("dspark_dir"))
+                .and_then(Value::as_str)
+                .unwrap_or("dspark");
+            let mut comps = Path::new(dspark_dir).components();
+            if matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none() {
+                let dspark_path = dir.join(dspark_dir).join("dspark.safetensors");
+                if dspark_path.is_file() {
+                    let source = File::open(&dspark_path)
+                        .map_err(|e| format!("{}/dspark.safetensors: {e}", dspark_dir))?;
+                    let meta = source
+                        .metadata()
+                        .map_err(|e| format!("{}/dspark.safetensors: {e}", dspark_dir))?;
+                    if meta.is_file() && meta.len() >= 8 {
+                        // SAFETY: immutable sidecar shard mapped privately read-only for Checkpoint lifetime.
+                        let mmap = unsafe { MmapOptions::new().map_copy_read_only(&source) }
+                            .map_err(|e| format!("mapping {}/dspark.safetensors: {e}", dspark_dir))?;
+                        let tensors = SafeTensors::deserialize(&mmap)
+                            .map_err(|e| format!("{}/dspark.safetensors: {e}", dspark_dir))?;
+                        let shard_idx = shards.len();
+                        for (name, tensor) in tensors.tensors() {
+                            let data = tensor.data();
+                            let start = data.as_ptr() as usize - mmap.as_ptr() as usize;
+                            let entry = Entry {
+                                shard: shard_idx,
+                                range: start..start + data.len(),
+                                dtype: tensor.dtype(),
+                                shape: tensor.shape().to_vec(),
+                                rax_quant: None,
+                                packed: OnceCell::new(),
+                                quant_meta: OnceCell::new(),
+                                native_quant: OnceCell::new(),
+                                fractional_q4: OnceCell::new(),
+                                affine: OnceCell::new(),
+                                decoded: OnceCell::new(),
+                            };
+                            let idx = entries.len();
+                            if entry_index.insert(name.clone(), idx).is_some() {
+                                return Err(format!("duplicate tensor {name} in {dspark_dir}/dspark.safetensors"));
+                            }
+                            entry_names.push(name);
+                            entries.push(entry);
+                        }
+                        shards.push(mmap);
+                        sources.push(source);
+                        shard_paths.push(Some(dspark_path));
+                    }
+                }
+            }
+        }
         let prism = (config["model_type"] == "prism_hadamard_qwen35")
             .then(|| Prism::load(dir)).transpose()?;
         let generation = dir.join("generation_config.json");
@@ -324,6 +380,7 @@ impl Checkpoint {
             mtp_path: auto_mtp,
             dspark_format: QuantFormat::MxFp8,
             dspark_model: RefCell::new(None),
+            resident_mtp_cache: RefCell::new(HashMap::new()),
             mmap_metal: RefCell::new(HashMap::new()),
             shards, sources, shard_paths, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
@@ -407,6 +464,7 @@ impl Checkpoint {
             mtp_path: auto_mtp,
             dspark_format: QuantFormat::MxFp8,
             dspark_model: RefCell::new(None),
+            resident_mtp_cache: RefCell::new(HashMap::new()),
             mmap_metal: RefCell::new(HashMap::new()),
             shards: parts.shards,
             shard_paths: vec![None; parts.sources.len()],
@@ -462,6 +520,7 @@ impl Checkpoint {
             }
             *self.qwen4_template.borrow_mut() = None;
             *self.dspark_model.borrow_mut() = None;
+        self.resident_mtp_cache.borrow_mut().clear();
             self.shared_used.set(0);
             self.shared_generation = self.shared_generation.wrapping_add(1);
             self.target_quant = fmt;
@@ -481,6 +540,7 @@ impl Checkpoint {
             }
             *self.qwen4_template.borrow_mut() = None;
             *self.dspark_model.borrow_mut() = None;
+        self.resident_mtp_cache.borrow_mut().clear();
             self.shared_used.set(0);
             self.shared_generation = self.shared_generation.wrapping_add(1);
             self.quant_lm_head = enabled;
@@ -520,6 +580,7 @@ impl Checkpoint {
         self.aux_buffers.borrow_mut().clear();
         *self.qwen4_template.borrow_mut() = None;
         *self.dspark_model.borrow_mut() = None;
+        self.resident_mtp_cache.borrow_mut().clear();
         self.shared_budget = bytes;
         self.shared_used.set(0);
         self.shared_generation = self.shared_generation.wrapping_add(1);
@@ -2182,11 +2243,12 @@ impl Checkpoint {
         }
     }
 
-    pub(crate) fn insert_preloaded_expert_3(
+    pub(crate) fn insert_preloaded_expert_3_padded(
         &self,
         names: &[String; 3],
         expert: usize,
         planes: [&[u8]; 3],
+        slab_bytes: [usize; 3],
         freq_hits: u16,
         promote: bool,
     ) -> Result<bool, String> {
@@ -2198,7 +2260,7 @@ impl Checkpoint {
         rw.preflight_slab(gpu)?;
         let mut ok = true;
         for j in 0..3 {
-            ok &= rw.insert_preloaded(&names[j], expert, planes[j], gpu, freq_hits, promote)?;
+            ok &= rw.insert_preloaded_padded(&names[j], expert, planes[j], slab_bytes[j], gpu, freq_hits, promote)?;
         }
         Ok(ok)
     }
@@ -2891,6 +2953,524 @@ impl Checkpoint {
         Ok(true)
     }
 
+    pub fn is_janght_deepseek_v41(&self) -> bool {
+        let t = self.text();
+        let mt = t.get("model_type").and_then(Value::as_str).unwrap_or("");
+        let top_mt = self.config.get("model_type").and_then(Value::as_str).unwrap_or("");
+        let is_v41 = matches!(mt, "deepseek_v41" | "deepseek_v41_text")
+            || matches!(top_mt, "deepseek_v41" | "deepseek_v41_text");
+        if !is_v41 {
+            return false;
+        }
+        self.has("layers.0.ffn.experts.gate_proj.jt_packed")
+            || self.has("language_model.layers.0.ffn.experts.gate_proj.jt_packed")
+            || self.has("layers.0.ffn.experts.gate_proj.tq2_packed")
+            || self.has("language_model.layers.0.ffn.experts.gate_proj.tq2_packed")
+    }
+
+    pub(crate) fn jang_plane_layout(
+        &self,
+        base: &str,
+        expected_cols: usize,
+    ) -> Result<Option<JangPlaneLayout>, String> {
+        let align256 = |n: usize| (n + 255) & !255;
+        let jt_name = format!("{base}.jt_packed");
+        if self.has(&jt_name) {
+            let pk = self.entry(&jt_name)?;
+            let sc = self.entry(&format!("{base}.jt_scale"))?;
+            let su_e = self.entry(&format!("{base}.jt_su"))?;
+            let oc_e = self.entry(&format!("{base}.jt_ocol"))?;
+            let wo_e = self.entry(&format!("{base}.jt_wout"))?;
+            if pk.dtype != Dtype::U32 || pk.shape.len() != 3 || pk.shape[0] == 0 {
+                return Err(format!("{jt_name}: expected 3D U32 tensor, got {:?} {:?}", pk.dtype, pk.shape));
+            }
+            let n_experts = pk.shape[0];
+            let rows = pk.shape[1];
+            let w_words = pk.shape[2];
+            if su_e.shape != [expected_cols] {
+                return Err(format!("{base}.jt_su: expected shape [{expected_cols}], got {:?}", su_e.shape));
+            }
+            if sc.shape != [n_experts, rows] || sc.dtype != Dtype::F32 {
+                return Err(format!("{base}.jt_scale: expected F32 [{n_experts}, {rows}], got {:?} {:?}", sc.dtype, sc.shape));
+            }
+            if oc_e.shape.len() != 2 || oc_e.shape[0] != n_experts || oc_e.dtype != Dtype::I32 {
+                return Err(format!("{base}.jt_ocol: expected I32 [{n_experts}, n_out], got {:?} {:?}", oc_e.dtype, oc_e.shape));
+            }
+            let n_out_disk = oc_e.shape[1];
+            if wo_e.shape != [n_experts, rows, n_out_disk] || wo_e.dtype != Dtype::F16 {
+                return Err(format!("{base}.jt_wout: expected F16 [{n_experts}, {rows}, {n_out_disk}], got {:?} {:?}", wo_e.dtype, wo_e.shape));
+            }
+            let (_, spec) = self.quant_spec(base);
+            let kbits_x4 = if let Some(k) = spec.get("kbits").and_then(Value::as_f64) {
+                let x4 = (k * 4.0).round() as u32;
+                let expect_w = jangt_words_per_row(expected_cols, x4)
+                    .ok_or_else(|| format!("{base}: unsupported JANGT kbits={k}"))?;
+                if expect_w != w_words {
+                    return Err(format!("{base}: jt_packed w_words={w_words} != expected {expect_w} for kbits={k} cols={expected_cols}"));
+                }
+                x4
+            } else {
+                infer_jangt_kbits_x4(expected_cols, w_words).ok_or_else(|| {
+                    format!("{base}: could not infer JANGT kbits from cols={expected_cols}, w_words={w_words}")
+                })?
+            };
+            let su = floats(su_e.dtype, self.data(su_e))?;
+            let oc_raw = self.data(oc_e);
+            let mut ocol_all = Vec::with_capacity(n_experts * n_out_disk);
+            for ch in oc_raw.chunks_exact(4) {
+                ocol_all.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+            let any_valid = ocol_all.iter().any(|&c| c >= 0);
+            let n_out_eff = if any_valid { n_out_disk } else { 0 };
+            let first_row = &ocol_all[..n_out_disk];
+            let all_equal = (1..n_experts).all(|e| &ocol_all[e * n_out_disk..(e + 1) * n_out_disk] == first_row);
+            let shared_ocol = if !any_valid {
+                Some(Vec::new())
+            } else if all_equal {
+                Some(first_row.to_vec())
+            } else {
+                None
+            };
+            let cs_name = format!("{base}.jt_cs");
+            let cs_loc = if self.has(&cs_name) {
+                let cs_e = self.entry(&cs_name)?;
+                if cs_e.shape != [n_experts, expected_cols] || cs_e.dtype != Dtype::F32 {
+                    return Err(format!("{cs_name}: expected F32 [{n_experts}, {expected_cols}], got {:?} {:?}", cs_e.dtype, cs_e.shape));
+                }
+                Some((cs_e.shard, cs_e.range.start as u64, expected_cols * 4))
+            } else {
+                None
+            };
+            let pk_per = rows * w_words * 4;
+            let sc_per = rows * 4;
+            let wo_per = rows * n_out_disk * 2;
+            let oc_per = n_out_disk * 4;
+            let off_scale = align256(pk_per);
+            let off_wout = align256(off_scale + sc_per);
+            let wout_alloc = if n_out_eff > 0 { wo_per } else { 0 };
+            let off_ocol = align256(off_wout + wout_alloc);
+            let ocol_alloc = if n_out_eff > 0 { oc_per } else { 0 };
+            let off_cs = align256(off_ocol + ocol_alloc);
+            let cs_alloc = cs_loc.map_or(0, |c| c.2);
+            let used_bytes = align256(off_cs + cs_alloc);
+            let slab_bytes = bucket_jang_slab_bytes(used_bytes);
+            return Ok(Some(JangPlaneLayout::Jangt(JangtPlaneLayout {
+                n_experts,
+                rows,
+                cols: expected_cols,
+                w_words,
+                kbits_x4,
+                n_out_disk,
+                n_out_eff,
+                packed: (pk.shard, pk.range.start as u64, pk_per),
+                scale: (sc.shard, sc.range.start as u64, sc_per),
+                wout: (wo_e.shard, wo_e.range.start as u64, wo_per),
+                ocol: (oc_e.shard, oc_e.range.start as u64, oc_per),
+                cs: cs_loc,
+                off_scale: off_scale as u32,
+                off_wout: off_wout as u32,
+                off_ocol: off_ocol as u32,
+                off_cs: off_cs as u32,
+                used_bytes: used_bytes as u32,
+                slab_bytes,
+                su,
+                shared_ocol,
+            })));
+        }
+        let tq_name = format!("{base}.tq2_packed");
+        if self.has(&tq_name) {
+            let pk = self.entry(&tq_name)?;
+            let sc = self.entry(&format!("{base}.tq2_scales"))?;
+            if pk.dtype != Dtype::U32 || pk.shape.len() != 3 || pk.shape[0] == 0 {
+                return Err(format!("{tq_name}: expected 3D U32 tensor, got {:?} {:?}", pk.dtype, pk.shape));
+            }
+            let n_experts = pk.shape[0];
+            let rows = pk.shape[1];
+            let w_words = pk.shape[2];
+            if sc.shape != [n_experts, rows] || sc.dtype != Dtype::F16 {
+                return Err(format!("{base}.tq2_scales: expected F16 [{n_experts}, {rows}], got {:?} {:?}", sc.dtype, sc.shape));
+            }
+            if !(w_words * 32).is_multiple_of(expected_cols) {
+                return Err(format!("{tq_name}: w_words={w_words} incompatible with cols={expected_cols}"));
+            }
+            let bits = ((w_words * 32) / expected_cols) as u32;
+            if !matches!(bits, 2 | 3 | 4) {
+                return Err(format!("{tq_name}: unsupported JANGH bit width {bits}"));
+            }
+            let rot = self
+                .config
+                .get("jangtq")
+                .and_then(|j| j.get("rotation"))
+                .and_then(Value::as_str)
+                .unwrap_or("hadamard32");
+            let has_h32 = rot != "none";
+            let pk_per = rows * w_words * 4;
+            let sc_per = rows * 2;
+            let off_scales = align256(pk_per);
+            let used_bytes = align256(off_scales + sc_per);
+            let slab_bytes = bucket_jang_slab_bytes(used_bytes);
+            return Ok(Some(JangPlaneLayout::Jangh(JanghPlaneLayout {
+                n_experts,
+                rows,
+                cols: expected_cols,
+                bits,
+                w_words,
+                has_h32,
+                packed: (pk.shard, pk.range.start as u64, pk_per),
+                scales: (sc.shard, sc.range.start as u64, sc_per),
+                off_scales: off_scales as u32,
+                used_bytes: used_bytes as u32,
+                slab_bytes,
+            })));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn pack_jang_expert_bytes(
+        &self,
+        layout: &JangPlaneLayout,
+        index: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        dst.fill(0);
+        for (shard, range, dst_off) in layout.placed_ranges(index)? {
+            let src = &self.shards[shard][range];
+            dst[dst_off..dst_off + src.len()].copy_from_slice(src);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prefetch_jang_expert(
+        &self,
+        base: &str,
+        layout: &JangPlaneLayout,
+        index: usize,
+    ) -> Result<(), String> {
+        let Some(cache) = &self.experts else {
+            return Ok(());
+        };
+        if cache.borrow().contains(base, index) {
+            return Ok(());
+        }
+        let ranges = layout.placed_ranges(index)?;
+        let slab_bytes = layout.slab_bytes() as usize;
+        cache
+            .borrow_mut()
+            .schedule_placed(base, index, ranges, slab_bytes, self.gpu()?)
+    }
+
+    pub(crate) fn start_prefetch_jang_experts_3(
+        &self,
+        switch_names: &[String; 3],
+        layouts: &[JangPlaneLayout; 3],
+        unique_ids: &[u32],
+    ) -> Result<(usize, usize), String> {
+        let Some(cache) = &self.experts else {
+            return Ok((0, 0));
+        };
+        let expected_bytes = [
+            layouts[0].slab_bytes(),
+            layouts[1].slab_bytes(),
+            layouts[2].slab_bytes(),
+        ];
+        let mut missing: Vec<(usize, usize)> = Vec::new();
+        let mut hit_experts = 0usize;
+        let decode_mode = unique_ids.len() < 64;
+        {
+            let mut rw = cache.borrow_mut();
+            if !rw.slab_enabled() {
+                return Ok((0, 0));
+            }
+            for &id_u32 in unique_ids {
+                let id = id_u32 as usize;
+                let mut all_hit = true;
+                for (j, name) in switch_names.iter().enumerate() {
+                    let ready = rw
+                        .ready_addrs(name)
+                        .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
+                    if ready {
+                        if decode_mode {
+                            let _ = rw.get(name, id)?;
+                        } else {
+                            let _ = rw.get_scan(name, id)?;
+                        }
+                    } else {
+                        all_hit = false;
+                        missing.push((j, id));
+                    }
+                }
+                if all_hit {
+                    hit_experts += 1;
+                }
+            }
+        }
+        let n_miss = missing.len();
+        const MAX_PREFETCH: usize = 64;
+        for &(j, id) in missing.iter().take(MAX_PREFETCH) {
+            self.prefetch_jang_expert(&switch_names[j], &layouts[j], id)?;
+        }
+        Ok((hit_experts, n_miss))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_jang_experts_resident_3_with_cb<F: FnMut()>(
+        &self,
+        switch_names: &[String; 3],
+        layouts: &[JangPlaneLayout; 3],
+        n_experts: usize,
+        unique_ids: &[u32],
+        hot_ids: &[u32],
+        touch_hits: bool,
+        mut on_early_progress: F,
+    ) -> Result<(), String> {
+        let Some(cache) = &self.experts else {
+            return Err("JANG MoE requires an active expert cache".into());
+        };
+        if !cache.borrow().slab_enabled() {
+            return Err("expert cache slabs unavailable".into());
+        }
+        let expected_bytes = [
+            layouts[0].slab_bytes(),
+            layouts[1].slab_bytes(),
+            layouts[2].slab_bytes(),
+        ];
+        for &id_u32 in unique_ids {
+            if (id_u32 as usize) >= n_experts {
+                return Err(format!("expert {id_u32} out of bounds ({n_experts})"));
+            }
+        }
+        let mut fired_early = false;
+        let decode_mode = unique_ids.len() < 64;
+        for attempt in 0..2 {
+            let mut missing: Vec<(usize, usize)> = Vec::new();
+            {
+                let mut rw = cache.borrow_mut();
+                for &id_u32 in unique_ids {
+                    let id = id_u32 as usize;
+                    for (j, name) in switch_names.iter().enumerate() {
+                        let ready = rw
+                            .ready_addrs(name)
+                            .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
+                        if ready {
+                            if attempt == 0 && touch_hits {
+                                if decode_mode {
+                                    let _ = rw.get(name, id)?;
+                                } else {
+                                    let _ = rw.get_scan(name, id)?;
+                                }
+                            }
+                        } else {
+                            rw.evict_unslabbed(name, id)?;
+                            missing.push((j, id));
+                        }
+                    }
+                }
+            }
+            if missing.is_empty() {
+                break;
+            }
+            const PIPE: usize = 64;
+            let mut scheduled = 0usize;
+            for resolve_idx in 0..missing.len() {
+                while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
+                    let (j, id) = missing[scheduled];
+                    self.prefetch_jang_expert(&switch_names[j], &layouts[j], id)?;
+                    scheduled += 1;
+                }
+                let (j, id) = missing[resolve_idx];
+                let _ = cache.borrow_mut().get(&switch_names[j], id)?;
+                if !fired_early && attempt == 0 && scheduled == missing.len() && resolve_idx >= 1 {
+                    fired_early = true;
+                    on_early_progress();
+                }
+            }
+        }
+        if !hot_ids.is_empty() {
+            let mut rw = cache.borrow_mut();
+            for &id_u32 in hot_ids {
+                let id = id_u32 as usize;
+                for name in switch_names {
+                    rw.promote_hot(name, id);
+                }
+            }
+        }
+        let rw = cache.borrow();
+        let tg = rw.ready_addrs(&switch_names[0]).ok_or("missing JANG gate ready_addrs")?;
+        let tu = rw.ready_addrs(&switch_names[1]).ok_or("missing JANG up ready_addrs")?;
+        let td = rw.ready_addrs(&switch_names[2]).ok_or("missing JANG down ready_addrs")?;
+        for &id_u32 in unique_ids {
+            let id = id_u32 as usize;
+            let (g, gl) = tg[id];
+            let (u, ul) = tu[id];
+            let (d, dl) = td[id];
+            if g == 0 || u == 0 || d == 0
+                || gl != expected_bytes[0] || ul != expected_bytes[1] || dl != expected_bytes[2]
+            {
+                return Err(format!("JANG expert {id} incomplete after bulk load"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact CPU reference matvec `y = x @ W_hat[index]^T` for JANGT / JANGH experts
+    /// (matches `jjang-ai/jangq` & `jang_oracle.py` identically!).
+    pub(crate) fn jang_expert_matvec_cpu(
+        &self,
+        layout: &JangPlaneLayout,
+        index: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        match layout {
+            JangPlaneLayout::Jangt(jt) => {
+                if x.len() != jt.cols {
+                    return Err(format!("JANGT matvec input len {} != cols {}", x.len(), jt.cols));
+                }
+                let (mult, pat4, mu, isd) = jangt_rate_constants(jt.kbits_x4)?;
+                let mut s_eff = jt.su.clone();
+                if let Some((cs_sh, cs_off, cs_len)) = jt.cs {
+                    let start = cs_off as usize + index * cs_len;
+                    let raw = &self.shards[cs_sh][start..start + cs_len];
+                    for (se, ch) in s_eff.iter_mut().zip(raw.chunks_exact(4)) {
+                        *se *= f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    }
+                }
+                let mut valid_oc: Vec<(usize, usize)> = Vec::new();
+                if jt.n_out_eff > 0 {
+                    let (oc_sh, oc_off, oc_len) = jt.ocol;
+                    let start = oc_off as usize + index * oc_len;
+                    let raw = &self.shards[oc_sh][start..start + oc_len];
+                    for (j, ch) in raw.chunks_exact(4).enumerate() {
+                        let c = i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        if c >= 0 {
+                            let cu = c as usize;
+                            s_eff[cu] = 0.0;
+                            valid_oc.push((j, cu));
+                        }
+                    }
+                }
+                let mut xr: Vec<f32> = x.iter().zip(&s_eff).map(|(&a, &b)| a * b).collect();
+                wht_blockwise_in_place(&mut xr, 128);
+                let mut se = 0.0f32;
+                let mut so = 0.0f32;
+                for pair in xr.chunks_exact(2) {
+                    se += pair[0];
+                    so += pair[1];
+                }
+                let (pk_sh, pk_off, pk_len) = jt.packed;
+                let pk_raw = &self.shards[pk_sh][pk_off as usize + index * pk_len..pk_off as usize + (index + 1) * pk_len];
+                let (sc_sh, sc_off, sc_len) = jt.scale;
+                let sc_raw = &self.shards[sc_sh][sc_off as usize + index * sc_len..sc_off as usize + (index + 1) * sc_len];
+                let (wo_sh, wo_off, wo_len) = jt.wout;
+                let wo_raw = if !valid_oc.is_empty() {
+                    &self.shards[wo_sh][wo_off as usize + index * wo_len..wo_off as usize + (index + 1) * wo_len]
+                } else {
+                    &[]
+                };
+                let t_steps = jt.cols / 2;
+                let mut offs = Vec::with_capacity(t_steps);
+                let mut acc_bit = 0usize;
+                for t in 0..t_steps {
+                    if t > 0 {
+                        acc_bit += pat4[t & 3] as usize;
+                    }
+                    offs.push(acc_bit);
+                }
+                let mut out = vec![0.0f32; jt.rows];
+                let row_bytes = jt.w_words * 4;
+                for r in 0..jt.rows {
+                    let rw = &pk_raw[r * row_bytes..(r + 1) * row_bytes];
+                    let mut a0 = 0.0f32;
+                    let mut a1 = 0.0f32;
+                    for (t, &bit) in offs.iter().enumerate() {
+                        let wi = bit >> 5;
+                        let sh = bit & 31;
+                        let w0 = u32::from_le_bytes([rw[4 * wi], rw[4 * wi + 1], rw[4 * wi + 2], rw[4 * wi + 3]]);
+                        let raw_bits = if sh == 0 {
+                            w0
+                        } else {
+                            let w1 = u32::from_le_bytes([
+                                rw[4 * (wi + 1)],
+                                rw[4 * (wi + 1) + 1],
+                                rw[4 * (wi + 1) + 2],
+                                rw[4 * (wi + 1) + 3],
+                            ]);
+                            (w0 >> sh) | (w1 << (32 - sh))
+                        };
+                        let s = raw_bits & 0xFFFu32;
+                        let p = (s.wrapping_mul(mult) & 0x8FFF_8FFFu32) | 0x3000_3000u32;
+                        let v0 = f16::from_bits((p & 0xFFFF) as u16).to_f32();
+                        let v1 = f16::from_bits((p >> 16) as u16).to_f32();
+                        a0 += xr[2 * t] * v0;
+                        a1 += xr[2 * t + 1] * v1;
+                    }
+                    let sc_r = f32::from_le_bytes([sc_raw[4 * r], sc_raw[4 * r + 1], sc_raw[4 * r + 2], sc_raw[4 * r + 3]]);
+                    let mut y = ((a0 - mu[0] * se) * isd[0] + (a1 - mu[1] * so) * isd[1]) * sc_r;
+                    for &(j, c) in &valid_oc {
+                        let idx_b = (r * jt.n_out_disk + j) * 2;
+                        let wv = f16::from_le_bytes([wo_raw[idx_b], wo_raw[idx_b + 1]]).to_f32();
+                        y += x[c] * wv;
+                    }
+                    out[r] = y;
+                }
+                Ok(out)
+            }
+            JangPlaneLayout::Jangh(jh) => {
+                if x.len() != jh.cols {
+                    return Err(format!("JANGH matvec input len {} != cols {}", x.len(), jh.cols));
+                }
+                let mut xr = x.to_vec();
+                if jh.has_h32 {
+                    wht_blockwise_in_place(&mut xr, 32);
+                }
+                let (alpha, beta) = match jh.bits {
+                    2 => (0.8929999999999999f64, 0.05065f64),
+                    3 => (0.47124999999999995f64, 0.011599999999999997f64),
+                    4 => (0.2405f64, 0.002100000000000002f64),
+                    b => return Err(format!("unsupported JANGH bits={b}")),
+                };
+                let n_lv = 1usize << jh.bits;
+                let half_lv = (n_lv - 1) as f64 / 2.0;
+                let cb: Vec<f32> = (0..n_lv)
+                    .map(|q| {
+                        let u = q as f64 - half_lv;
+                        (u * (alpha + beta * u * u)) as f32
+                    })
+                    .collect();
+                let (pk_sh, pk_off, pk_len) = jh.packed;
+                let pk_raw = &self.shards[pk_sh][pk_off as usize + index * pk_len..pk_off as usize + (index + 1) * pk_len];
+                let (sc_sh, sc_off, sc_len) = jh.scales;
+                let sc_raw = &self.shards[sc_sh][sc_off as usize + index * sc_len..sc_off as usize + (index + 1) * sc_len];
+                let mask = (1u32 << jh.bits) - 1;
+                let row_bytes = jh.w_words * 4;
+                let mut out = vec![0.0f32; jh.rows];
+                for r in 0..jh.rows {
+                    let rw = &pk_raw[r * row_bytes..(r + 1) * row_bytes];
+                    let mut acc = 0.0f32;
+                    for c in 0..jh.cols {
+                        let bit = c * (jh.bits as usize);
+                        let wi = bit >> 5;
+                        let sh = bit & 31;
+                        let w0 = u32::from_le_bytes([rw[4 * wi], rw[4 * wi + 1], rw[4 * wi + 2], rw[4 * wi + 3]]);
+                        let mut v = w0 >> sh;
+                        if sh + (jh.bits as usize) > 32 {
+                            let w1 = u32::from_le_bytes([
+                                rw[4 * (wi + 1)],
+                                rw[4 * (wi + 1) + 1],
+                                rw[4 * (wi + 1) + 2],
+                                rw[4 * (wi + 1) + 3],
+                            ]);
+                            v |= w1 << (32 - sh);
+                        }
+                        acc += xr[c] * cb[(v & mask) as usize];
+                    }
+                    let sc = f16::from_le_bytes([sc_raw[2 * r], sc_raw[2 * r + 1]]).to_f32();
+                    out[r] = acc * sc;
+                }
+                Ok(out)
+            }
+        }
+    }
+
     pub fn has_deepseek_v41_mtp(&self) -> bool {
         let t = self.text();
         let mt = t.get("model_type").and_then(Value::as_str).unwrap_or("");
@@ -2968,6 +3548,7 @@ impl Checkpoint {
         self.mtp_path = Some(resolved);
         self.dspark_format = fmt;
         *self.dspark_model.borrow_mut() = None;
+        self.resident_mtp_cache.borrow_mut().clear();
         Ok(())
     }
 
@@ -3005,6 +3586,21 @@ impl Checkpoint {
         } else {
             0
         }
+    }
+
+    pub(crate) fn get_or_init_resident_mtp<T: 'static, F>(&self, key: &str, init: F) -> Result<Rc<T>, String>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        if let Some(existing) = self.resident_mtp_cache.borrow().get(key) {
+            if let Ok(typed) = Rc::clone(existing).downcast::<T>() {
+                return Ok(typed);
+            }
+        }
+        let val = Rc::new(init()?);
+        let any_rc: Rc<dyn std::any::Any> = val.clone();
+        self.resident_mtp_cache.borrow_mut().insert(key.to_owned(), any_rc);
+        Ok(val)
     }
 
     pub(crate) fn dspark_model(&self) -> Result<Rc<crate::dspark::DsparkModel>, String> {
@@ -3197,6 +3793,212 @@ impl Checkpoint {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct JangtPlaneLayout {
+    pub n_experts: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub w_words: usize,
+    pub kbits_x4: u32,
+    pub n_out_disk: usize,
+    pub n_out_eff: usize,
+    pub packed: (usize, u64, usize),
+    pub scale: (usize, u64, usize),
+    pub wout: (usize, u64, usize),
+    pub ocol: (usize, u64, usize),
+    pub cs: Option<(usize, u64, usize)>,
+    pub off_scale: u32,
+    pub off_wout: u32,
+    pub off_ocol: u32,
+    pub off_cs: u32,
+    pub used_bytes: u32,
+    pub slab_bytes: u32,
+    pub su: Vec<f32>,
+    pub shared_ocol: Option<Vec<i32>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct JanghPlaneLayout {
+    pub n_experts: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub bits: u32,
+    pub w_words: usize,
+    pub has_h32: bool,
+    pub packed: (usize, u64, usize),
+    pub scales: (usize, u64, usize),
+    pub off_scales: u32,
+    pub used_bytes: u32,
+    pub slab_bytes: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum JangPlaneLayout {
+    Jangt(JangtPlaneLayout),
+    Jangh(JanghPlaneLayout),
+}
+
+impl JangPlaneLayout {
+    pub(crate) fn n_experts(&self) -> usize {
+        match self {
+            Self::Jangt(j) => j.n_experts,
+            Self::Jangh(j) => j.n_experts,
+        }
+    }
+
+    pub(crate) fn used_bytes(&self) -> u32 {
+        match self {
+            Self::Jangt(j) => j.used_bytes,
+            Self::Jangh(j) => j.used_bytes,
+        }
+    }
+
+    pub(crate) fn slab_bytes(&self) -> u32 {
+        match self {
+            Self::Jangt(j) => j.slab_bytes,
+            Self::Jangh(j) => j.slab_bytes,
+        }
+    }
+
+    pub(crate) fn placed_ranges(&self, index: usize) -> Result<Vec<(usize, Range<usize>, usize)>, String> {
+        let n = self.n_experts();
+        if index >= n {
+            return Err(format!("JANG expert {index} out of bounds ({n})"));
+        }
+        let mut out = Vec::with_capacity(5);
+        match self {
+            Self::Jangt(jt) => {
+                let push_loc = |v: &mut Vec<(usize, Range<usize>, usize)>, loc: (usize, u64, usize), dst_off: u32| {
+                    let st = (loc.1 as usize) + index * loc.2;
+                    v.push((loc.0, st..st + loc.2, dst_off as usize));
+                };
+                push_loc(&mut out, jt.packed, 0);
+                push_loc(&mut out, jt.scale, jt.off_scale);
+                if jt.n_out_eff > 0 {
+                    push_loc(&mut out, jt.wout, jt.off_wout);
+                    push_loc(&mut out, jt.ocol, jt.off_ocol);
+                }
+                if let Some(cs) = jt.cs {
+                    push_loc(&mut out, cs, jt.off_cs);
+                }
+            }
+            Self::Jangh(jh) => {
+                let p_st = (jh.packed.1 as usize) + index * jh.packed.2;
+                out.push((jh.packed.0, p_st..p_st + jh.packed.2, 0));
+                let s_st = (jh.scales.1 as usize) + index * jh.scales.2;
+                out.push((jh.scales.0, s_st..s_st + jh.scales.2, jh.off_scales as usize));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[inline]
+pub(crate) fn bucket_jang_slab_bytes(used_bytes: usize) -> u32 {
+    let aligned = (used_bytes + 255) & !255;
+    let bucketed = if aligned >= (1 << 20) {
+        // 800 KiB unit (exact multiple of 256!) collapses all 14 JANGHT1.4 expert sizes
+        // into EXACTLY 4 slab size classes with 97.7%-98.9% 128 MiB slab utilization!
+        const UNIT: usize = 800 * 1024;
+        aligned.div_ceil(UNIT) * UNIT
+    } else {
+        aligned
+    };
+    u32::try_from(bucketed).expect("JANG slab bytes overflow u32")
+}
+
+pub(crate) fn jangt_rate_pattern_and_mult(kbits_x4: u32) -> Option<(u32, [u32; 4])> {
+    match kbits_x4 {
+        4 => Some((590_428_815, [2, 2, 2, 2])),
+        5 => Some((2_627_773_477, [4, 2, 2, 2])),
+        6 => Some((2_124_823_417, [4, 2, 4, 2])),
+        7 => Some((3_780_855_697, [4, 4, 4, 2])),
+        8 => Some((636_231_159, [4, 4, 4, 4])),
+        9 => Some((1_786_522_739, [6, 4, 4, 4])),
+        10 => Some((636_231_159, [6, 4, 6, 4])),
+        11 => Some((2_360_047_039, [6, 6, 6, 4])),
+        12 => Some((668_265_263, [6, 6, 6, 6])),
+        14 => Some((2_738_685_841, [8, 6, 8, 6])),
+        16 => Some((2_356_284_575, [8, 8, 8, 8])),
+        _ => None,
+    }
+}
+
+pub(crate) fn jangt_words_per_row(kin: usize, kbits_x4: u32) -> Option<usize> {
+    if kin == 0 || !kin.is_multiple_of(2) {
+        return None;
+    }
+    let (_, pat) = jangt_rate_pattern_and_mult(kbits_x4)?;
+    let t = kin / 2;
+    let mut last_off = 0usize;
+    for step in 1..t {
+        last_off += pat[step & 3] as usize;
+    }
+    Some((last_off + 12).div_ceil(32) + 1)
+}
+
+pub(crate) fn infer_jangt_kbits_x4(kin: usize, w_words: usize) -> Option<u32> {
+    for x4 in [4u32, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16] {
+        if jangt_words_per_row(kin, x4) == Some(w_words) {
+            return Some(x4);
+        }
+    }
+    None
+}
+
+pub(crate) fn jangt_rate_constants(kbits_x4: u32) -> Result<(u32, [u32; 4], [f32; 2], [f32; 2]), String> {
+    let (mult, pat) = jangt_rate_pattern_and_mult(kbits_x4)
+        .ok_or_else(|| format!("unsupported JANGT rate kbits_x4={kbits_x4}"))?;
+    let mut raw0 = [0.0f32; 4096];
+    let mut raw1 = [0.0f32; 4096];
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    for s in 0u32..4096u32 {
+        let p = (s.wrapping_mul(mult) & 0x8FFF_8FFFu32) | 0x3000_3000u32;
+        let v0 = f16::from_bits((p & 0xFFFF) as u16).to_f32();
+        let v1 = f16::from_bits((p >> 16) as u16).to_f32();
+        raw0[s as usize] = v0;
+        raw1[s as usize] = v1;
+        s0 += v0;
+        s1 += v1;
+    }
+    let mu0 = s0 / 4096.0f32;
+    let mu1 = s1 / 4096.0f32;
+    let mut v0_sum = 0.0f32;
+    let mut v1_sum = 0.0f32;
+    for i in 0..4096 {
+        let d0 = raw0[i] - mu0;
+        let d1 = raw1[i] - mu1;
+        v0_sum += d0 * d0;
+        v1_sum += d1 * d1;
+    }
+    let isd0 = 1.0f32 / (v0_sum / 4096.0f32).sqrt();
+    let isd1 = 1.0f32 / (v1_sum / 4096.0f32).sqrt();
+    Ok((mult, pat, [mu0, mu1], [isd0, isd1]))
+}
+
+pub(crate) fn wht_blockwise_in_place(v: &mut [f32], block: usize) {
+    debug_assert!(block.is_power_of_two() && v.len().is_multiple_of(block));
+    let scale = 1.0f32 / (block as f32).sqrt();
+    for chunk in v.chunks_exact_mut(block) {
+        let mut h = 1usize;
+        while h < block {
+            for base in (0..block).step_by(h * 2) {
+                for j in 0..h {
+                    let a = chunk[base + j];
+                    let b = chunk[base + j + h];
+                    chunk[base + j] = a + b;
+                    chunk[base + j + h] = a - b;
+                }
+            }
+            h <<= 1;
+        }
+        for x in chunk.iter_mut() {
+            *x *= scale;
+        }
+    }
+}
+
 fn row_bytes(bytes: &[u8], rows: usize, row: usize) -> &[u8] {
     let stride = bytes.len() / rows;
     &bytes[row * stride..(row + 1) * stride]
@@ -3255,5 +4057,177 @@ mod tests {
         assert!(ckpt.ensure_mxfp4_experts_resident_2(&names2, &[crate::experts::MAX_RESIDENT_EXPERTS as u32], 256).is_err());
         drop(ckpt);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn jangt_constants_words_and_slab_bucketing_match_spec() {
+        // Exact bit-for-bit hex match with `jang_tools.jangt.fractional.code_table` (`JANGHT14_SPEC.md` §1.2).
+        let expected: [(u32, u32, u32, u32, u32, u32, usize, usize); 5] = [
+            (4,  0x23313a8f, 0x3a2c8c00, 0x3a085a00, 0x3f9177ed, 0x3f910cbe, 162, 74),
+            (6,  0x7ea63b79, 0xb90b4000, 0x39f2bc00, 0x3f9177e4, 0x3f9089d8, 242, 110),
+            (8,  0x25ec1df7, 0xbb03e600, 0xbc3beac0, 0x3f917802, 0x3f9198ae, 322, 146),
+            (10, 0x25ec1df7, 0xbb03e600, 0xbc3beac0, 0x3f917802, 0x3f9198ae, 402, 182),
+            (12, 0x27d4eb2f, 0xb8240000, 0x3a999600, 0x3f9177e4, 0x3f91553a, 482, 218),
+        ];
+        for (kx4, mult, mu0_h, mu1_h, isd0_h, isd1_h, w5120, w2304) in expected {
+            let (got_mult, _) = jangt_rate_pattern_and_mult(kx4).unwrap();
+            assert_eq!(got_mult, mult, "MULT mismatch for kx4={kx4}");
+            assert_eq!(jangt_words_per_row(5120, kx4).unwrap(), w5120);
+            assert_eq!(jangt_words_per_row(2304, kx4).unwrap(), w2304);
+            assert_eq!(infer_jangt_kbits_x4(5120, w5120), Some(kx4));
+            assert_eq!(infer_jangt_kbits_x4(2304, w2304), Some(kx4));
+            let (_, _, [mu0, mu1], [isd0, isd1]) = jangt_rate_constants(kx4).unwrap();
+            assert_eq!(mu0.to_bits(), mu0_h, "mu0 mismatch for kx4={kx4}");
+            assert_eq!(mu1.to_bits(), mu1_h, "mu1 mismatch for kx4={kx4}");
+            // Allow at most 1 ULP on `1 / sqrt(var)` vs numpy float32 std.
+            assert!((isd0.to_bits() as i64 - isd0_h as i64).abs() <= 1, "isd0 mismatch for kx4={kx4}: got {:#x} want {:#x}", isd0.to_bits(), isd0_h);
+            assert!((isd1.to_bits() as i64 - isd1_h as i64).abs() <= 1, "isd1 mismatch for kx4={kx4}: got {:#x} want {:#x}", isd1.to_bits(), isd1_h);
+        }
+
+        // Verify 800 KiB bucketing collapses ALL 14 JANGHT1.4 real plane sizes into EXACTLY 4 buckets!
+        let mut buckets = std::collections::BTreeSet::new();
+        // gu: N=2304, kin=5120, W in {162, 242}, n_out_eff in {0, 1, 2}
+        for &(w, n_out) in &[(162usize, 0usize), (162, 1), (162, 2), (242, 0)] {
+            let mut raw = 2304 * w * 4;
+            raw = (raw + 255) & !255;
+            raw += 2304 * 4;
+            if n_out > 0 {
+                raw = (raw + 255) & !255;
+                raw += n_out * 4;
+                raw = (raw + 255) & !255;
+                raw += 2304 * n_out * 2;
+            }
+            raw = (raw + 255) & !255;
+            let b = bucket_jang_slab_bytes(raw) as usize;
+            assert_eq!(b % 256, 0);
+            assert!(b >= raw);
+            buckets.insert(b);
+        }
+        // dn: N=5120, kin=2304, W in {74, 110, 146, 182}, n_out_eff in {0, 5, 6, 8}, + jt_cs [2304*4]
+        for &(w, n_out) in &[(74usize, 0usize), (74, 6), (74, 8), (110, 0), (110, 8), (146, 5), (146, 8), (182, 8)] {
+            let mut raw = 5120 * w * 4;
+            raw = (raw + 255) & !255;
+            raw += 5120 * 4;
+            if n_out > 0 {
+                raw = (raw + 255) & !255;
+                raw += n_out * 4;
+                raw = (raw + 255) & !255;
+                raw += 5120 * n_out * 2;
+            }
+            raw = (raw + 255) & !255;
+            raw += 2304 * 4;
+            raw = (raw + 255) & !255;
+            let b = bucket_jang_slab_bytes(raw) as usize;
+            assert_eq!(b % 256, 0);
+            assert!(b >= raw);
+            buckets.insert(b);
+        }
+        assert_eq!(
+            buckets.into_iter().collect::<Vec<_>>(),
+            vec![1_638_400, 2_457_600, 3_276_800, 4_096_000],
+            "all 14 JANGHT1.4 plane sizes must collapse into exactly 4 800 KiB-aligned slab classes"
+        );
+    }
+
+    #[test]
+    fn jang_matvec_matches_official_jangq_golden_vectors() {
+        // Golden outputs computed directly by `jang_oracle.py` (verified bit-exact vs `jjang-ai/jangq` v2.7.1)!
+        fn lcg_u32(mut x: u64, n: usize) -> Vec<u32> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (x >> 32) as u32
+                })
+                .collect()
+        }
+
+        let kin = 256usize;
+        let rows = 4usize;
+        let x: Vec<f32> = (0..kin).map(|k| (0.17 * k as f64 + 0.3).sin() as f32).collect();
+        let su: Vec<f32> = (0..kin).map(|k| if ((k * 7 + 3) & 2) == 0 { 1.0 } else { -1.0 }).collect();
+        let cs: Vec<f32> = (0..kin).map(|k| 0.8 + 0.002 * k as f32).collect();
+        let sc: [f32; 4] = [0.25, 0.5, 0.75, 1.25];
+        let oc: [i32; 3] = [13, 199, -1];
+        let wo: [[f32; 3]; 4] = [
+            [0.5, -0.25, 0.0],
+            [-0.75, 0.125, 0.0],
+            [1.0, 0.5, 0.0],
+            [-0.5, 1.25, 0.0],
+        ];
+
+        let jangt_cases: [(u32, u64, [f32; 4]); 5] = [
+            (4,  100 + 12345, [2.4658399, -1.6504658, 10.8452578, 3.7643733]),
+            (6,  150 + 12345, [5.1755762, -1.1462851, -13.6786737, 5.0353322]),
+            (8,  200 + 12345, [1.5134323, -2.4092221, 8.4514141, 7.3666258]),
+            (10, 250 + 12345, [5.4079881, 8.3722992, 15.8086023, 8.0976915]),
+            (12, 300 + 12345, [-1.2395951, -3.3688188, -10.2056913, -24.5823689]),
+        ];
+        for (kx4, seed, want) in jangt_cases {
+            let w_words = jangt_words_per_row(kin, kx4).unwrap();
+            let mut pk = lcg_u32(seed, rows * w_words);
+            for r in 0..rows {
+                pk[r * w_words + w_words - 1] = 0;
+            }
+            let mut payload = Vec::new();
+            let mut hdr = serde_json::Map::new();
+            let mut push = |name: &str, dtype: &str, shape: Value, bytes: &[u8]| {
+                let s = payload.len();
+                payload.extend_from_slice(bytes);
+                let e = payload.len();
+                hdr.insert(name.into(), json!({"dtype": dtype, "shape": shape, "data_offsets": [s, e]}));
+            };
+            push("e.jt_packed", "U32", json!([1, rows, w_words]), &pk.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+            push("e.jt_scale", "F32", json!([1, rows]), &sc.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+            push("e.jt_su", "F32", json!([kin]), &su.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+            push("e.jt_ocol", "I32", json!([1, 3]), &oc.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+            push("e.jt_wout", "F16", json!([1, rows, 3]), &wo.iter().flatten().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect::<Vec<_>>());
+            push("e.jt_cs", "F32", json!([1, kin]), &cs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+            let cfg = json!({
+                "model_type": "deepseek_v41",
+                "quantization": {"e": {"format": "jangt", "kbits": (kx4 as f64) * 0.25}}
+            });
+            let (dir, ckpt) = make_temp_ckpt(cfg, Value::Object(hdr), &payload);
+            let layout = ckpt.jang_plane_layout("e", kin).unwrap().unwrap();
+            let got = ckpt.jang_expert_matvec_cpu(&layout, 0, &x).unwrap();
+            for r in 0..rows {
+                let diff = (got[r] - want[r]).abs();
+                assert!(diff < 5e-5, "JANGT kx4={kx4} row={r}: got={} want={} diff={diff}", got[r], want[r]);
+            }
+            drop(ckpt);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        let jangh_cases: [(usize, u64, [f32; 4]); 2] = [
+            (2, 2 * 999 + 777, [-4.7122946, -0.4153123, 15.9425335, 0.5668659]),
+            (3, 3 * 999 + 777, [3.9957242, -1.4454858, -6.1748548, 4.8083658]),
+        ];
+        for (bits, seed, want) in jangh_cases {
+            let w_words = (kin * bits) / 32;
+            let pk = lcg_u32(seed, rows * w_words);
+            let mut payload = Vec::new();
+            let mut hdr = serde_json::Map::new();
+            let mut push = |name: &str, dtype: &str, shape: Value, bytes: &[u8]| {
+                let s = payload.len();
+                payload.extend_from_slice(bytes);
+                let e = payload.len();
+                hdr.insert(name.into(), json!({"dtype": dtype, "shape": shape, "data_offsets": [s, e]}));
+            };
+            push("e.tq2_packed", "U32", json!([1, rows, w_words]), &pk.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+            push("e.tq2_scales", "F16", json!([1, rows]), &sc.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect::<Vec<_>>());
+            let cfg = json!({
+                "model_type": "deepseek_v41",
+                "quantization": {"e": {"format": "jangh", "bits": bits}},
+                "jangtq": {"rotation": "hadamard32"}
+            });
+            let (dir, ckpt) = make_temp_ckpt(cfg, Value::Object(hdr), &payload);
+            let layout = ckpt.jang_plane_layout("e", kin).unwrap().unwrap();
+            let got = ckpt.jang_expert_matvec_cpu(&layout, 0, &x).unwrap();
+            for r in 0..rows {
+                let diff = (got[r] - want[r]).abs();
+                assert!(diff < 5e-5, "JANGH bits={bits} row={r}: got={} want={} diff={diff}", got[r], want[r]);
+            }
+            drop(ckpt);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

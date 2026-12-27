@@ -1159,9 +1159,16 @@ impl<'a> Scheduler<'a> {
                                 sequence.resume_drafting = usize::MAX;
                             } else if hits < count && self.dflash.is_none() && !self.builtin_mtp {
                                 sequence.resume_drafting = sequence.computed + ids.len() + count;
-                            } else if self.builtin_mtp && evictions_delta >= 8 {
+                            } else if mtp_eviction_backoff(
+                                self.builtin_mtp,
+                                self.checkpoint.has_deepseek_v41_mtp(),
+                                evictions_delta,
+                            ) {
                                 // Only back off MTP when the bounded expert cache is actively
                                 // evicting (thrashing SSD), never during initial cold warm-up.
+                                // DeepSeek-V4.1 is exempt because its trained DSparkConfidenceHead
+                                // (`tau=0.72`) already dynamically clips low-confidence draft tails
+                                // even when streaming experts from SSD.
                                 sequence.resume_drafting = sequence.computed + ids.len() + 4;
                             }
                         } else if let (Some(session), Some(ms)) = (&mut sequence.dflash, target_ms) {
@@ -1290,21 +1297,12 @@ impl<'a> Scheduler<'a> {
                                         // Inkling-2 DSpark scales verify width dynamically with EWMA acceptance
                                         // so low-acceptance prose avoids extra unique MoE expert reads while
                                         // high-acceptance code rides the full configured lookahead.
-                                        let eff_cap = if self.checkpoint.has_inkling2_mtp() {
-                                            if sequence.mtp_acc_ewma < 0.70 {
-                                                cap.min(2)
-                                            } else if sequence.mtp_acc_ewma < 1.35 {
-                                                cap.min(3)
-                                            } else {
-                                                cap
-                                            }
-                                        } else if sequence.mtp_acc_ewma < 0.40 {
-                                            cap.min(1)
-                                        } else if sequence.mtp_acc_ewma < 1.55 {
-                                            cap.min(2)
-                                        } else {
-                                            cap
-                                        };
+                                        let eff_cap = mtp_effective_cap(
+                                            cap,
+                                            sequence.mtp_acc_ewma,
+                                            self.checkpoint.has_deepseek_v41_mtp(),
+                                            self.checkpoint.has_inkling2_mtp(),
+                                        );
                                         match decoder.propose_mtp(anchor, eff_cap) {
                                             Ok(toks) => toks.into_iter().map(|id| id as i32).collect(),
                                             Err(err) => {
@@ -1630,5 +1628,78 @@ fn select_prefill_checkpoints(
         out
     } else {
         spaced
+    }
+}
+
+#[inline]
+fn mtp_eviction_backoff(
+    builtin_mtp: bool,
+    is_deepseek_v41_mtp: bool,
+    evictions_delta: usize,
+) -> bool {
+    builtin_mtp && !is_deepseek_v41_mtp && evictions_delta >= 8
+}
+
+#[inline]
+fn mtp_effective_cap(
+    cap: usize,
+    mtp_acc_ewma: f32,
+    is_deepseek_v41_mtp: bool,
+    is_inkling2_mtp: bool,
+) -> usize {
+    if is_deepseek_v41_mtp {
+        // DeepSeek-V4.1's trained DSparkConfidenceHead (`tau=0.72`)
+        // dynamically controls the draft horizon; pass full `cap`
+        // so EWMA never prematurely clamps DSpark.
+        cap
+    } else if is_inkling2_mtp {
+        if mtp_acc_ewma < 0.70 {
+            cap.min(2)
+        } else if mtp_acc_ewma < 1.35 {
+            cap.min(3)
+        } else {
+            cap
+        }
+    } else if mtp_acc_ewma < 0.40 {
+        cap.min(1)
+    } else if mtp_acc_ewma < 1.55 {
+        cap.min(2)
+    } else {
+        cap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mtp_effective_cap, mtp_eviction_backoff};
+
+    #[test]
+    fn deepseek_v41_mtp_exempt_from_eviction_backoff_and_ewma_clamp() {
+        // DeepSeek-V4.1 streams experts on 64 GiB Macs (100-400 evictions per verify pass):
+        // must NEVER trigger 4-token eviction backoff.
+        for ev in [0usize, 7, 8, 50, 400] {
+            assert!(
+                !mtp_eviction_backoff(true, true, ev),
+                "DeepSeek-V4.1 must never back off MTP on evictions_delta={ev}"
+            );
+        }
+        // Non-DeepSeek-V4.1 builtin MTP still backs off when evictions_delta >= 8.
+        assert!(!mtp_eviction_backoff(true, false, 7));
+        assert!(mtp_eviction_backoff(true, false, 8));
+        assert!(mtp_eviction_backoff(true, false, 128));
+        assert!(!mtp_eviction_backoff(false, false, 128));
+
+        // DeepSeek-V4.1 always passes full `cap` regardless of EWMA so DSparkConfidenceHead controls horizon.
+        for ewma in [0.0f32, 0.1, 0.39, 0.7, 1.2, 2.0, 4.0] {
+            assert_eq!(mtp_effective_cap(5, ewma, true, false), 5);
+            assert_eq!(mtp_effective_cap(4, ewma, true, false), 4);
+        }
+        // Inkling-2 and generic MTP keep their EWMA clamping tiers.
+        assert_eq!(mtp_effective_cap(5, 0.2, false, true), 2);
+        assert_eq!(mtp_effective_cap(5, 1.0, false, true), 3);
+        assert_eq!(mtp_effective_cap(5, 1.8, false, true), 5);
+        assert_eq!(mtp_effective_cap(5, 0.2, false, false), 1);
+        assert_eq!(mtp_effective_cap(5, 1.0, false, false), 2);
+        assert_eq!(mtp_effective_cap(5, 2.0, false, false), 5);
     }
 }

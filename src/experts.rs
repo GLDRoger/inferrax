@@ -57,7 +57,7 @@ impl std::ops::Deref for Payload {
 type Loaded = Result<Payload, String>;
 
 struct Job {
-    ranges: Vec<(usize, Range<usize>)>,
+    ranges: Vec<(usize, Range<usize>, usize)>,
     bytes: usize,
     storage: Option<ExpertBuffer>,
     lane_bytes: usize,
@@ -261,9 +261,9 @@ impl ExpertCache {
 
     #[inline]
     fn key_freq_weight(key: &str) -> u16 {
-        // DSpark/MTP routed experts are shared across all draft tokens and small (~6.7 GiB total);
+        // DSpark/MTP routed experts are shared across all draft tokens and small (~2–6.7 GiB total);
         // weighting their accesses keeps hot MTP experts RAM-resident with zero SSD drafting stalls.
-        if key.contains(".mtp.") { 4 } else { 1 }
+        if key.contains(".mtp.") || key.starts_with("mtp.") { 4 } else { 1 }
     }
 
     #[inline]
@@ -349,19 +349,20 @@ impl ExpertCache {
         self.shared.bytes_read.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Zero-IO direct insertion of an expert plane already staged in host/shared RAM
-    /// (used by single-pass prefill to pin each layer's top-K prompt-hot experts into
-    /// `ExpertCache` without any extra SSD read!).
-    pub(crate) fn insert_preloaded(
+    /// Zero-IO direct insertion of a staged expert plane into a `slab_bytes`-bucketed Metal slab slice
+    /// (allows padded multi-class JANGT/JANGH planes to share fixed-bucket slabs cleanly).
+    pub(crate) fn insert_preloaded_padded(
         &mut self,
         key: &str,
         expert: usize,
         data: &[u8],
+        slab_bytes: usize,
         gpu: &Linear,
         freq_hits: u16,
         promote: bool,
     ) -> Result<bool, String> {
-        if expert >= MAX_RESIDENT_EXPERTS || data.is_empty() || data.len() > self.budget {
+        let bytes = slab_bytes;
+        if expert >= MAX_RESIDENT_EXPERTS || data.is_empty() || bytes < data.len() || bytes > self.budget {
             return Ok(false);
         }
         if let Some(slot) = self.lookup(key, expert) {
@@ -374,7 +375,6 @@ impl ExpertCache {
             }
             return Ok(true);
         }
-        let bytes = data.len();
         if self.slab_bytes == 0 || !bytes.is_multiple_of(256) || bytes > self.slab_bytes {
             return Ok(false);
         }
@@ -397,7 +397,11 @@ impl ExpertCache {
         let Some(mut buf) = storage else {
             return Ok(false);
         };
-        buf.bytes_mut().copy_from_slice(data);
+        let dst = buf.bytes_mut();
+        dst[..data.len()].copy_from_slice(data);
+        if bytes > data.len() {
+            dst[data.len()..].fill(0);
+        }
         let slab_id = buf.slab_id();
         let payload = Payload::Metal(buf);
         let gpu_addr = payload.packed().map_or(0, |p| p.gpu_addr);
@@ -450,32 +454,70 @@ impl ExpertCache {
 
     #[inline]
     fn max_slab_pool_bytes(&self) -> usize {
-        self.budget.saturating_add(if self.use_lfu { 4 } else { 3 } * self.slab_bytes)
+        let active_classes = self.class_bytes.values().filter(|&&b| b > 0).count();
+        let slack = if active_classes >= 3 {
+            6
+        } else if self.use_lfu {
+            4
+        } else {
+            3
+        };
+        self.budget.saturating_add(slack * self.slab_bytes)
     }
 
-    /// Soft per-size-class ceiling so MTP MXFP4 experts (6.27 MiB) grow into dedicated
-    /// slabs up to ~1/9 of budget (3–4 GiB, holding ~85–92% of hot MTP experts) and then
-    /// recycle 1-for-1 without stealing excessive capacity from the 40-layer backbone.
+    /// Soft per-size-class ceiling so MTP experts grow into dedicated slabs up to ~1/9
+    /// of budget and mixed-bit backbone classes (e.g. 4-bucket JANGHT1.4) grow freely
+    /// until the slab pool fills and then recycle 1-for-1 without 128 MiB slab nukes.
     #[inline]
     fn class_soft_cap(&self, key: &str, bytes: usize) -> usize {
-        if key.contains(".mtp.") {
+        if key.contains(".mtp.") || key.starts_with("mtp.") {
             (self.budget / 9).clamp(512 << 20, 4 << 30).max(self.slab_bytes)
         } else {
             let _ = bytes;
-            self.slab_bytes
+            let active_classes = self.class_bytes.values().filter(|&&b| b > 0).count();
+            if active_classes >= 3 {
+                // Multi-class JANGHT backbone: let smaller classes acquire >= 2 slabs
+                // before enforcing 1-for-1 same-class recycling under a full pool.
+                (2 * self.slab_bytes).min(self.budget / 4).max(self.slab_bytes)
+            } else {
+                self.slab_bytes
+            }
         }
     }
 
-    /// Choose a preferred eviction size class so backbone planes (5.16 MiB) and
-    /// DSpark MTP MXFP4 planes (6.27 MiB) recycle their own slab slices 1-for-1
-    /// instead of evicting the wrong class and triggering 128 MiB slab nukes.
+    /// Choose a preferred eviction size class so backbone planes and MTP/mixed-bit classes
+    /// recycle their own slab slices 1-for-1 instead of triggering 128 MiB slab nukes,
+    /// while letting globally coldest SLRU/LFU entries evict whenever class `bytes` already
+    /// has a free slice or slab bump room!
     #[inline]
     fn preferred_evict_bytes(&self, key: &str, bytes: usize) -> Option<usize> {
         if self.slab_bytes == 0 || bytes < (1 << 20) {
             return None;
         }
         let cur_class = self.class_bytes.get(&bytes).copied().unwrap_or(0);
-        if key.contains(".mtp.") {
+        if key.contains(".mtp.") || key.starts_with("mtp.") {
+            if cur_class >= self.class_soft_cap(key, bytes) {
+                return Some(bytes);
+            }
+            return None;
+        }
+        let active_classes = self.class_bytes.values().filter(|&&b| b > 0).count();
+        if active_classes >= 3 {
+            // If we already have a free slice of this class or can allocate a new slab
+            // without hitting the pool ceiling, let global SLRU/LFU pick the coldest victim
+            // so the 4 JANGHT classes self-balance naturally to their true Zipf shares!
+            let has_free = self.free_slices.get(&bytes).is_some_and(|v| !v.is_empty());
+            let pool_has_room = self.slabs.len().saturating_mul(self.slab_bytes) < self.max_slab_pool_bytes();
+            if has_free || pool_has_room {
+                return None;
+            }
+            let has_bump = self.slabs.iter().enumerate().any(|(sid, s)| {
+                (self.slab_elem_bytes[sid] == 0 || self.slab_elem_bytes[sid] == bytes)
+                    && self.slab_cursors[sid].checked_add(bytes).is_some_and(|end| end <= s.bytes)
+            });
+            if has_bump {
+                return None;
+            }
             if cur_class >= self.class_soft_cap(key, bytes) {
                 return Some(bytes);
             }
@@ -1078,7 +1120,126 @@ impl ExpertCache {
         self.reserved += bytes;
         *self.class_bytes.entry(bytes).or_insert(0) += bytes;
         self.append(slot);
-        if self.sender.as_ref().unwrap().send(Job { ranges, bytes, storage, lane_bytes, result }).is_err() {
+        let mut cursor = 0usize;
+        let placed: Vec<(usize, Range<usize>, usize)> = ranges
+            .into_iter()
+            .map(|(file, range)| {
+                let len = range.end - range.start;
+                let off = cursor;
+                cursor += len;
+                (file, range, off)
+            })
+            .collect();
+        if self.sender.as_ref().unwrap().send(Job { ranges: placed, bytes, storage, lane_bytes, result }).is_err() {
+            self.remove(slot);
+            return Err("expert reader stopped before scheduling".into());
+        }
+        Ok(())
+    }
+
+    /// Schedule a multi-range expert plane with explicit destination offsets inside a
+    /// `bytes`-sized (256-byte aligned, bucketed) Metal slab slice (used by JANGT/JANGH).
+    pub(crate) fn schedule_placed(
+        &mut self,
+        key: &str,
+        expert: usize,
+        ranges: Vec<(usize, Range<usize>, usize)>,
+        bytes: usize,
+        gpu: &Linear,
+    ) -> Result<(), String> {
+        if self.lookup(key, expert).is_some() {
+            return Ok(());
+        }
+        for &(file, ref range, dst_off) in &ranges {
+            if file >= self.file_count {
+                return Err(format!("expert range references missing file {file}"));
+            }
+            let len = range.end.checked_sub(range.start)
+                .ok_or_else(|| "reversed expert range".to_string())?;
+            u64::try_from(range.start).map_err(|_| "expert offset exceeds u64".to_string())?;
+            let end = dst_off.checked_add(len).ok_or_else(|| "placed dst_off overflow".to_string())?;
+            if end > bytes {
+                return Err(format!("placed expert range [{dst_off}..{end}) exceeds slab bytes {bytes}"));
+            }
+        }
+        self.counters.misses += 1;
+        if bytes < 16384 || !bytes.is_multiple_of(256) || bytes > self.budget || self.slab_bytes == 0 || bytes > self.slab_bytes {
+            return Ok(());
+        }
+        let mut storage = None;
+        let prefer_bytes = self.preferred_evict_bytes(key, bytes);
+        while self.reserved > self.budget - bytes {
+            let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else { break };
+            let result = self.resolve(victim);
+            let old = self.remove(victim);
+            if storage.is_none() {
+                if let Some(Payload::Metal(buffer)) = old.filter(|payload| payload.len() == bytes) {
+                    storage = Some(buffer);
+                }
+            }
+            self.counters.evictions += 1;
+            self.resume_at_hit = self.counters.hits.saturating_add(128);
+            result?;
+        }
+        let mut os_alloc_failed = false;
+        let mut storage = match storage {
+            Some(buf) => Some(buf),
+            None => {
+                let (buf, failed) = self.alloc_slab_slice(gpu, bytes);
+                os_alloc_failed = failed;
+                buf
+            }
+        };
+        if storage.is_none() && !self.slabs.is_empty() {
+            if os_alloc_failed {
+                let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
+                self.clamp_budget(slab_cap);
+            }
+            if !os_alloc_failed
+                && self.class_bytes.get(&bytes).copied().unwrap_or(0)
+                    >= self.class_soft_cap(key, bytes)
+            {
+                if let Some(victim) = self.pick_eviction_victim_for(Some(bytes)) {
+                    let res = self.resolve(victim);
+                    let old = self.remove(victim);
+                    self.counters.evictions += 1;
+                    res?;
+                    if let Some(Payload::Metal(buf)) = old.filter(|p| p.len() == bytes) {
+                        storage = Some(buf);
+                    }
+                }
+            }
+            if storage.is_none() {
+                storage = self.reclaim_slab_for(key, bytes)?;
+            }
+            while self.reserved > self.budget.saturating_sub(bytes) {
+                let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else { break };
+                let result = self.resolve(victim);
+                let _old = self.remove(victim);
+                self.counters.evictions += 1;
+                result?;
+            }
+        }
+        let Some(storage) = storage else {
+            return Ok(());
+        };
+        let slab_id = storage.slab_id();
+        let (result, receiver) = mpsc::channel();
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.entries.push(None);
+            self.lru.push(LruNode { bytes: 0, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, freq: 0 });
+            self.entries.len() - 1
+        });
+        let (freq_id, init_freq) = self.bump_freq_key(key, expert, Self::key_freq_weight(key));
+        self.entries[slot] = Some(Entry {
+            key: key.to_owned(), expert, bytes, slab_id, freq_id, state: State::Pending(receiver),
+        });
+        self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, freq: init_freq };
+        self.index.entry(key.to_owned()).or_default().insert(expert, slot);
+        self.reserved += bytes;
+        *self.class_bytes.entry(bytes).or_insert(0) += bytes;
+        self.append(slot);
+        if self.sender.as_ref().unwrap().send(Job { ranges, bytes, storage: Some(storage), lane_bytes: 0, result }).is_err() {
             self.remove(slot);
             return Err("expert reader stopped before scheduling".into());
         }
@@ -1477,16 +1638,14 @@ fn read_job(files: &[File], job: &mut Job, shared: &Shared) -> Loaded {
         Payload::Host(v) => v.as_mut_slice(),
         Payload::Metal(buffer) => buffer.bytes_mut(),
     };
-    let mut cursor = 0;
-    for (file, range) in &job.ranges {
+    for &(file, ref range, dst_off) in &job.ranges {
         if shared.stopping.load(Ordering::Relaxed) {
             return Err("expert reader shutting down".into());
         }
         let len = range.end - range.start;
-        files[*file].read_exact_at(&mut data[cursor..cursor + len], range.start as u64)
+        files[file].read_exact_at(&mut data[dst_off..dst_off + len], range.start as u64)
             .map_err(|error| format!("read file {file} at {} ({len} bytes): {error}", range.start))?;
         shared.bytes_read.fetch_add(len, Ordering::Relaxed);
-        cursor += len;
     }
     if job.lane_bytes != 0 {
         if let Payload::Metal(buffer) = &mut payload { buffer.pack_lanes(job.lane_bytes); }
@@ -2069,5 +2228,55 @@ mod tests {
         assert!(!cache.contains("layers.0.switch_mlp.gate_proj", 0));
         assert!(!cache.contains("layers.0.switch_mlp.gate_proj", 1));
         cache.set_pinned_prefix(None);
+    }
+
+    #[test]
+    fn janght_4class_placed_slab_pool_zero_thrash() {
+        let gpu = Linear::new().unwrap();
+        let mut backing = vec![0u8; 4 << 20];
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8;
+        }
+        let file = input(&backing);
+        let mut cache = ExpertCache::new(vec![file], 64 << 20).unwrap();
+        cache.preflight_slab(&gpu).unwrap();
+        assert!(cache.slab_enabled());
+        assert_eq!(ExpertCache::key_freq_weight("mtp.0.ffn.experts.gate_proj"), 4);
+
+        // Exercise all 4 JANGHT1.4 bucket sizes via `schedule_placed` with non-contiguous dst_off!
+        let buckets = [1_638_400usize, 2_457_600, 3_276_800, 4_096_000];
+        for (ci, &slab_bytes) in buckets.iter().enumerate() {
+            let key = format!("layers.{ci}.ffn.experts.down_proj");
+            let off1 = (slab_bytes - 8192) & !255;
+            let off2 = (slab_bytes - 4096) & !255;
+            for e in 0..4 {
+                cache
+                    .schedule_placed(
+                        &key,
+                        e,
+                        vec![
+                            (0, 0..16384, 0),
+                            (0, 32768..(32768 + 2048), off1),
+                            (0, 65536..(65536 + 1024), off2),
+                        ],
+                        slab_bytes,
+                        &gpu,
+                    )
+                    .unwrap();
+                let plane = cache.get(&key, e).unwrap().unwrap();
+                assert!(plane.packed().is_some(), "class {ci} expert {e} must live on slab");
+                let slot = cache.lookup(&key, e).unwrap();
+                assert!(cache.entries[slot].as_ref().unwrap().slab_id.is_some());
+            }
+        }
+        // Also verify `insert_preloaded_padded` places into exact bucketed slab size without host fallback.
+        let staged = vec![0x5Au8; 1_500_000];
+        let inserted = cache
+            .insert_preloaded_padded("layers.0.ffn.experts.gate_proj", 9, &staged, 1_638_400, &gpu, 3, true)
+            .unwrap();
+        assert!(inserted);
+        let p = cache.get("layers.0.ffn.experts.gate_proj", 9).unwrap().unwrap();
+        assert!(p.packed().is_some());
+        assert!(cache.slab_enabled());
     }
 }

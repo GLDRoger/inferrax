@@ -338,9 +338,6 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     }
     // SAFETY: all generation commands require completed, immutable checkpoints.
     let mut model = unsafe { Checkpoint::open(dir) }?;
-    let (rec_shared, rec_expert) = inferrax::server::recommended_cache_budgets(&model);
-    let cache_bytes = expert.unwrap_or(rec_expert);
-    let shared_bytes = shared.unwrap_or(rec_shared);
     if let Some(q) = target_quant {
         model.set_target_quant(q);
     }
@@ -350,6 +347,9 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     if let Some(kv) = kv_cache {
         model.set_kv_cache(kv);
     }
+    let (rec_shared, rec_expert) = inferrax::server::recommended_cache_budgets(&model);
+    let cache_bytes = expert.unwrap_or(rec_expert);
+    let shared_bytes = shared.unwrap_or(rec_shared);
     model.set_expert_cache_bytes(cache_bytes)?;
     model.set_shared_cache_bytes(shared_bytes);
     if matches!(cmd, "bench-decode" | "bench-batch") {
@@ -954,7 +954,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
             token_budget: cfg.token_budget,
             spec_label: spec_label_plain,
             kv_fmt: cfg.kv_cache.name().to_owned(),
-            expert_budget_bytes: cfg.expert_cache_bytes,
+            expert_budget_bytes: server.expert_cache_bytes(),
             total_ram_bytes: inferrax::server::total_memory_bytes(),
         };
         let telemetry = server.telemetry();
@@ -1035,7 +1035,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
                 st.white_bold(&ui::fmt_bytes(
                     server.stats().shared_cache_bytes.max(cfg.shared_cache_bytes)
                 )),
-                st.white_bold(&ui::fmt_bytes(cfg.expert_cache_bytes)),
+                st.white_bold(&ui::fmt_bytes(server.expert_cache_bytes())),
                 st.cyan_bold(cfg.kv_cache.name()),
                 st.green_bold(&cfg.prefix_cache_entries.to_string()),
             ),
@@ -1213,14 +1213,19 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_owned();
-        let (rec_shared, _) = inferrax::server::recommended_cache_budgets(&model);
+        let (rec_shared, rec_expert) = inferrax::server::recommended_cache_budgets(&model);
         let effective_shared = if shared_explicit {
             shared_bytes
         } else {
             rec_shared
         };
+        let effective_expert = if expert_bytes == inferrax::server::default_expert_cache_bytes() {
+            rec_expert
+        } else {
+            expert_bytes
+        };
         model.set_shared_cache_bytes(effective_shared);
-        model.set_expert_cache_bytes(expert_bytes)?;
+        model.set_expert_cache_bytes(effective_expert)?;
         model.set_kv_cache(kv_cache);
         if model_type == "mistral_large5" || model_type.starts_with("deepseek_") {
             model.preflight_expert_slab()?;

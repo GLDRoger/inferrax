@@ -250,7 +250,13 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
         };
         usize::try_from(needed.min(ram_cap)).unwrap_or(2048 << 20)
     } else if matches!(model_type, "deepseek_v41" | "deepseek_v41_text") {
-        if low_ram { 10240 << 20 } else { 12288 << 20 }
+        if model.is_janght_deepseek_v41() {
+            if low_ram { 7168 << 20 } else { 8192 << 20 }
+        } else if low_ram {
+            10240 << 20
+        } else {
+            12288 << 20
+        }
     } else if matches!(
         model_type,
         "deepseek_v3" | "deepseek_v3_text" | "deepseek_v32" | "deepseek_v4" | "deepseek_v2"
@@ -273,22 +279,29 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
         0
     } else if matches!(model_type, "deepseek_v41" | "deepseek_v41_text") {
         // Dynamically size the expert slab cache from both physical RAM and live Mach
-        // `host_statistics64` reclaimable headroom so we maximize Zipf hit rate (~28-29 GiB
-        // FP16 / ~31 GiB `--quant mxfp8` on a clean 64 GiB Mac, ~24-27 GiB on a busy Mac)
-        // while keeping >= 19 GiB headroom for resident shared weights (10.7 GiB, or 8.7 GiB
-        // under `--quant mxfp8`) + KV/macOS safety margin -> guaranteed 0 B swap growth!
+        // `host_statistics64` reclaimable headroom so we maximize Zipf hit rate while
+        // guaranteeing 0 B swap growth!
+        // - JANGHT1.4 (~7.8 GiB shared + 2.6 GiB resident DSpark MTP): ~32-36 GiB (~40-44% of all 384 experts!)
+        // - 3-bit Xylolabs (~10.7 GiB shared, or ~8.7 GiB under `--quant mxfp8`): ~28-31 GiB.
         if host_bytes >= (48 << 30) {
-            let quant_bonus: u64 = if model.target_quant().is_some() { 2 << 30 } else { 0 };
-            let host_cap = host_bytes.saturating_sub(35 << 30).saturating_add(quant_bonus);
-            let avail = available_memory_bytes();
-            // Metal 3.2 wires all `useResource` slabs per CB and needs slightly more headroom
-            // than Metal 4's persistent residency set to guarantee 0 B swap.
             let m3_mode = std::env::var("EMLX_METAL_VERSION").ok().as_deref() == Some("3");
-            let reserve: u64 = if m3_mode { 22u64 << 30 } else { (19u64 << 30).saturating_sub(quant_bonus) };
+            let avail = available_memory_bytes();
+            let (host_cap, reserve) = if model.is_janght_deepseek_v41() {
+                (
+                    host_bytes.saturating_sub(34 << 30),
+                    if m3_mode { 23u64 << 30 } else { 20u64 << 30 },
+                )
+            } else {
+                let quant_bonus: u64 = if model.target_quant().is_some() { 2 << 30 } else { 0 };
+                (
+                    host_bytes.saturating_sub(35 << 30).saturating_add(quant_bonus),
+                    if m3_mode { 22u64 << 30 } else { (19u64 << 30).saturating_sub(quant_bonus) },
+                )
+            };
             let dyn_cap = if avail > 0 {
                 avail.saturating_sub(reserve).min(host_cap)
             } else {
-                host_bytes.saturating_sub(36 << 30).min(host_cap)
+                host_bytes.saturating_sub(reserve.saturating_add(14 << 30)).min(host_cap)
             };
             let aligned = dyn_cap & !((256u64 << 20) - 1);
             usize::try_from(aligned.max(8 << 30)).unwrap_or(default_expert_cache_bytes())
@@ -3970,7 +3983,7 @@ impl Server {
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
         let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>), String>>(1);
+            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>, usize), String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
@@ -3986,6 +3999,8 @@ impl Server {
                 // SAFETY: caller upholds checkpoint immutability contract.
                 let init = (|| -> Result<(Checkpoint, Option<DFlash2>, ChatTokenizer), String> {
                     let mut model = unsafe { Checkpoint::open(&cfg_for_thread.model_dir) }?;
+                    model.set_target_quant(cfg_for_thread.target_quant);
+                    model.set_act_quant(cfg_for_thread.act_quant);
                     let model_type = model
                         .text()
                         .get("model_type")
@@ -4005,10 +4020,9 @@ impl Server {
                     } else {
                         cfg_for_thread.expert_cache_bytes
                     };
-                    model.set_target_quant(cfg_for_thread.target_quant);
-                    model.set_act_quant(cfg_for_thread.act_quant);
                     model.set_shared_cache_bytes(shared_budget);
                     model.set_expert_cache_bytes(expert_budget)?;
+                    cfg_for_thread.expert_cache_bytes = expert_budget;
                     if model_type == "mistral_large5" || model_type.starts_with("deepseek_") {
                         model.preflight_expert_slab()?;
                     }
@@ -4160,7 +4174,7 @@ impl Server {
                             st.shared_cache_bytes = model.shared_cache_bytes();
                             st.memory = model.memory_stats();
                         }
-                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public)));
+                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public, cfg_for_thread.expert_cache_bytes)));
                         s
                     }
                     Err(e) => {
@@ -4426,9 +4440,12 @@ impl Server {
             })
             .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
-        let (tokenizer, draft_active, spec_format, max_model_len, vision_config) = init_rx
+        let (tokenizer, draft_active, spec_format, max_model_len, vision_config, resolved_expert_budget) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
+
+        let mut config = config;
+        config.expert_cache_bytes = resolved_expert_budget;
 
         let created_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4481,6 +4498,10 @@ impl Server {
 
     pub fn concurrency(&self) -> usize {
         self.shared.config.max_sequences
+    }
+
+    pub fn expert_cache_bytes(&self) -> usize {
+        self.shared.config.expert_cache_bytes
     }
 
     /// Cloneable live telemetry handle for polling charts/HUD while `run()` blocks.

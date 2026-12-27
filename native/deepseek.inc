@@ -6,6 +6,7 @@ typedef struct {
     id<MTLComputePipelineState> dense_proj;
     id<MTLComputePipelineState> dense_proj_batched;
     id<MTLComputePipelineState> affine_proj;
+    id<MTLComputePipelineState> affine6_g64_proj;
     id<MTLComputePipelineState> hc_pre_norm;
     id<MTLComputePipelineState> hc_sinkhorn;
     id<MTLComputePipelineState> hc_post;
@@ -64,6 +65,30 @@ typedef struct {
     id<MTLComputePipelineState> prefill_u3_w2_nax_128;
     id<MTLComputePipelineState> prefill_u3_w2_nax_64;
     id<MTLComputePipelineState> prefill_u3_w2_nax_16;
+    // Native JANGT / JANGH pipelines (decode, grouped verify/MTP, & NAX/SIMT single-pass prefill)
+    id<MTLComputePipelineState> wht128_rows;
+    id<MTLComputePipelineState> wht128_slots;
+    id<MTLComputePipelineState> wht32_rows;
+    id<MTLComputePipelineState> moe_w13_jangt;
+    id<MTLComputePipelineState> moe_w13_jangt_grp;
+    id<MTLComputePipelineState> moe_w2_jangt;
+    id<MTLComputePipelineState> moe_w2_jangt_grp;
+    id<MTLComputePipelineState> moe_w13_jangh;
+    id<MTLComputePipelineState> moe_w13_jangh_grp;
+    id<MTLComputePipelineState> moe_w2_jangh;
+    id<MTLComputePipelineState> moe_w2_jangh_grp;
+    id<MTLComputePipelineState> prefill_gather_wht128_f16;
+    id<MTLComputePipelineState> prefill_gather_wht128_f32;
+    id<MTLComputePipelineState> prefill_jangt_hrot_f16;
+    id<MTLComputePipelineState> prefill_jangt_hrot_f32;
+    id<MTLComputePipelineState> prefill_jangt_w13_simt;
+    id<MTLComputePipelineState> prefill_jangt_w2_simt;
+    id<MTLComputePipelineState> prefill_jangt_w13_nax_128;
+    id<MTLComputePipelineState> prefill_jangt_w13_nax_64;
+    id<MTLComputePipelineState> prefill_jangt_w13_nax_16;
+    id<MTLComputePipelineState> prefill_jangt_w2_nax_128;
+    id<MTLComputePipelineState> prefill_jangt_w2_nax_64;
+    id<MTLComputePipelineState> prefill_jangt_w2_nax_16;
     // Stop-aware Metal 4.1 NAX pipelines (multi-layer single-CB verify!)
     id<MTLComputePipelineState> cast_f32_to_f16_stop;
     id<MTLComputePipelineState> cast_f32_to_bf16_stop;
@@ -114,6 +139,12 @@ typedef struct {
     id<MTLBuffer> s_moe_gcnt;     // private: 16 B
     id<MTLBuffer> s_moe_hid;      // private: [count * top_k * inter]
     id<MTLBuffer> s_moe_slot;     // private: [count * top_k * dim]
+    id<MTLBuffer> s_jang_xrot;    // private: [count * top_k, dim] WHT rotated x
+    id<MTLBuffer> s_jang_xrot_u;  // private: [count * top_k, dim] (only if per-expert up ocol)
+    id<MTLBuffer> s_jang_xsum;    // private: [count * top_k, 2] (SE, SO)
+    id<MTLBuffer> s_jang_xsum_u;  // private: [count * top_k, 2]
+    id<MTLBuffer> s_jang_hrot;    // private: [count * top_k, inter] WHT rotated h
+    id<MTLBuffer> s_jang_hsum;    // private: [count * top_k, 2] (SE, SO)
     id<MTLBuffer> s_sh_g;         // private: [count * max(inter, dense_inter)]
     id<MTLBuffer> s_sh_u;         // private: [count * max(inter, dense_inter)]
     id<MTLBuffer> s_sh_out;       // private: [count * dim]
@@ -149,7 +180,9 @@ typedef struct {
         s_qr, s_q, s_kv, s_o, s_omid, s_sub, s_comp_kv, s_comp_sc, s_latent,
         s_idx_q, s_idx_k, s_idx_w, s_idx_sc, s_idx_blk, s_cand_mask, s_topk_idxs,
         s_eng_in, s_eng_kv, s_gate_logits, s_moe_ids, s_moe_wts, s_moe_sel,
-        s_moe_grp, s_moe_gcnt, s_moe_hid, s_moe_slot, s_sh_g, s_sh_u, s_sh_out,
+        s_moe_grp, s_moe_gcnt, s_moe_hid, s_moe_slot,
+        s_jang_xrot, s_jang_xrot_u, s_jang_xsum, s_jang_xsum_u, s_jang_hrot, s_jang_hsum,
+        s_sh_g, s_sh_u, s_sh_out,
         s_grp_in, s_grp_out, s_main_hid, s_logits, s_tiles, s_out_ids, s_conf_out,
         s_prefetch_ids, s_prefetch_wts, s_ctrl,
         s_async_ctrl, s_qwork, s_v3_qa, s_v3_qpe, s_v3_olat
@@ -186,7 +219,7 @@ static EmlxDsState *ds_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         return nil;
     }
     NSString *names[] = {
-        @"ds_dense_proj", @"ds_dense_proj_batched", @"ds_affine_proj",
+        @"ds_dense_proj", @"ds_dense_proj_batched", @"ds_affine_proj", @"ds_affine6_g64_proj",
         @"ds_hc_pre_norm", @"ds_hc_sinkhorn", @"ds_hc_post", @"ds_mean_hc",
         @"ds_engram_gate", @"ds_rms_norm", @"ds_rope_heads",
         @"ds_kv_norm_rope_write", @"ds_ring_kv_restore",
@@ -204,10 +237,18 @@ static EmlxDsState *ds_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         @"ds_greedy_tiles", @"ds_greedy_pick",
         @"ds_v3_mla_kv_write", @"ds_v3_mla_flash", @"ds_v3_head_proj",
         @"ds_prefill_gather_f16", @"ds_prefill_scatter_add",
-        @"ds_prefill_u3_w13_simt", @"ds_prefill_u3_w2_simt"
+        @"ds_prefill_u3_w13_simt", @"ds_prefill_u3_w2_simt",
+        @"ds_wht128_rows", @"ds_wht128_slots", @"ds_wht32_rows",
+        @"ds_moe_w13_swiglu_jangt", @"ds_moe_w13_swiglu_jangt_grp",
+        @"ds_moe_w2_combine_jangt", @"ds_moe_w2_jangt_grp",
+        @"ds_moe_w13_swiglu_jangh", @"ds_moe_w13_swiglu_jangh_grp",
+        @"ds_moe_w2_combine_jangh", @"ds_moe_w2_jangh_grp",
+        @"ds_prefill_gather_wht128_f16", @"ds_prefill_gather_wht128_f32",
+        @"ds_prefill_jangt_hrot_f16", @"ds_prefill_jangt_hrot_f32",
+        @"ds_prefill_jangt_w13_simt", @"ds_prefill_jangt_w2_simt"
     };
     id<MTLComputePipelineState> __strong *dst[] = {
-        &st->p.dense_proj, &st->p.dense_proj_batched, &st->p.affine_proj,
+        &st->p.dense_proj, &st->p.dense_proj_batched, &st->p.affine_proj, &st->p.affine6_g64_proj,
         &st->p.hc_pre_norm, &st->p.hc_sinkhorn, &st->p.hc_post, &st->p.mean_hc,
         &st->p.engram_gate, &st->p.rms_norm, &st->p.rope_heads,
         &st->p.kv_norm_rope_write, &st->p.ring_kv_restore,
@@ -225,7 +266,15 @@ static EmlxDsState *ds_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         &st->p.greedy_tiles, &st->p.greedy_pick,
         &st->p.v3_mla_kv_write, &st->p.v3_mla_flash, &st->p.v3_head_proj,
         &st->p.prefill_gather_f16, &st->p.prefill_scatter_add,
-        &st->p.prefill_u3_w13_simt, &st->p.prefill_u3_w2_simt
+        &st->p.prefill_u3_w13_simt, &st->p.prefill_u3_w2_simt,
+        &st->p.wht128_rows, &st->p.wht128_slots, &st->p.wht32_rows,
+        &st->p.moe_w13_jangt, &st->p.moe_w13_jangt_grp,
+        &st->p.moe_w2_jangt, &st->p.moe_w2_jangt_grp,
+        &st->p.moe_w13_jangh, &st->p.moe_w13_jangh_grp,
+        &st->p.moe_w2_jangh, &st->p.moe_w2_jangh_grp,
+        &st->p.prefill_gather_wht128_f16, &st->p.prefill_gather_wht128_f32,
+        &st->p.prefill_jangt_hrot_f16, &st->p.prefill_jangt_hrot_f32,
+        &st->p.prefill_jangt_w13_simt, &st->p.prefill_jangt_w2_simt
     };
     NSError *err = nil;
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
@@ -246,6 +295,8 @@ static EmlxDsState *ds_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         @"ds_v41_sparse_attn_nax", @"ds_v41_sparse_attn_nax_32", @"ds_idx_score_nax", @"ds_wo_a_grouped_bf16_nax",
         @"ds_prefill_u3_w13_nax_128", @"ds_prefill_u3_w13_nax_64", @"ds_prefill_u3_w13_nax_16",
         @"ds_prefill_u3_w2_nax_128", @"ds_prefill_u3_w2_nax_64", @"ds_prefill_u3_w2_nax_16",
+        @"ds_prefill_jangt_w13_nax_128", @"ds_prefill_jangt_w13_nax_64", @"ds_prefill_jangt_w13_nax_16",
+        @"ds_prefill_jangt_w2_nax_128", @"ds_prefill_jangt_w2_nax_64", @"ds_prefill_jangt_w2_nax_16",
         @"ds_cast_f32_to_f16_stop", @"ds_cast_f32_to_bf16_stop", @"ds_reduce_splitk_stop",
         @"ds_nax_mxfp8_16x64_stop", @"ds_nax_mxfp8_64x64_stop",
         @"ds_nax_bf16_16x64_stop", @"ds_nax_bf16_64x64_stop",
@@ -255,6 +306,8 @@ static EmlxDsState *ds_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         &st->p.sparse_attn_512_nax, &st->p.sparse_attn_512_nax_32, &st->p.idx_score_nax, &st->p.wo_a_bf16_nax,
         &st->p.prefill_u3_w13_nax_128, &st->p.prefill_u3_w13_nax_64, &st->p.prefill_u3_w13_nax_16,
         &st->p.prefill_u3_w2_nax_128, &st->p.prefill_u3_w2_nax_64, &st->p.prefill_u3_w2_nax_16,
+        &st->p.prefill_jangt_w13_nax_128, &st->p.prefill_jangt_w13_nax_64, &st->p.prefill_jangt_w13_nax_16,
+        &st->p.prefill_jangt_w2_nax_128, &st->p.prefill_jangt_w2_nax_64, &st->p.prefill_jangt_w2_nax_16,
         &st->p.cast_f32_to_f16_stop, &st->p.cast_f32_to_bf16_stop, &st->p.reduce_splitk_stop,
         &st->p.nax_mxfp8_16x64_stop, &st->p.nax_mxfp8_64x64_stop,
         &st->p.nax_bf16_16x64_stop, &st->p.nax_bf16_64x64_stop,
@@ -304,6 +357,18 @@ typedef struct { uint32_t hidden, inter, n_tiles, pad0; float swiglu_limit; uint
 typedef struct { uint32_t dim, total_rows, pad0, pad1; } DsGatherShape;
 typedef struct { uint32_t tok, n; uint32_t rows[6]; float wts[6]; } DsScatterTok;
 typedef struct { uint32_t dim, n_touched, pad0, pad1; } DsScatterShape;
+typedef struct {
+    uint32_t kind, kbits_x4, w_words, n_out_eff;
+    uint32_t has_cs, has_rot, off_scale, off_wout;
+    uint32_t off_ocol, off_cs, mult, p_sum;
+    uint32_t d1, d2, d3, xrot_by_slot;
+    float mu0, mu1, isd0, isd1;
+} DsJangProjParam;
+typedef struct {
+    uint32_t cols, n_rows, has_su, check_sel;
+    uint32_t plane_idx, n_out_eff, has_cs, off_ocol;
+    uint32_t off_cs, pad0, pad1, pad2;
+} DsWhtShape;
 
 // Stop-aware Metal 4.1 NAX fast path for MXFP8 & BF16 when stop_addr != 0 && count >= 2!
 static bool ds_encode_nax_stop(EmlxLinear *linear, EmlxDsState *st, id<MTLComputeCommandEncoder> enc,
@@ -474,6 +539,18 @@ static bool ds_encode_proj(EmlxLinear *linear, EmlxDsState *st, id<MTLComputeCom
     }
     DsAffineShape as = {rows, cols, count, proj->layout.bits, proj->layout.group, proj->layout.format,
                         (uint64_t)proj->layout.weight_stride, (uint64_t)proj->layout.param_stride};
+    if (proj->layout.bits == 6u && proj->layout.group == 64u && (cols % 128u) == 0u &&
+        (proj->layout.format == 1u || proj->layout.format == 2u) && st->p.affine6_g64_proj) {
+        [enc setComputePipelineState:st->p.affine6_g64_proj];
+        [enc setBytes:&as length:sizeof(as) atIndex:0];
+        [enc setBuffer:x_buf offset:x_off atIndex:1];
+        [enc setBuffer:w_buf offset:w_off atIndex:2];
+        [enc setBuffer:y_buf offset:y_off atIndex:3];
+        [enc setBuffer:stop_buf offset:stop_off atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((rows + 7u) / 8u, (count + 7u) / 8u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
     [enc setComputePipelineState:st->p.affine_proj];
     [enc setBytes:&as length:sizeof(as) atIndex:0];
     [enc setBuffer:x_buf offset:x_off atIndex:1];
@@ -558,6 +635,52 @@ static bool ds_encode_wo_a(EmlxLinear *linear, EmlxDsState *st, id<MTLComputeCom
                            uint32_t count, id<MTLBuffer> stop_buf, size_t stop_off, uint64_t stop_addr) {
     uint32_t omid_dim = o_groups * o_lora_rank;
     if (wo_a_num_groups == o_groups && wo_a_groups[0].layout.quant_fmt > 0u) {
+        size_t one_in_bytes  = (size_t)count * group_in * sizeof(float);
+        size_t one_out_bytes = (size_t)count * o_lora_rank * sizeof(float);
+        uint32_t max_in_g  = (one_in_bytes > 0u)  ? (uint32_t)(st->s_grp_in.length / one_in_bytes) : 1u;
+        uint32_t max_out_g = (one_out_bytes > 0u) ? (uint32_t)(st->s_grp_out.length / one_out_bytes) : 1u;
+        uint32_t g_chunk = max_in_g < max_out_g ? max_in_g : max_out_g;
+        if (g_chunk > o_groups) g_chunk = o_groups;
+        if (count > 1u && g_chunk >= 2u) {
+            // Wave-concurrent multi-group MXFP8 wo_a (e.g. 8 groups in 1 wave = 3 barriers, or 4 groups/wave = 6 barriers vs 24!):
+            for (uint32_t g0 = 0u; g0 < o_groups; g0 += g_chunk) {
+                uint32_t gn = (o_groups - g0 < g_chunk) ? (o_groups - g0) : g_chunk;
+                DsGroupSliceShape gs = {count, o_groups, group_in, g0, 1u, gn};
+                [enc setComputePipelineState:st->p.group_slice];
+                [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                [enc setBuffer:o_buf offset:o_off atIndex:1];
+                [enc setBuffer:st->s_grp_in offset:0 atIndex:2];
+                [enc setBuffer:stop_buf offset:stop_off atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((group_in + 255u) / 256u, count, gn)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ds_barrier(enc);
+                for (uint32_t gi = 0u; gi < gn; ++gi) {
+                    if (!ds_encode_proj(linear, st, enc, &wo_a_groups[g0 + gi],
+                                        st->s_grp_in, (size_t)gi * one_in_bytes,
+                                        st->s_grp_out, (size_t)gi * one_out_bytes, count,
+                                        stop_buf, stop_off, stop_addr)) {
+                        return false;
+                    }
+                    // For count > 6 (NAX prefill), `encode_quant_matmul_ex` uses `st->s_qwork`
+                    // as activation quantization scratch; serialize per-group NAX launches so
+                    // adjacent groups never race on `s_qwork` (count <= 6 uses SIMT q512, 0 scratch!).
+                    if (count > 6u && gi + 1u < gn) {
+                        ds_barrier(enc);
+                    }
+                }
+                ds_barrier(enc);
+                DsGroupSliceShape us = {count, o_groups, o_lora_rank, g0, 0u, gn};
+                [enc setComputePipelineState:st->p.group_slice];
+                [enc setBytes:&us length:sizeof(us) atIndex:0];
+                [enc setBuffer:omid_buf offset:omid_off atIndex:1];
+                [enc setBuffer:st->s_grp_out offset:0 atIndex:2];
+                [enc setBuffer:stop_buf offset:stop_off atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((o_lora_rank + 255u) / 256u, count, gn)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ds_barrier(enc);
+            }
+            return true;
+        }
         for (uint32_t g = 0u; g < o_groups; ++g) {
             id<MTLBuffer> x_src = o_buf;
             size_t x_src_off = o_off + (size_t)g * group_in * sizeof(float);
@@ -689,7 +812,253 @@ typedef struct {
     Projection hc_ffn_fn;
     Projection gate;
     Projection sh_w1, sh_w3, sh_w2;
+    DsJangProjParam jang[3];
+    void *jang_su_buf[3];
 } DsV41LayerDesc;
+
+// Unified JANGT / JANGH routed-expert dispatcher for decode, verify, overlap_hits, and MTP!
+static void ds_encode_jang_moe(EmlxDsState *st, id<MTLComputeCommandEncoder> enc,
+                               const DsV41LayerDesc *L, const DsMoeShape *ms_in,
+                               uint32_t dim, uint32_t inter, uint32_t count, uint32_t top_k,
+                               size_t ids_off, uint32_t max_g, bool use_grouped, bool run_reduce,
+                               id<MTLBuffer> ctrl_buf, size_t stop_off, size_t inv_off) {
+    DsMoeShape ms = *ms_in;
+    uint32_t total_slots = count * top_k;
+    id<MTLBuffer> xrot_g = st->s_xnorm;
+    id<MTLBuffer> xrot_u = st->s_xnorm;
+
+    // 1. Input rotation for gate_proj & up_proj (runs CONCURRENTLY with `moe_group` -> 1 barrier instead of 2!)
+    bool did_rot = false;
+    if (L->jang[0].kind == 1u) {
+        if (L->jang[0].xrot_by_slot == 0u && L->jang[1].xrot_by_slot == 0u) {
+            id<MTLBuffer> su0 = L->jang_su_buf[0] ? (__bridge id<MTLBuffer>)L->jang_su_buf[0] : st->s_rsqrt;
+            DsWhtShape ws = {dim, count, L->jang_su_buf[0] ? 1u : 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            [enc setComputePipelineState:st->p.wht128_rows];
+            [enc setBytes:&ws length:sizeof(ws) atIndex:0];
+            [enc setBuffer:st->s_xnorm offset:0 atIndex:1];
+            [enc setBuffer:su0 offset:0 atIndex:2];
+            [enc setBuffer:st->s_jang_xrot offset:0 atIndex:3];
+            [enc setBuffer:st->s_jang_xsum offset:0 atIndex:4];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            xrot_g = st->s_jang_xrot;
+            xrot_u = st->s_jang_xrot;
+        } else {
+            id<MTLBuffer> su0 = L->jang_su_buf[0] ? (__bridge id<MTLBuffer>)L->jang_su_buf[0] : st->s_rsqrt;
+            DsWhtShape ws0 = {dim, total_slots, L->jang_su_buf[0] ? 1u : 0u, 1u, 0u,
+                              L->jang[0].n_out_eff, L->jang[0].has_cs, L->jang[0].off_ocol,
+                              L->jang[0].off_cs, top_k, 0u, 0u};
+            [enc setComputePipelineState:st->p.wht128_slots];
+            [enc setBytes:&ws0 length:sizeof(ws0) atIndex:0];
+            [enc setBuffer:st->s_xnorm offset:0 atIndex:1];
+            [enc setBuffer:st->s_moe_sel offset:0 atIndex:2];
+            [enc setBuffer:su0 offset:0 atIndex:3];
+            [enc setBuffer:st->s_jang_xrot offset:0 atIndex:4];
+            [enc setBuffer:st->s_jang_xsum offset:0 atIndex:5];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(total_slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            id<MTLBuffer> su1 = L->jang_su_buf[1] ? (__bridge id<MTLBuffer>)L->jang_su_buf[1] : st->s_rsqrt;
+            DsWhtShape ws1 = {dim, total_slots, L->jang_su_buf[1] ? 1u : 0u, 1u, 1u,
+                              L->jang[1].n_out_eff, L->jang[1].has_cs, L->jang[1].off_ocol,
+                              L->jang[1].off_cs, top_k, 0u, 0u};
+            [enc setComputePipelineState:st->p.wht128_slots];
+            [enc setBytes:&ws1 length:sizeof(ws1) atIndex:0];
+            [enc setBuffer:st->s_xnorm offset:0 atIndex:1];
+            [enc setBuffer:st->s_moe_sel offset:0 atIndex:2];
+            [enc setBuffer:su1 offset:0 atIndex:3];
+            [enc setBuffer:st->s_jang_xrot_u offset:0 atIndex:4];
+            [enc setBuffer:st->s_jang_xsum_u offset:0 atIndex:5];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(total_slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            xrot_g = st->s_jang_xrot;
+            xrot_u = st->s_jang_xrot_u;
+        }
+        did_rot = true;
+    } else if (L->jang[0].kind == 2u && L->jang[0].has_rot != 0u) {
+        DsWhtShape ws = {dim, count, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        [enc setComputePipelineState:st->p.wht32_rows];
+        [enc setBytes:&ws length:sizeof(ws) atIndex:0];
+        [enc setBuffer:st->s_xnorm offset:0 atIndex:1];
+        [enc setBuffer:st->s_jang_xrot offset:0 atIndex:2];
+        [enc setBuffer:ctrl_buf offset:stop_off atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        xrot_g = st->s_jang_xrot;
+        xrot_u = st->s_jang_xrot;
+        did_rot = true;
+    }
+    if (use_grouped) {
+        [enc setComputePipelineState:st->p.moe_group];
+        [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+        [enc setBuffer:st->s_moe_ids offset:ids_off atIndex:1];
+        [enc setBuffer:st->s_moe_sel offset:0 atIndex:2];
+        [enc setBuffer:st->s_moe_grp offset:0 atIndex:3];
+        [enc setBuffer:st->s_moe_gcnt offset:0 atIndex:4];
+        [enc setBuffer:ctrl_buf offset:stop_off atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        did_rot = true;
+    }
+    if (did_rot) ds_barrier(enc);
+
+    // 2. Fused w1 + w3 + Clamped SwiGLU
+    id<MTLBuffer> xsum_u = (xrot_u == xrot_g) ? st->s_jang_xsum : st->s_jang_xsum_u;
+    if (use_grouped) {
+        if (L->jang[0].kind == 1u) {
+            [enc setComputePipelineState:st->p.moe_w13_jangt_grp];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBytes:&L->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+            [enc setBuffer:st->s_moe_grp offset:0 atIndex:3];
+            [enc setBuffer:st->s_moe_gcnt offset:0 atIndex:4];
+            [enc setBuffer:st->s_xnorm offset:0 atIndex:5];
+            [enc setBuffer:xrot_g offset:0 atIndex:6];
+            [enc setBuffer:st->s_jang_xsum offset:0 atIndex:7];
+            [enc setBuffer:xrot_u offset:0 atIndex:8];
+            [enc setBuffer:xsum_u offset:0 atIndex:9];
+            [enc setBuffer:st->s_moe_hid offset:0 atIndex:10];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake((inter + 3u) / 4u, max_g, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:st->p.moe_w13_jangh_grp];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBytes:&L->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+            [enc setBuffer:st->s_moe_grp offset:0 atIndex:3];
+            [enc setBuffer:st->s_moe_gcnt offset:0 atIndex:4];
+            [enc setBuffer:xrot_g offset:0 atIndex:5];
+            [enc setBuffer:st->s_moe_hid offset:0 atIndex:6];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((inter + 3u) / 4u, max_g, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    } else {
+        if (L->jang[0].kind == 1u) {
+            [enc setComputePipelineState:st->p.moe_w13_jangt];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBytes:&L->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+            [enc setBuffer:st->s_moe_sel offset:0 atIndex:3];
+            [enc setBuffer:st->s_xnorm offset:0 atIndex:4];
+            [enc setBuffer:xrot_g offset:0 atIndex:5];
+            [enc setBuffer:st->s_jang_xsum offset:0 atIndex:6];
+            [enc setBuffer:xrot_u offset:0 atIndex:7];
+            [enc setBuffer:xsum_u offset:0 atIndex:8];
+            [enc setBuffer:st->s_moe_hid offset:0 atIndex:9];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake((inter + 7u) / 8u, total_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:st->p.moe_w13_jangh];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBytes:&L->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+            [enc setBuffer:st->s_moe_sel offset:0 atIndex:3];
+            [enc setBuffer:xrot_g offset:0 atIndex:4];
+            [enc setBuffer:st->s_moe_hid offset:0 atIndex:5];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((inter + 7u) / 8u, total_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+    ds_barrier(enc);
+
+    // 3. Intermediate rotation for down_proj
+    id<MTLBuffer> hrot = st->s_moe_hid;
+    if (L->jang[2].kind == 1u) {
+        id<MTLBuffer> su2 = L->jang_su_buf[2] ? (__bridge id<MTLBuffer>)L->jang_su_buf[2] : st->s_rsqrt;
+        DsWhtShape wsd = {inter, total_slots, L->jang_su_buf[2] ? 1u : 0u, 1u, 2u,
+                          L->jang[2].n_out_eff, L->jang[2].has_cs, L->jang[2].off_ocol,
+                          L->jang[2].off_cs, 0u, 0u, 0u};
+        [enc setComputePipelineState:st->p.wht128_slots];
+        [enc setBytes:&wsd length:sizeof(wsd) atIndex:0];
+        [enc setBuffer:st->s_moe_hid offset:0 atIndex:1];
+        [enc setBuffer:st->s_moe_sel offset:0 atIndex:2];
+        [enc setBuffer:su2 offset:0 atIndex:3];
+        [enc setBuffer:st->s_jang_hrot offset:0 atIndex:4];
+        [enc setBuffer:st->s_jang_hsum offset:0 atIndex:5];
+        [enc setBuffer:ctrl_buf offset:stop_off atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(total_slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        hrot = st->s_jang_hrot;
+        ds_barrier(enc);
+    } else if (L->jang[2].kind == 2u && L->jang[2].has_rot != 0u) {
+        DsWhtShape wsd = {inter, total_slots, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        [enc setComputePipelineState:st->p.wht32_rows];
+        [enc setBytes:&wsd length:sizeof(wsd) atIndex:0];
+        [enc setBuffer:st->s_moe_hid offset:0 atIndex:1];
+        [enc setBuffer:st->s_jang_hrot offset:0 atIndex:2];
+        [enc setBuffer:ctrl_buf offset:stop_off atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(total_slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        hrot = st->s_jang_hrot;
+        ds_barrier(enc);
+    }
+
+    // 4. Down projection + optional deterministic reduce_add
+    if (use_grouped) {
+        if (L->jang[2].kind == 1u) {
+            [enc setComputePipelineState:st->p.moe_w2_jangt_grp];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBuffer:st->s_moe_grp offset:0 atIndex:2];
+            [enc setBuffer:st->s_moe_gcnt offset:0 atIndex:3];
+            [enc setBuffer:st->s_moe_hid offset:0 atIndex:4];
+            [enc setBuffer:hrot offset:0 atIndex:5];
+            [enc setBuffer:st->s_jang_hsum offset:0 atIndex:6];
+            [enc setBuffer:st->s_moe_slot offset:0 atIndex:7];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((dim + 7u) / 8u, max_g, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:st->p.moe_w2_jangh_grp];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBuffer:st->s_moe_grp offset:0 atIndex:2];
+            [enc setBuffer:st->s_moe_gcnt offset:0 atIndex:3];
+            [enc setBuffer:hrot offset:0 atIndex:4];
+            [enc setBuffer:st->s_moe_slot offset:0 atIndex:5];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((dim + 7u) / 8u, max_g, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        if (run_reduce) {
+            ds_barrier(enc);
+            DsMoeShape red_ms = ms;
+            if (red_ms.pad0 == 2u) red_ms.pad0 = 0u;
+            [enc setComputePipelineState:st->p.moe_reduce_add];
+            [enc setBytes:&red_ms length:sizeof(red_ms) atIndex:0];
+            [enc setBuffer:st->s_moe_slot offset:0 atIndex:1];
+            [enc setBuffer:st->s_moe_wts offset:0 atIndex:2];
+            [enc setBuffer:st->s_sh_out offset:0 atIndex:3];
+            [enc setBuffer:st->s_sub offset:0 atIndex:4];
+            [enc setBuffer:ctrl_buf offset:inv_off atIndex:5];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:6];
+            [enc setBuffer:st->s_moe_sel offset:0 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((dim + 255u) / 256u, count, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    } else {
+        if (L->jang[2].kind == 1u) {
+            [enc setComputePipelineState:st->p.moe_w2_jangt];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBuffer:st->s_moe_sel offset:0 atIndex:2];
+            [enc setBuffer:st->s_moe_wts offset:0 atIndex:3];
+            [enc setBuffer:st->s_moe_hid offset:0 atIndex:4];
+            [enc setBuffer:hrot offset:0 atIndex:5];
+            [enc setBuffer:st->s_jang_hsum offset:0 atIndex:6];
+            [enc setBuffer:st->s_sh_out offset:0 atIndex:7];
+            [enc setBuffer:st->s_sub offset:0 atIndex:8];
+            [enc setBuffer:ctrl_buf offset:inv_off atIndex:9];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake((dim + 3u) / 4u, count, 1) threadsPerThreadgroup:MTLSizeMake(top_k * 32u, 1, 1)];
+        } else {
+            [enc setComputePipelineState:st->p.moe_w2_jangh];
+            [enc setBytes:&ms length:sizeof(ms) atIndex:0];
+            [enc setBytes:&L->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+            [enc setBuffer:st->s_moe_sel offset:0 atIndex:2];
+            [enc setBuffer:st->s_moe_wts offset:0 atIndex:3];
+            [enc setBuffer:hrot offset:0 atIndex:4];
+            [enc setBuffer:st->s_sh_out offset:0 atIndex:5];
+            [enc setBuffer:st->s_sub offset:0 atIndex:6];
+            [enc setBuffer:ctrl_buf offset:inv_off atIndex:7];
+            [enc setBuffer:ctrl_buf offset:stop_off atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((dim + 3u) / 4u, count, 1) threadsPerThreadgroup:MTLSizeMake(top_k * 32u, 1, 1)];
+        }
+    }
+}
 
 typedef struct {
     uint32_t dim, hc_mult, hc_sinkhorn_iters, n_heads;
@@ -859,7 +1228,15 @@ bool emlx_ds_v41_overlap_hits(
                          L->expert_kind, L->has_shared_expert, 1u /* filter_mode=1 hits-only */, 0u,
                          m->route_scale, m->swiglu_limit};
         size_t ids_off = (size_t)layer_idx * count * m->top_k * sizeof(uint32_t);
-        if (L->expert_kind == 0u) {
+        if (L->expert_kind == 5u) {
+            uint32_t total_slots = count * m->top_k;
+            uint32_t max_g = (total_slots + 7u * m->n_experts) / 8u;
+            if (max_g > total_slots) max_g = total_slots;
+            if (max_g == 0u) max_g = 1u;
+            ds_encode_jang_moe(st, enc, L, &ms, dim, m->inter, count, m->top_k,
+                               ids_off, max_g, true, false,
+                               st->s_async_ctrl, a_stop_off, a_inv_off);
+        } else if (L->expert_kind == 0u) {
             [enc setComputePipelineState:st->p.moe_group];
             [enc setBytes:&ms length:sizeof(ms) atIndex:0];
             [enc setBuffer:st->s_moe_ids offset:ids_off atIndex:1];
@@ -1108,8 +1485,9 @@ bool emlx_ds_v41_forward(
         ok &= ds_ensure_buf(dev, &st->s_sh_g,        (size_t)count * m->inter * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_sh_u,        (size_t)count * m->inter * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_sh_out,      (size_t)count * dim * 4u, false);
-        ok &= ds_ensure_buf(dev, &st->s_grp_in,      (size_t)count * group_in * 4u, false);
-        ok &= ds_ensure_buf(dev, &st->s_grp_out,     (size_t)count * m->o_lora_rank * 4u, false);
+        uint32_t grp_mult = (count > 1u && count <= 128u) ? m->o_groups : 1u;
+        ok &= ds_ensure_buf(dev, &st->s_grp_in,      (size_t)grp_mult * count * group_in * 4u, false);
+        ok &= ds_ensure_buf(dev, &st->s_grp_out,     (size_t)grp_mult * count * m->o_lora_rank * 4u, false);
         if (capture_main_hidden && m->n_targets > 0u) {
             ok &= ds_ensure_buf(dev, &st->s_main_hid, (size_t)count * m->n_targets * dim * 4u, true);
         }
@@ -1118,6 +1496,18 @@ bool emlx_ds_v41_forward(
             ok &= ds_ensure_buf(dev, &st->s_logits,  (size_t)head_rows * m->vocab * 4u, true);
             ok &= ds_ensure_buf(dev, &st->s_tiles,   (size_t)head_rows * n_greedy_tiles * 8u, false);
             ok &= ds_ensure_buf(dev, &st->s_out_ids, (size_t)(count < 16u ? 16u : count) * 4u, true);
+        }
+        bool any_jang = false;
+        for (uint32_t li = start_layer; li < end_layer; ++li) {
+            if (layers[li].expert_kind == 5u) { any_jang = true; break; }
+        }
+        if (any_jang) {
+            ok &= ds_ensure_buf(dev, &st->s_jang_xrot,   (size_t)total_slots * dim * 4u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_xrot_u, (size_t)total_slots * dim * 4u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_xsum,   (size_t)total_slots * 8u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_xsum_u, (size_t)total_slots * 8u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_hrot,   (size_t)total_slots * m->inter * 4u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_hsum,   (size_t)total_slots * 8u, false);
         }
         ok &= ds_ensure_buf(dev, &st->s_ctrl, ctrl_bytes, true);
         ok &= ds_ensure_buf(dev, &st->s_qwork, qwork_need, false);
@@ -1740,7 +2130,12 @@ bool emlx_ds_v41_forward(
             //     Use grouped `s_moe_slot` + deterministic `moe_reduce_add(filter_mode=0)` whenever
             //     `count > 1` OR `filter_mode == 2` (overlap miss-resume) so hit+miss addition order
             //     is ALWAYS fixed 0..top_k-1 -> 100% cache-invariant bit-exact parity!
-            if (L->expert_kind == 0u && (count > 1u || ms.pad0 == 2u)) {
+            if (L->expert_kind == 5u) {
+                bool use_grp = (count > 1u || ms.pad0 == 2u);
+                ds_encode_jang_moe(st, enc, L, &ms, dim, m->inter, count, m->top_k,
+                                   ids_off, max_g_alloc, use_grp, true,
+                                   st->s_ctrl, stop_off, inv_off);
+            } else if (L->expert_kind == 0u && (count > 1u || ms.pad0 == 2u)) {
                 [enc setComputePipelineState:st->p.moe_group];
                 [enc setBytes:&ms length:sizeof(ms) atIndex:0];
                 [enc setBuffer:st->s_moe_ids offset:ids_off atIndex:1];
@@ -2284,12 +2679,25 @@ bool emlx_ds_v41_mtp_draft(
         ok &= ds_ensure_buf(dev, &st->s_sh_g,        (size_t)count * m->inter * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_sh_u,        (size_t)count * m->inter * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_sh_out,      (size_t)count * dim * 4u, false);
-        ok &= ds_ensure_buf(dev, &st->s_grp_in,      (size_t)count * group_in * 4u, false);
-        ok &= ds_ensure_buf(dev, &st->s_grp_out,     (size_t)count * m->o_lora_rank * 4u, false);
+        uint32_t grp_mult = (count > 1u && count <= 128u) ? m->o_groups : 1u;
+        ok &= ds_ensure_buf(dev, &st->s_grp_in,      (size_t)grp_mult * count * group_in * 4u, false);
+        ok &= ds_ensure_buf(dev, &st->s_grp_out,     (size_t)grp_mult * count * m->o_lora_rank * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_logits,      (size_t)count * m->vocab * 4u, true);
         ok &= ds_ensure_buf(dev, &st->s_tiles,       (size_t)n_mk_tiles * 8u, false);
         ok &= ds_ensure_buf(dev, &st->s_out_ids,     (size_t)(count + 4u) * 4u, true);
         ok &= ds_ensure_buf(dev, &st->s_conf_out,    (size_t)(count + 4u) * 4u, true);
+        bool any_mtp_jang = false;
+        for (uint32_t li = start_layer; li < m->n_mtp_layers; ++li) {
+            if (layers[li].expert_kind == 5u) { any_mtp_jang = true; break; }
+        }
+        if (any_mtp_jang) {
+            ok &= ds_ensure_buf(dev, &st->s_jang_xrot,   (size_t)total_slots * dim * 4u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_xrot_u, (size_t)total_slots * dim * 4u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_xsum,   (size_t)total_slots * 8u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_xsum_u, (size_t)total_slots * 8u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_hrot,   (size_t)total_slots * m->inter * 4u, false);
+            ok &= ds_ensure_buf(dev, &st->s_jang_hsum,   (size_t)total_slots * 8u, false);
+        }
         ok &= ds_ensure_buf(dev, &st->s_ctrl,        ctrl_bytes, true);
         ok &= ds_ensure_buf(dev, &st->s_qwork,       16u << 20, false);
         if (!ok) { report(error, capacity, @"MTP draft scratch allocation failed"); return false; }
@@ -2558,7 +2966,12 @@ bool emlx_ds_v41_mtp_draft(
             [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             ds_barrier(enc);
 
-            if (L->expert_kind == 1u && count > 1u) {
+            if (L->expert_kind == 5u) {
+                bool use_grp = (count > 1u);
+                ds_encode_jang_moe(st, enc, L, &ms, dim, m->inter, count, m->top_k,
+                                   ids_off, max_g_alloc, use_grp, true,
+                                   st->s_ctrl, stop_off, inv_off);
+            } else if (L->expert_kind == 1u && count > 1u) {
                 [enc setComputePipelineState:st->p.moe_group];
                 [enc setBytes:&ms length:sizeof(ms) atIndex:0];
                 [enc setBuffer:st->s_moe_ids offset:ids_off atIndex:1];
@@ -2777,6 +3190,7 @@ bool emlx_ds_v41_mtp_draft(
     size_t stage_bytes;
     bool use_nax_u3;
     bool use_nax_u3_128;
+    uint32_t jang_mode;
 
     id<MTLBuffer> full_streams;
     id<MTLBuffer> full_pre_a;
@@ -2795,8 +3209,16 @@ bool emlx_ds_v41_mtp_draft(
     id<MTLBuffer> mb_planes[2];
     id<MTLBuffer> mb_tiles[2];
     id<MTLBuffer> mb_row_toks[2];
+    id<MTLBuffer> mb_row_exp[2];
     id<MTLBuffer> mb_scatter[2];
     id<MTLBuffer> mb_x_f16[2];
+    id<MTLBuffer> mb_x_u_f16[2];
+    id<MTLBuffer> mb_x_f32[2];
+    id<MTLBuffer> mb_x_u_f32[2];
+    id<MTLBuffer> mb_xsum[2];
+    id<MTLBuffer> mb_xsum_u[2];
+    id<MTLBuffer> mb_hout[2];
+    id<MTLBuffer> mb_hsum[2];
     id<MTLBuffer> mb_h[2];
     id<MTLBuffer> mb_y_f32[2];
 
@@ -2818,8 +3240,11 @@ bool emlx_ds_v41_mtp_draft(
         full_streams, full_pre_a, full_pre_b, full_post, full_comb,
         full_xnorm, full_sub, full_moe_ids, full_moe_wts, full_topk_idxs, full_cand_mask, pf_ctrl,
         stage[0], stage[1], stage[2], stage[3], stage[4], stage[5], stage[6], stage[7], mb_planes[0], mb_planes[1], mb_tiles[0], mb_tiles[1],
-        mb_row_toks[0], mb_row_toks[1], mb_scatter[0], mb_scatter[1],
-        mb_x_f16[0], mb_x_f16[1], mb_h[0], mb_h[1], mb_y_f32[0], mb_y_f32[1]
+        mb_row_toks[0], mb_row_toks[1], mb_row_exp[0], mb_row_exp[1], mb_scatter[0], mb_scatter[1],
+        mb_x_f16[0], mb_x_f16[1], mb_x_u_f16[0], mb_x_u_f16[1],
+        mb_x_f32[0], mb_x_f32[1], mb_x_u_f32[0], mb_x_u_f32[1],
+        mb_xsum[0], mb_xsum[1], mb_xsum_u[0], mb_xsum_u[1], mb_hout[0], mb_hout[1], mb_hsum[0], mb_hsum[1],
+        mb_h[0], mb_h[1], mb_y_f32[0], mb_y_f32[1]
     };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(*bufs); ++i) {
         if (bufs[i]) mtl4_untrack_buffer(bufs[i]);
@@ -2918,6 +3343,7 @@ void *emlx_ds_v41_prefill_begin(
     uint32_t max_mb_exps,
     uint32_t n_stage_slots,
     size_t stage_bytes_per_slot,
+    uint32_t jang_mode,
     DsPrefillInfo *out_info,
     char *error,
     size_t capacity
@@ -2947,14 +3373,26 @@ void *emlx_ds_v41_prefill_begin(
         pf->max_mb_exps = max_mb_exps;
         pf->n_stage_slots = n_stage_slots;
         pf->stage_bytes = stage_bytes_per_slot;
-        pf->use_nax_u3 = (linear->has_metal40 && linear->has_native_nax &&
-                          st->p.prefill_u3_w13_nax_64 != nil && st->p.prefill_u3_w13_nax_16 != nil &&
-                          st->p.prefill_u3_w2_nax_64 != nil && st->p.prefill_u3_w2_nax_16 != nil &&
-                          m->dim >= 64u && (m->dim % 64u) == 0u &&
-                          m->inter >= 64u && (m->inter % 64u) == 0u);
-        pf->use_nax_u3_128 = (pf->use_nax_u3 &&
-                              st->p.prefill_u3_w13_nax_128 != nil &&
-                              st->p.prefill_u3_w2_nax_128 != nil);
+        pf->jang_mode = jang_mode;
+        if (jang_mode != 0u) {
+            pf->use_nax_u3 = (linear->has_metal40 && linear->has_native_nax &&
+                              st->p.prefill_jangt_w13_nax_64 != nil && st->p.prefill_jangt_w13_nax_16 != nil &&
+                              st->p.prefill_jangt_w2_nax_64 != nil && st->p.prefill_jangt_w2_nax_16 != nil &&
+                              m->dim >= 256u && (m->dim % 256u) == 0u &&
+                              m->inter >= 256u && (m->inter % 256u) == 0u);
+            pf->use_nax_u3_128 = (pf->use_nax_u3 &&
+                                  st->p.prefill_jangt_w13_nax_128 != nil &&
+                                  st->p.prefill_jangt_w2_nax_128 != nil);
+        } else {
+            pf->use_nax_u3 = (linear->has_metal40 && linear->has_native_nax &&
+                              st->p.prefill_u3_w13_nax_64 != nil && st->p.prefill_u3_w13_nax_16 != nil &&
+                              st->p.prefill_u3_w2_nax_64 != nil && st->p.prefill_u3_w2_nax_16 != nil &&
+                              m->dim >= 64u && (m->dim % 64u) == 0u &&
+                              m->inter >= 64u && (m->inter % 64u) == 0u);
+            pf->use_nax_u3_128 = (pf->use_nax_u3 &&
+                                  st->p.prefill_u3_w13_nax_128 != nil &&
+                                  st->p.prefill_u3_w2_nax_128 != nil);
+        }
         const char *force_simt = getenv("EMLX_DS_PREFILL_SIMT");
         if (force_simt && force_simt[0] == '1') { pf->use_nax_u3 = false; pf->use_nax_u3_128 = false; }
 
@@ -2984,6 +3422,15 @@ void *emlx_ds_v41_prefill_begin(
             ok &= ds_ensure_buf(dev, &pf->mb_scatter[s],  (size_t)total_tokens * sizeof(DsScatterTok), true);
             if (pf->use_nax_u3) {
                 ok &= ds_ensure_buf(dev, &pf->mb_x_f16[s], (size_t)max_mb_rows * m->dim * 2u, false);
+            }
+            if (jang_mode != 0u) {
+                ok &= ds_ensure_buf(dev, &pf->mb_row_exp[s], (size_t)max_mb_rows * 4u, true);
+                ok &= ds_ensure_buf(dev, &pf->mb_hout[s],    (size_t)max_mb_rows * 32u, false);
+                if (!pf->use_nax_u3) {
+                    ok &= ds_ensure_buf(dev, &pf->mb_x_f32[s], (size_t)max_mb_rows * m->dim * 4u, false);
+                    ok &= ds_ensure_buf(dev, &pf->mb_xsum[s],  (size_t)max_mb_rows * 8u, false);
+                    ok &= ds_ensure_buf(dev, &pf->mb_hsum[s],  (size_t)max_mb_rows * 8u, false);
+                }
             }
             ok &= ds_ensure_buf(dev, &pf->mb_h[s],     (size_t)max_mb_rows * m->inter * h_elem, false);
             ok &= ds_ensure_buf(dev, &pf->mb_y_f32[s], (size_t)max_mb_rows * m->dim * 4u, false);
@@ -3118,8 +3565,9 @@ bool emlx_ds_v41_prefill_layer_attn(
         ok &= ds_ensure_buf(dev, &st->s_gate_logits, (size_t)sub_max * m->n_experts * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_sh_g,    (size_t)sub_max * m->inter * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_sh_u,    (size_t)sub_max * m->inter * 4u, false);
-        ok &= ds_ensure_buf(dev, &st->s_grp_in,  (size_t)sub_max * group_in * 4u, false);
-        ok &= ds_ensure_buf(dev, &st->s_grp_out, (size_t)sub_max * m->o_lora_rank * 4u, false);
+        uint32_t pf_grp_mult = (m->o_groups >= 4u) ? 4u : m->o_groups;
+        ok &= ds_ensure_buf(dev, &st->s_grp_in,  (size_t)pf_grp_mult * sub_max * group_in * 4u, false);
+        ok &= ds_ensure_buf(dev, &st->s_grp_out, (size_t)pf_grp_mult * sub_max * m->o_lora_rank * 4u, false);
         ok &= ds_ensure_buf(dev, &st->s_qwork,   qwork_need, false);
         if (L->has_engram && engram_in && m->engram_in_dim > 0u) {
             ok &= ds_ensure_buf(dev, &st->s_eng_in, (size_t)tok_count * m->engram_in_dim * 4u, true);
@@ -3660,11 +4108,13 @@ bool emlx_ds_v41_prefill_submit_microbatch(
     void *handle,
     void *pf_ptr,
     const DsV41ModelDesc *m,
+    const DsV41LayerDesc *layer_desc,
     uint32_t slot,
     uint32_t stage_slot,
     const uint64_t *planes_u64,     // [n_exps * 3] GPU virtual addresses (w1, w3, w2)
     uint32_t n_exps,
     const uint32_t *row_toks,       // [n_rows]
+    const uint32_t *row_exp,        // [n_rows] local exp_idx (used when jang_mode != 0)
     uint32_t n_rows,
     const DsPrefillTile *tiles_w13_128, uint32_t n_w13_128,
     const DsPrefillTile *tiles_w13_64,  uint32_t n_w13_64,
@@ -3719,6 +4169,9 @@ bool emlx_ds_v41_prefill_submit_microbatch(
         if (n_rows > 0u) {
             if (n_exps > 0u && planes_u64) memcpy(pf->mb_planes[slot].contents, planes_u64, planes_bytes);
             if (row_toks) memcpy(pf->mb_row_toks[slot].contents, row_toks, (size_t)n_rows * sizeof(uint32_t));
+            if (pf->jang_mode != 0u && row_exp && pf->mb_row_exp[slot]) {
+                memcpy(pf->mb_row_exp[slot].contents, row_exp, (size_t)n_rows * sizeof(uint32_t));
+            }
             uint8_t *tp = (uint8_t *)pf->mb_tiles[slot].contents;
             if (n_w13_128 > 0u && tiles_w13_128) memcpy(tp + off_w13_128, tiles_w13_128, (size_t)n_w13_128 * sizeof(DsPrefillTile));
             if (n_w13_64  > 0u && tiles_w13_64)  memcpy(tp + off_w13_64,  tiles_w13_64,  (size_t)n_w13_64  * sizeof(DsPrefillTile));
@@ -3770,7 +4223,217 @@ bool emlx_ds_v41_prefill_submit_microbatch(
 
         size_t stop_off = 0u, inv_off = 4u;
         if (n_rows > 0u) {
-            if (pf->use_nax_u3) {
+            if (pf->jang_mode != 0u && layer_desc && layer_desc->expert_kind == 5u) {
+                id<MTLBuffer> su_g = (__bridge id<MTLBuffer>)layer_desc->jang_su_buf[0];
+                id<MTLBuffer> su_u = layer_desc->jang_su_buf[1] ? (__bridge id<MTLBuffer>)layer_desc->jang_su_buf[1] : su_g;
+                id<MTLBuffer> su_d = (__bridge id<MTLBuffer>)layer_desc->jang_su_buf[2];
+                bool need_sep_xu = (layer_desc->jang[0].xrot_by_slot != 0u || layer_desc->jang[1].xrot_by_slot != 0u);
+                if (pf->use_nax_u3) {
+                    if (need_sep_xu && !ds_ensure_buf(dev, &pf->mb_x_u_f16[slot], (size_t)pf->max_mb_rows * pf->dim * 2u, false)) {
+                        m5_abort_encoder(enc, use_mtl4, linear->mtl4);
+                        report(error, capacity, @"Prefill JANGT mb_x_u_f16 alloc failed");
+                        return false;
+                    }
+                    // 1. Gather + su (+ cs/ocol) + WHT-128 -> FP16 mb_x_f16[slot] (and mb_x_u_f16 if separate)
+                    DsGatherShape gs = {pf->dim, n_rows, 0u, 0u};
+                    [enc setComputePipelineState:st->p.prefill_gather_wht128_f16];
+                    [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                    [enc setBytes:&layer_desc->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+                    [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                    [enc setBuffer:pf->mb_row_exp[slot] offset:0 atIndex:3];
+                    [enc setBuffer:pf->full_xnorm offset:0 atIndex:4];
+                    [enc setBuffer:su_g offset:0 atIndex:5];
+                    [enc setBuffer:pf->mb_row_toks[slot] offset:0 atIndex:6];
+                    [enc setBuffer:pf->mb_x_f16[slot] offset:0 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (need_sep_xu) {
+                        DsGatherShape gsu = {pf->dim, n_rows, 1u, 0u};
+                        [enc setBytes:&gsu length:sizeof(gsu) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[1] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBuffer:su_u offset:0 atIndex:5];
+                        [enc setBuffer:pf->mb_x_u_f16[slot] offset:0 atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    ds_barrier(enc);
+                    id<MTLBuffer> xb_u = need_sep_xu ? pf->mb_x_u_f16[slot] : pf->mb_x_f16[slot];
+
+                    // 2. Metal 4.1 NAX JANGT fused w1 + w3 + SwiGLU (BM=128/64/16 concurrent!)
+                    if (n_w13_128 > 0u && st->p.prefill_jangt_w13_nax_128) {
+                        DsPrefillMoeShape s128 = {pf->dim, pf->inter, n_w13_128, 0u, m->swiglu_limit, 0u, 0u, 0u};
+                        [enc setComputePipelineState:st->p.prefill_jangt_w13_nax_128];
+                        [enc setBytes:&s128 length:sizeof(s128) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBytes:&layer_desc->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+                        [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:3];
+                        [enc setBuffer:pf->mb_tiles[slot] offset:off_w13_128 atIndex:4];
+                        [enc setBuffer:pf->mb_row_toks[slot] offset:0 atIndex:5];
+                        [enc setBuffer:pf->full_xnorm offset:0 atIndex:6];
+                        [enc setBuffer:pf->mb_x_f16[slot] offset:0 atIndex:7];
+                        [enc setBuffer:xb_u offset:0 atIndex:8];
+                        [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_w13_128, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    if (n_w13_64 > 0u) {
+                        DsPrefillMoeShape s64 = {pf->dim, pf->inter, n_w13_64, 0u, m->swiglu_limit, 0u, 0u, 0u};
+                        [enc setComputePipelineState:st->p.prefill_jangt_w13_nax_64];
+                        [enc setBytes:&s64 length:sizeof(s64) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBytes:&layer_desc->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+                        [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:3];
+                        [enc setBuffer:pf->mb_tiles[slot] offset:off_w13_64 atIndex:4];
+                        [enc setBuffer:pf->mb_row_toks[slot] offset:0 atIndex:5];
+                        [enc setBuffer:pf->full_xnorm offset:0 atIndex:6];
+                        [enc setBuffer:pf->mb_x_f16[slot] offset:0 atIndex:7];
+                        [enc setBuffer:xb_u offset:0 atIndex:8];
+                        [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_w13_64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    if (n_w13_16 > 0u) {
+                        DsPrefillMoeShape s16 = {pf->dim, pf->inter, n_w13_16, 0u, m->swiglu_limit, 0u, 0u, 0u};
+                        [enc setComputePipelineState:st->p.prefill_jangt_w13_nax_16];
+                        [enc setBytes:&s16 length:sizeof(s16) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBytes:&layer_desc->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+                        [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:3];
+                        [enc setBuffer:pf->mb_tiles[slot] offset:off_w13_16 atIndex:4];
+                        [enc setBuffer:pf->mb_row_toks[slot] offset:0 atIndex:5];
+                        [enc setBuffer:pf->full_xnorm offset:0 atIndex:6];
+                        [enc setBuffer:pf->mb_x_f16[slot] offset:0 atIndex:7];
+                        [enc setBuffer:xb_u offset:0 atIndex:8];
+                        [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_w13_16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    ds_barrier(enc);
+
+                    // 3. In-place per-row `mb_h` -> save raw outliers -> `* su * cs` -> WHT-128 -> FP16 `mb_h`!
+                    DsGatherShape hs = {pf->inter, n_rows, 0u, 0u};
+                    [enc setComputePipelineState:st->p.prefill_jangt_hrot_f16];
+                    [enc setBytes:&hs length:sizeof(hs) atIndex:0];
+                    [enc setBytes:&layer_desc->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+                    [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                    [enc setBuffer:pf->mb_row_exp[slot] offset:0 atIndex:3];
+                    [enc setBuffer:su_d offset:0 atIndex:4];
+                    [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:5];
+                    [enc setBuffer:pf->mb_hout[slot] offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ds_barrier(enc);
+
+                    // 4. Metal 4.1 NAX JANGT w2 (BM=128/64/16 concurrent!)
+                    if (n_w2_128 > 0u && st->p.prefill_jangt_w2_nax_128) {
+                        DsPrefillMoeShape s128 = {pf->dim, pf->inter, n_w2_128, 0u, m->swiglu_limit, 0u, 0u, 0u};
+                        [enc setComputePipelineState:st->p.prefill_jangt_w2_nax_128];
+                        [enc setBytes:&s128 length:sizeof(s128) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                        [enc setBuffer:pf->mb_tiles[slot] offset:off_w2_128 atIndex:3];
+                        [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:4];
+                        [enc setBuffer:pf->mb_hout[slot] offset:0 atIndex:5];
+                        [enc setBuffer:pf->mb_y_f32[slot] offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_w2_128, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    if (n_w2_64 > 0u) {
+                        DsPrefillMoeShape s64 = {pf->dim, pf->inter, n_w2_64, 0u, m->swiglu_limit, 0u, 0u, 0u};
+                        [enc setComputePipelineState:st->p.prefill_jangt_w2_nax_64];
+                        [enc setBytes:&s64 length:sizeof(s64) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                        [enc setBuffer:pf->mb_tiles[slot] offset:off_w2_64 atIndex:3];
+                        [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:4];
+                        [enc setBuffer:pf->mb_hout[slot] offset:0 atIndex:5];
+                        [enc setBuffer:pf->mb_y_f32[slot] offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_w2_64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    if (n_w2_16 > 0u) {
+                        DsPrefillMoeShape s16 = {pf->dim, pf->inter, n_w2_16, 0u, m->swiglu_limit, 0u, 0u, 0u};
+                        [enc setComputePipelineState:st->p.prefill_jangt_w2_nax_16];
+                        [enc setBytes:&s16 length:sizeof(s16) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                        [enc setBuffer:pf->mb_tiles[slot] offset:off_w2_16 atIndex:3];
+                        [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:4];
+                        [enc setBuffer:pf->mb_hout[slot] offset:0 atIndex:5];
+                        [enc setBuffer:pf->mb_y_f32[slot] offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_w2_16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    ds_barrier(enc);
+                } else if (n_simt > 0u) {
+                    if (need_sep_xu &&
+                        (!ds_ensure_buf(dev, &pf->mb_x_u_f32[slot], (size_t)pf->max_mb_rows * pf->dim * 4u, false) ||
+                         !ds_ensure_buf(dev, &pf->mb_xsum_u[slot],  (size_t)pf->max_mb_rows * 8u, false))) {
+                        m5_abort_encoder(enc, use_mtl4, linear->mtl4);
+                        report(error, capacity, @"Prefill JANGT mb_x_u_f32 alloc failed");
+                        return false;
+                    }
+                    DsGatherShape gs = {pf->dim, n_rows, 0u, 0u};
+                    [enc setComputePipelineState:st->p.prefill_gather_wht128_f32];
+                    [enc setBytes:&gs length:sizeof(gs) atIndex:0];
+                    [enc setBytes:&layer_desc->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+                    [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                    [enc setBuffer:pf->mb_row_exp[slot] offset:0 atIndex:3];
+                    [enc setBuffer:pf->full_xnorm offset:0 atIndex:4];
+                    [enc setBuffer:su_g offset:0 atIndex:5];
+                    [enc setBuffer:pf->mb_row_toks[slot] offset:0 atIndex:6];
+                    [enc setBuffer:pf->mb_x_f32[slot] offset:0 atIndex:7];
+                    [enc setBuffer:pf->mb_xsum[slot] offset:0 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (need_sep_xu) {
+                        DsGatherShape gsu = {pf->dim, n_rows, 1u, 0u};
+                        [enc setBytes:&gsu length:sizeof(gsu) atIndex:0];
+                        [enc setBytes:&layer_desc->jang[1] length:sizeof(DsJangProjParam) atIndex:1];
+                        [enc setBuffer:su_u offset:0 atIndex:5];
+                        [enc setBuffer:pf->mb_x_u_f32[slot] offset:0 atIndex:7];
+                        [enc setBuffer:pf->mb_xsum_u[slot] offset:0 atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    ds_barrier(enc);
+                    id<MTLBuffer> xb_u = need_sep_xu ? pf->mb_x_u_f32[slot] : pf->mb_x_f32[slot];
+                    id<MTLBuffer> xs_u = need_sep_xu ? pf->mb_xsum_u[slot]  : pf->mb_xsum[slot];
+
+                    DsPrefillMoeShape ss = {pf->dim, pf->inter, n_simt, 0u, m->swiglu_limit, 0u, 0u, 0u};
+                    [enc setComputePipelineState:st->p.prefill_jangt_w13_simt];
+                    [enc setBytes:&ss length:sizeof(ss) atIndex:0];
+                    [enc setBytes:&layer_desc->jang[0] length:sizeof(DsJangProjParam) atIndex:1];
+                    [enc setBytes:&layer_desc->jang[1] length:sizeof(DsJangProjParam) atIndex:2];
+                    [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:3];
+                    [enc setBuffer:pf->mb_tiles[slot] offset:off_simt atIndex:4];
+                    [enc setBuffer:pf->mb_row_toks[slot] offset:0 atIndex:5];
+                    [enc setBuffer:pf->full_xnorm offset:0 atIndex:6];
+                    [enc setBuffer:pf->mb_x_f32[slot] offset:0 atIndex:7];
+                    [enc setBuffer:pf->mb_xsum[slot] offset:0 atIndex:8];
+                    [enc setBuffer:xb_u offset:0 atIndex:9];
+                    [enc setBuffer:xs_u offset:0 atIndex:10];
+                    [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake((pf->inter + 3u) / 4u, n_simt, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    ds_barrier(enc);
+
+                    DsGatherShape hs = {pf->inter, n_rows, 0u, 0u};
+                    [enc setComputePipelineState:st->p.prefill_jangt_hrot_f32];
+                    [enc setBytes:&hs length:sizeof(hs) atIndex:0];
+                    [enc setBytes:&layer_desc->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+                    [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                    [enc setBuffer:pf->mb_row_exp[slot] offset:0 atIndex:3];
+                    [enc setBuffer:su_d offset:0 atIndex:4];
+                    [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:5];
+                    [enc setBuffer:pf->mb_hout[slot] offset:0 atIndex:6];
+                    [enc setBuffer:pf->mb_hsum[slot] offset:0 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ds_barrier(enc);
+
+                    [enc setComputePipelineState:st->p.prefill_jangt_w2_simt];
+                    [enc setBytes:&ss length:sizeof(ss) atIndex:0];
+                    [enc setBytes:&layer_desc->jang[2] length:sizeof(DsJangProjParam) atIndex:1];
+                    [enc setBuffer:pf->mb_planes[slot] offset:0 atIndex:2];
+                    [enc setBuffer:pf->mb_tiles[slot] offset:off_simt atIndex:3];
+                    [enc setBuffer:pf->mb_h[slot] offset:0 atIndex:4];
+                    [enc setBuffer:pf->mb_hout[slot] offset:0 atIndex:5];
+                    [enc setBuffer:pf->mb_hsum[slot] offset:0 atIndex:6];
+                    [enc setBuffer:pf->mb_y_f32[slot] offset:0 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((pf->dim + 3u) / 4u, n_simt, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    ds_barrier(enc);
+                }
+            } else if (pf->use_nax_u3) {
                 // 1. Gather FP32 full_xnorm -> packed FP16 mb_x_f16[slot]
                 DsGatherShape gs = {pf->dim, n_rows, 0u, 0u};
                 [enc setComputePipelineState:st->p.prefill_gather_f16];
