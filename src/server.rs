@@ -933,7 +933,9 @@ impl ChatTokenizer {
                 ids.extend(self.encode_plain(&sys_head)?);
                 ids.push(im_e);
                 ids.extend(&nl);
-                boundaries.push(ids.len());
+                if !effective_tools.is_empty() || !extra_sys.is_empty() {
+                    boundaries.push(ids.len());
+                }
 
                 for (idx, msg) in ordered.iter().enumerate() {
                     match msg.role.as_str() {
@@ -9585,6 +9587,37 @@ mod tests {
         assert!(!strip_str.contains("R1"), "must strip R1 before last_user: {strip_str}");
         assert!(strip_str.contains("<think></think>A1"), "strip_str={strip_str}");
         assert!(strip_str.contains("<think>R2</think>A2"), "must preserve R2 after last_user: {strip_str}");
+    }
+
+    #[test]
+    fn qwen4_template_boundaries_anchor_system_prompt_with_and_without_tools() {
+        let ct = load_chat_tokenizer(
+            "qwen4_moe_text",
+            &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+            vec![1],
+        );
+        let long_sys = "system rules ".repeat(40);
+        let msgs = vec![
+            ChatMessage { role: "system".into(), content: long_sys, reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+            ChatMessage { role: "user".into(), content: "hi".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+        ];
+        // Without tools/extra_sys: the tiny control block must NOT occupy boundaries[0];
+        // boundaries[0] is the end of the user's system prompt!
+        let (ids_no_tools, _, b_no_tools) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
+        assert_eq!(b_no_tools.len(), 2, "expected [end_of_system, end_of_user], got {b_no_tools:?}");
+        assert!(b_no_tools[0] > 40, "first boundary must include the system prompt, got {b_no_tools:?}");
+        assert!(b_no_tools[1] < ids_no_tools.len());
+
+        // With tools: boundaries[0] is control+tools, boundaries[1] is end of system prompt,
+        // boundaries[2] is end of user turn.
+        let tools = vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+        let (ids_tools, _, b_tools) = ct.render_chat(&msgs, &tools, "high", &RenderOptions::default()).unwrap();
+        assert_eq!(b_tools.len(), 3, "expected [end_of_tools, end_of_system, end_of_user], got {b_tools:?}");
+        assert!(b_tools[0] < b_tools[1] && b_tools[1] < b_tools[2] && b_tools[2] < ids_tools.len());
     }
 
     #[test]

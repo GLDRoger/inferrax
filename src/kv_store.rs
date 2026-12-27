@@ -1004,32 +1004,44 @@ impl KvStore {
             return false;
         }
         let mut q = lock(&self.shared.queue);
-        // Coalesce: a queued ephemeral checkpoint superseded by this extension is dropped.
-        let mut i = 0;
-        while i < q.jobs.len() {
-            let j = &q.jobs[i];
-            let superseded = (j.ephemeral && j.tokens.len() < tokens.len() && tokens.starts_with(&j.tokens)
-                && image_keys.iter().filter(|k| k.start + k.n_tokens <= j.tokens.len()).eq(j.image_keys.iter()))
-                || (j.tokens == tokens && j.image_keys == image_keys);
-            if superseded {
-                let old = q.jobs.remove(i).expect("index in range");
-                q.bytes -= old.bytes;
-            } else {
-                i += 1;
+        // Check capacity (accounting for ephemeral/duplicate jobs that would be coalesced)
+        // BEFORE mutating `q.jobs`, so a rejected submission never discards a valid queued job.
+        let is_superseded = |j: &Job| -> bool {
+            (j.ephemeral
+                && j.tokens.len() < tokens.len()
+                && tokens.starts_with(&j.tokens)
+                && image_keys
+                    .iter()
+                    .filter(|k| k.start + k.n_tokens <= j.tokens.len())
+                    .eq(j.image_keys.iter()))
+                || (j.tokens == tokens && j.image_keys == image_keys)
+        };
+        let mut freed_jobs = 0usize;
+        let mut freed_bytes = 0u64;
+        for j in &q.jobs {
+            if is_superseded(j) {
+                freed_jobs += 1;
+                freed_bytes += j.bytes;
             }
         }
-        if q.shutdown
-            || q.jobs.len() >= DEFAULT_QUEUE_JOBS
-            || q.total_bytes().saturating_add(bytes) > self.shared.queue_cap
-        {
+        let next_jobs = q.jobs.len() - freed_jobs;
+        let next_total = q.total_bytes().saturating_sub(freed_bytes).saturating_add(bytes);
+        if q.shutdown || next_jobs >= DEFAULT_QUEUE_JOBS || next_total > self.shared.queue_cap {
             drop(q);
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
             return false;
+        }
+        if freed_jobs > 0 {
+            q.jobs.retain(|j| !is_superseded(j));
+            q.bytes -= freed_bytes;
         }
         q.bytes += bytes;
         q.jobs.push_back(Job { tokens, image_keys, kind, meta, ephemeral, bytes, payload });
         drop(q);
         self.shared.queue_cv.notify_one();
+        if freed_jobs > 0 {
+            self.shared.idle_cv.notify_all();
+        }
         true
     }
 
@@ -1183,6 +1195,7 @@ impl KvStore {
             q.jobs.clear();
             q.bytes = 0;
         }
+        self.shared.idle_cv.notify_all();
         self.flush();
         let mut idx = lock(&self.shared.index);
         let mut n = 0;

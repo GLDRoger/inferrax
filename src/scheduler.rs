@@ -902,12 +902,28 @@ impl<'a> Scheduler<'a> {
             Vec::new()
         };
         // SSD persistence points: the first semantic boundary (system+tools, shared by
-        // every session of a harness) and the boundary before the final message.
+        // every session of a harness), the boundary right before the final message
+        // (e.g. end of system prompt after tools, or end of prior turn before a short user
+        // turn), and the final semantic boundary when it sits well before `prompt_len`.
         let disk_checkpoints: Vec<usize> = if disk_enabled {
-            let sem: Vec<usize> = pending_checkpoints.iter().copied()
+            let sem: Vec<usize> = pending_checkpoints
+                .iter()
+                .copied()
                 .filter(|cp| checkpoints.contains(cp) && *cp >= self.disk_min_tokens)
                 .collect();
-            let mut v: Vec<usize> = sem.first().copied().into_iter().chain(sem.last().copied()).collect();
+            let mut v = Vec::with_capacity(3);
+            if let Some(&first) = sem.first() {
+                v.push(first);
+            }
+            if sem.len() >= 2 {
+                v.push(sem[sem.len() - 2]);
+            }
+            if let Some(&last) = sem.last() {
+                if v.is_empty() || tokens.len().saturating_sub(last) >= self.disk_min_tokens {
+                    v.push(last);
+                }
+            }
+            v.sort_unstable();
             v.dedup();
             v
         } else {
@@ -1878,8 +1894,10 @@ fn select_prefill_checkpoints(
         v
     };
     let first_semantic = semantic.first().copied();
-    // Always preserve the semantic boundary right before the final message (e.g. before a
-    // final user turn containing an image or dynamic reminder) if it has >= 4 tail tokens.
+    // Always preserve BOTH the boundary right before the final message (e.g. end of the
+    // system prompt when tools precede it, or end of prior turn before a short final user
+    // message) AND the final semantic boundary when it has >= 4 tail tokens.
+    let pre_last_semantic = (semantic.len() >= 2).then(|| semantic[semantic.len() - 2]);
     let last_semantic = semantic
         .last()
         .copied()
@@ -1904,10 +1922,12 @@ fn select_prefill_checkpoints(
     if cands.is_empty() {
         return cands;
     }
-    // Enforce minimum sub-chunk spacing while always keeping first_semantic and last_semantic.
+    // Enforce minimum sub-chunk spacing while always keeping first, pre-last and last anchors.
     let mut spaced = Vec::with_capacity(cands.len());
     for cp in cands {
-        let is_anchor = Some(cp) == first_semantic || Some(cp) == last_semantic;
+        let is_anchor = Some(cp) == first_semantic
+            || Some(cp) == pre_last_semantic
+            || Some(cp) == last_semantic;
         if !is_anchor && prompt_len - cached_len >= 1024 {
             if cp.saturating_sub(cached_len) < min_gap || prompt_len.saturating_sub(cp) < min_gap {
                 continue;

@@ -874,3 +874,57 @@ fn scheduler_safetensors_fingerprint_distinguishes_weights_and_mtp() {
         "MTP sidecars with identical filename/size but different bytes must not collide"
     );
 }
+
+#[test]
+fn scheduler_qwen4_cross_session_system_prompt_hits_ssd_with_and_without_tools() {
+    // Regression test for Qwen4 cross-session caching:
+    // Both `[system(long), short_user]` (boundaries = [sys_end, user_end]) AND
+    // `[tools(200), system(long), short_user]` (boundaries = [tools_end, sys_end, user_end])
+    // must persist `sys_end` to SSD even when `prompt_len - sys_end < 256` (min_gap),
+    // so a brand-new session with a different user prompt hits 100% of `sys_end` across restart!
+    let f = Fixture::new(4096, &[], false);
+    let c = f.open();
+
+    // Case 1: no tools (boundaries = [1200, 1212], prompt_len = 1217).
+    // Case 2: with tools (boundaries = [200, 1400, 1412], prompt_len = 1417).
+    // Case 3: tiny leading boundary (< disk_min_tokens=64) + long system + short user
+    //         (boundaries = [12, 1212, 1224], prompt_len = 1229).
+    for (tag, boundaries, sys_end, prompt_len) in [
+        ("no-tools", vec![1200usize, 1212], 1200usize, 1217usize),
+        ("with-tools", vec![200usize, 1400, 1412], 1400usize, 1417usize),
+        ("tiny-lead", vec![12usize, 1212, 1224], 1212usize, 1229usize),
+    ] {
+        let dir = DiskDir::new(&format!("q4-xsess-{tag}"));
+        let sys_prefix: Vec<u32> = (0..sys_end).map(|i| (i % 2) as u32).collect();
+        let mut p1 = sys_prefix.clone();
+        p1.extend((0..(prompt_len - sys_end)).map(|i| ((i + 1) % 2) as u32));
+        let mut p2 = sys_prefix.clone();
+        // Completely different user2 turn right after `sys_end`.
+        p2.extend((0..(prompt_len - sys_end)).map(|i| (i % 2) as u32));
+        assert_ne!(p1[sys_end], p2[sys_end]);
+
+        // Server #1 (SSD-only, default disk_min_tokens=64).
+        {
+            let mut s1 = Scheduler::new(&c, 1, 2048).unwrap();
+            s1.set_prefix_cache_capacity(0);
+            s1.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+            let l1 = s1.submit_with_checkpoints("s1", p1, 2, &boundaries).unwrap();
+            assert_eq!(l1.cached_tokens, 0);
+            let ev = drain(&mut s1);
+            assert!(ev.iter().all(|e| e.error.is_none()));
+            s1.flush_disk_cache();
+        }
+
+        // Server #2 (fresh restart): new user2 session MUST hit `sys_end` from SSD!
+        let mut s2 = Scheduler::new(&c, 1, 2048).unwrap();
+        s2.set_prefix_cache_capacity(0);
+        s2.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+        let l2 = s2.submit_with_checkpoints("s2", p2.clone(), 3, &boundaries).unwrap();
+        assert_eq!(
+            l2.disk_tokens, sys_end,
+            "case `{tag}` must restore full system prompt ({sys_end} tok) from SSD, got {l2:?}"
+        );
+        let out2: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out2, cold(&c, &p2, 3), "case `{tag}` SSD-restored output must be bit-exact");
+    }
+}

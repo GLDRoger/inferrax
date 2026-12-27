@@ -280,8 +280,8 @@ static bool q35_ensure_arena(EmlxLinear *linear, EmlxQ35State *st, const Q35RunC
         return true;
     }
     id<MTLDevice> dev = linear->queue.device;
-    MTLResourceOptions priv = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
-    MTLResourceOptions shrd = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    MTLResourceOptions priv = MTLResourceStorageModePrivate;
+    MTLResourceOptions shrd = MTLResourceStorageModeShared;
     EmlxQ35Arena *na = [EmlxQ35Arena new];
     na->cap_m = need_m;
     na->hidden = hidden;
@@ -329,22 +329,30 @@ static bool q35_ensure_arena(EmlxLinear *linear, EmlxQ35State *st, const Q35RunC
 }
 
 static inline void q35_barrier(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> buf) {
+    (void)buf;
     if (encoder.dispatchType == MTLDispatchTypeSerial) return;
-    id<MTLResource> r = buf;
-    [encoder memoryBarrierWithResources:&r count:1];
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static inline void q35_barrier2(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> a, id<MTLBuffer> b) {
+    (void)a;
+    (void)b;
     if (encoder.dispatchType == MTLDispatchTypeSerial) return;
-    id<MTLResource> r[2] = {a, b};
-    [encoder memoryBarrierWithResources:r count:2];
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static inline void q35_barrier3(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c) {
+    (void)a;
+    (void)b;
+    (void)c;
+    if (encoder.dispatchType == MTLDispatchTypeSerial) return;
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static inline void q35_barrier_all(id<MTLComputeCommandEncoder> encoder, EmlxQ35Arena *a) {
+    (void)a;
     if (encoder.dispatchType == MTLDispatchTypeSerial) return;
-    id<MTLResource> r[] = {a->x_buf, a->h_buf, a->h_rot, a->x_h, a->x_sum, a->qkv, a->k_buf, a->v_buf,
-                           a->z_or_out, a->z_rot, a->a_buf, a->b_buf, a->mlp_g, a->mlp_u, a->attn_out};
-    [encoder memoryBarrierWithResources:r count:sizeof(r) / sizeof(*r)];
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static void q35_encode_hadamard(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
@@ -891,9 +899,17 @@ bool emlx_qwen35_forward(void *handle,
                    q35_proj_uses_half_nax(p, &L->p2, use_nax));
             if (fused_norm_h1) {
                 proj_in = a->h_rot;
-                q35_barrier2(encoder, a->h_buf, a->h_rot);
+                if (l > 0) {
+                    q35_barrier3(encoder, a->x_buf, a->h_buf, a->h_rot);
+                } else {
+                    q35_barrier2(encoder, a->h_buf, a->h_rot);
+                }
             } else {
-                q35_barrier(encoder, a->h_buf);
+                if (l > 0) {
+                    q35_barrier2(encoder, a->x_buf, a->h_buf);
+                } else {
+                    q35_barrier(encoder, a->h_buf);
+                }
                 if (use_prism && use_nax && in_all_half) {
                     q35_encode_hadamard(p, encoder, a->h_buf, signsBuf, a->x_h,
                                         (uint32_t)hidden, (uint32_t)count,
@@ -1159,9 +1175,9 @@ bool emlx_qwen35_forward(void *handle,
                                 q35_proj_uses_half_nax(p, &L->up_proj, use_nax);
             if (fused_norm_h1) {
                 mlp_in = a->h_rot;
-                q35_barrier(encoder, a->h_rot);
+                q35_barrier2(encoder, a->x_buf, a->h_rot);
             } else {
-                q35_barrier(encoder, a->h_buf);
+                q35_barrier2(encoder, a->x_buf, a->h_buf);
                 if (use_prism && use_nax && mlp_all_half) {
                     q35_encode_hadamard(p, encoder, a->h_buf, signsBuf, a->x_h,
                                         (uint32_t)hidden, (uint32_t)count,

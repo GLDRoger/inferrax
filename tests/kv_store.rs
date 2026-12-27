@@ -593,3 +593,121 @@ fn kv_store_active_job_counts_toward_queue_cap() {
     assert_eq!(s.stats().writes, 2);
     assert_eq!(s.stats().write_skips, 1);
 }
+
+#[test]
+fn kv_store_clear_wakes_lookup_waiter_and_submit_rejection_preserves_queued_job() {
+    use std::sync::{Condvar, Mutex};
+
+    struct BlockingPayload {
+        data: Vec<u8>,
+        gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    }
+    impl kv_store::PayloadSource for BlockingPayload {
+        fn count(&self) -> usize { 1 }
+        fn bytes(&self, _index: usize) -> &[u8] {
+            if std::thread::current().name() == Some("inferrax-kv-writer") {
+                let (lock, cv) = &*self.gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            &self.data
+        }
+    }
+
+    let d = TempDir::new("clear-coalesce");
+    let mut cfg = KvStoreConfig::new(d.0.clone(), 1 << 30);
+    cfg.queue_bytes = 100_000;
+    let s = Arc::new(KvStore::open(cfg, fp("cc")).unwrap());
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let other_toks: Vec<u32> = (9000..9020).collect();
+    let toks: Vec<u32> = (0..200).collect();
+
+    // 1. Pause writer on unrelated Job 1 (60 KB) so Job 2 stays queued.
+    assert!(s.submit(
+        other_toks.clone(),
+        Vec::new(),
+        9,
+        Vec::new(),
+        Box::new(BlockingPayload { data: vec![1u8; 60_000], gate: Arc::clone(&gate) }),
+        false,
+    ));
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    // Queue Job 2 (ephemeral, 30 KB, tokens [0..50]). Total = 60 + 30 = 90 KB <= 100 KB.
+    assert!(s.submit(toks[..50].to_vec(), Vec::new(), 9, Vec::new(), Box::new(payload(2, &[30_000])), true));
+
+    // Submitting a superseding Job 3 (50 KB, tokens [0..80]) would need 60 + 50 = 110 KB > 100 KB
+    // even after coalescing Job 2 -> MUST be rejected WITHOUT dropping Job 2!
+    assert!(!s.submit(toks[..80].to_vec(), Vec::new(), 9, Vec::new(), Box::new(payload(3, &[50_000])), false));
+    assert!(s.contains(&toks[..50], &[]), "rejected submit must NOT drop already-queued superseded job");
+
+    // 2. Spawn a reader blocked in `lookup_bounded` waiting strictly on queued Job 2 (`toks[..50]`),
+    //    then call `clear()` while Job 1 is STILL paused -> `clear()`'s `idle_cv.notify_all()` MUST
+    //    wake `reader` BEFORE Job 1 is ever released!
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s_reader = Arc::clone(&s);
+    let q_toks = toks.clone();
+    let reader = std::thread::spawn(move || {
+        let res = s_reader.lookup_bounded(&q_toks, &[], 60);
+        let _ = tx.send(res);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(rx.try_recv().is_err(), "reader must be blocked waiting on queued Job 2");
+
+    let s_clear = Arc::clone(&s);
+    let clearer = std::thread::spawn(move || s_clear.clear());
+    // Reader MUST wake up promptly from `clear()` even though Job 1 is still blocked!
+    let hit = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("clear() must notify idle_cv and wake lookup_bounded immediately");
+    assert!(hit.is_none());
+    reader.join().unwrap();
+
+    // Now release Job 1 so `clear()` finishes `flush()`.
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    let _ = clearer.join().unwrap();
+
+    // 3. Re-verify: when Job 2 IS NOT cleared, rejecting Job 3 preserves Job 2 and writes it to SSD.
+    let gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    assert!(s.submit(
+        other_toks,
+        Vec::new(),
+        9,
+        Vec::new(),
+        Box::new(BlockingPayload { data: vec![1u8; 60_000], gate: Arc::clone(&gate2) }),
+        false,
+    ));
+    {
+        let (lock, cv) = &*gate2;
+        let mut g = lock.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    assert!(s.submit(toks[..50].to_vec(), Vec::new(), 9, Vec::new(), Box::new(payload(2, &[30_000])), true));
+    assert!(!s.submit(toks[..80].to_vec(), Vec::new(), 9, Vec::new(), Box::new(payload(3, &[50_000])), false));
+    {
+        let (lock, cv) = &*gate2;
+        let mut g = lock.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    s.flush();
+    let (n, bufs, _) = load(&s, &toks, &[]).expect("preserved Job 2 must land on disk");
+    assert_eq!(n, 50);
+    assert_eq!(bufs, payload(2, &[30_000]));
+}
