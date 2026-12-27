@@ -2370,3 +2370,252 @@ fn deepseek_v41_jangh_2bit_3bit_mixed_oracle_parity() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (`IRXKV001`): persist -> drop -> reopen -> restore.
+// ---------------------------------------------------------------------------
+
+fn ssd_open(dir: &std::path::Path, fp: inferrax::kv_store::Fingerprint) -> inferrax::kv_store::KvStore {
+    use inferrax::kv_store::{KvStore, KvStoreConfig};
+    KvStore::open(KvStoreConfig::new(dir.to_path_buf(), 1 << 30), fp).expect("open kv store")
+}
+
+fn ds_greedy_run(dec: &mut inferrax::Decoder<'_>, prompt: &[u32], n: usize) -> Vec<u32> {
+    let mut out = vec![dec.greedy(prompt).expect("greedy prompt")];
+    while out.len() < n {
+        let t = dec.greedy(&[*out.last().unwrap()]).expect("greedy step");
+        out.push(t);
+    }
+    out
+}
+
+/// Continue speculative MTP decoding from `out` (last element = pending anchor) up
+/// to `n` tokens; returns the tokens fed to the decoder.
+fn ds_mtp_continue(dec: &mut inferrax::Decoder<'_>, out: &mut Vec<u32>, n: usize, max_rounds: usize) -> Vec<u32> {
+    let mut fed_extra = Vec::new();
+    for _ in 0..max_rounds {
+        if out.len() >= n {
+            break;
+        }
+        let anchor = *out.last().unwrap();
+        let drafts = dec.propose_mtp(anchor, 4).expect("propose_mtp");
+        let emitted = if drafts.is_empty() {
+            vec![dec.greedy(&[anchor]).expect("greedy")]
+        } else {
+            dec.verify_greedy(anchor, &drafts).expect("verify_greedy")
+        };
+        fed_extra.push(anchor);
+        fed_extra.extend_from_slice(&emitted[..emitted.len() - 1]);
+        out.extend_from_slice(&emitted);
+    }
+    out.truncate(n);
+    fed_extra
+}
+
+type DsCont<'f> = &'f dyn Fn(&mut inferrax::Decoder<'_>, &[u32]) -> Vec<u32>;
+
+/// SSD round trip with a live twin: `prep` drives a fresh decoder to some state and
+/// returns the tokens it processed (`fed`) followed by any pending tokens (`full`
+/// = `fed ++ pending`, encoded as `(fed_len, full)`). A live twin L and decoder A
+/// both run `prep`; A persists, is dropped, the store is reopened and a brand-new
+/// decoder B restores. `cont` then runs on L and B over `full[fed_len..]` and must
+/// produce identical tokens (byte-identical state). Returns (L tokens, file bytes).
+fn ds_ssd_roundtrip(
+    c: &Checkpoint,
+    mtp: bool,
+    prep: &dyn Fn(&mut inferrax::Decoder<'_>) -> (usize, Vec<u32>),
+    cont: DsCont<'_>,
+    tag: &str,
+) -> (Vec<u32>, u64) {
+    let mk = || {
+        let mut d = c.decoder_with_max_model_len(Some(128)).expect("decoder");
+        if mtp {
+            d.enable_mtp().expect("enable mtp");
+        }
+        d
+    };
+    let mut live = mk();
+    let (fed_len, full) = prep(&mut live);
+    let want = cont(&mut live, &full[fed_len..]);
+    drop(live);
+
+    let store_dir = fresh_dir("ssd_store");
+    let mut a = mk();
+    let (a_fed, a_full) = prep(&mut a);
+    assert_eq!((a_fed, &a_full), (fed_len, &full), "{tag}: deterministic prep");
+    let fp = c.kv_fingerprint(a.context_limit(), "");
+    let bytes = {
+        let store = ssd_open(&store_dir, fp);
+        a.persist_prefix(&store, &full[..fed_len], &[]).unwrap_or_else(|e| panic!("persist {tag}: {e}"));
+        drop(a);
+        store.stats().bytes
+    };
+    let store = ssd_open(&store_dir, fp);
+    assert_eq!(store.stats().entries, 1, "{tag}: reopened store must index the snapshot");
+    let mut b = mk();
+    let got_pos = b.restore_prefix(&store, &full, &[]).unwrap_or_else(|e| panic!("restore {tag}: {e}"));
+    assert_eq!(got_pos, fed_len, "{tag}: restored position");
+    assert_eq!(store.stats().hits, 1);
+    let got = cont(&mut b, &full[fed_len..]);
+    assert_eq!(got, want, "{tag}: SSD-restored decoder must be bit-exact with the live decoder");
+    let _ = fs::remove_dir_all(&store_dir);
+    (want, bytes)
+}
+
+#[test]
+fn deepseek_v41_ssd_prefix_persist_restore_bit_exact() {
+    let dir = fresh_dir("v41_ssd");
+    build_synthetic_v41(&dir, true);
+    let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 5) % 64).collect();
+    let n_gen = 12usize;
+    let greedy_cont = |d: &mut inferrax::Decoder<'_>, rest: &[u32]| ds_greedy_run(d, rest, n_gen);
+    let mtp_cont = |d: &mut inferrax::Decoder<'_>, rest: &[u32]| {
+        let mut out = vec![d.greedy(rest).expect("greedy suffix")];
+        ds_mtp_continue(d, &mut out, n_gen, 64);
+        out
+    };
+
+    for kv_mode in [KvCacheMode::Fp32, KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut c = unsafe { Checkpoint::open(&dir) }.expect("open v41");
+        c.set_shared_cache_bytes(256 << 20);
+        c.set_kv_cache(kv_mode);
+        let mut cold = c.decoder_with_max_model_len(Some(128)).expect("cold");
+        let cold_toks = ds_greedy_run(&mut cold, &prompt, n_gen);
+        drop(cold);
+        for mtp in [false, true] {
+            for p in [5usize, 23, 39] {
+                let prep = |d: &mut inferrax::Decoder<'_>| {
+                    let _ = d.greedy(&prompt[..p]).expect("prefill");
+                    (p, prompt.clone())
+                };
+                let tag = format!("v41 {kv_mode:?} mtp={mtp} p={p}");
+                let cont: DsCont<'_> = if mtp { &mtp_cont } else { &greedy_cont };
+                let (live, bytes) = ds_ssd_roundtrip(&c, mtp, &prep, cont, &tag);
+                eprintln!("[ssd] {tag}: snapshot file {bytes} B, cold-equal={}", live == cold_toks);
+                if kv_mode == KvCacheMode::Fp32 || (kv_mode == KvCacheMode::Fp16 && p >= 23) {
+                    assert_eq!(live, cold_toks, "{tag}: continuation must equal cold decode");
+                }
+            }
+        }
+
+        // Persist mid-generation right after speculative verify (pending MTP rollback/seed sync).
+        let prep = |d: &mut inferrax::Decoder<'_>| {
+            let base = &prompt[..17];
+            let mut out = vec![d.greedy(base).expect("prefill")];
+            let extra = ds_mtp_continue(d, &mut out, 10, 3);
+            let mut full: Vec<u32> = base.iter().chain(&extra).copied().collect();
+            let fed_len = full.len();
+            full.push(*out.last().unwrap());
+            (fed_len, full)
+        };
+        let tag = format!("v41 {kv_mode:?} mid-speculation");
+        let _ = ds_ssd_roundtrip(&c, true, &prep, &mtp_cont, &tag);
+
+        // Forged identical fingerprint: geometry mismatch AND MTP-off -> MTP-on mismatch must be rejected.
+        let store_dir = fresh_dir("ssd_store_bad");
+        let mut a = c.decoder_with_max_model_len(Some(128)).expect("decoder a3");
+        let _ = a.greedy(&prompt[..9]).expect("prefill a3");
+        let fp = c.kv_fingerprint(a.context_limit(), "");
+        {
+            let store = ssd_open(&store_dir, fp);
+            a.persist_prefix(&store, &prompt[..9], &[]).expect("persist a3");
+        }
+        let store = ssd_open(&store_dir, fp);
+        let mut b = c.decoder_with_max_model_len(Some(64)).expect("decoder b3");
+        assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "max_seq mismatch must be rejected");
+        assert!(b.position().is_none(), "failed import must invalidate the decoder");
+        let mut b_mtp = c.decoder_with_max_model_len(Some(128)).expect("decoder b_mtp");
+        b_mtp.enable_mtp().expect("enable mtp b_mtp");
+        assert!(
+            b_mtp.restore_prefix(&store, &prompt, &[]).is_err(),
+            "non-MTP snapshot must be rejected by an MTP-enabled decoder"
+        );
+        assert!(b_mtp.position().is_none(), "failed MTP import must invalidate the decoder");
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+
+    // Adversarial metadata (empty, wrong tag, huge counts, wrong buffer count) must fail cleanly.
+    let c = unsafe { Checkpoint::open(&dir) }.expect("open v41 mal");
+    let mal_cases: Vec<(Vec<u8>, Vec<Vec<u8>>)> = vec![
+        (vec![], vec![]),
+        (vec![99, 1, 1], vec![]),
+        (vec![2, 1, 1], vec![]), // V3 tag fed into V4.1 decoder
+        ([1u8, 1, 1].into_iter().chain([0xffu8; 64]).collect(), vec![vec![0u8; 16]]),
+    ];
+    for (ci, (meta, bufs)) in mal_cases.into_iter().enumerate() {
+        let store_dir = fresh_dir("ssd_v41_mal");
+        let mut b = c.decoder_with_max_model_len(Some(128)).expect("decoder mal");
+        let fp = c.kv_fingerprint(b.context_limit(), "");
+        let store = ssd_open(&store_dir, fp);
+        assert!(store.submit(prompt[..5].to_vec(), vec![], 1, meta, Box::new(bufs), false));
+        store.flush();
+        assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "malicious V4.1 meta #{ci} must be rejected");
+        assert!(b.position().is_none());
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v3_ssd_prefix_persist_restore_bit_exact() {
+    let dir = fresh_dir("v3_ssd");
+    build_synthetic_v3(&dir);
+    let prompt: Vec<u32> = (0..30).map(|i| (i * 11 + 3) % 64).collect();
+    let n_gen = 10usize;
+    let greedy_cont = |d: &mut inferrax::Decoder<'_>, rest: &[u32]| ds_greedy_run(d, rest, n_gen);
+
+    for kv_mode in [KvCacheMode::Fp32, KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut c = unsafe { Checkpoint::open(&dir) }.expect("open v3");
+        c.set_kv_cache(kv_mode);
+        let mut cold = c.decoder_with_max_model_len(Some(128)).expect("cold");
+        let cold_toks = ds_greedy_run(&mut cold, &prompt, n_gen);
+        drop(cold);
+        let mut sizes = Vec::new();
+        for p in [7usize, 19] {
+            let prep = |d: &mut inferrax::Decoder<'_>| {
+                let _ = d.greedy(&prompt[..p]).expect("prefill");
+                (p, prompt.clone())
+            };
+            let tag = format!("v3 {kv_mode:?} p={p}");
+            let (live, bytes) = ds_ssd_roundtrip(&c, false, &prep, &greedy_cont, &tag);
+            eprintln!("[ssd] {tag}: snapshot file {bytes} B");
+            assert_eq!(live, cold_toks, "{tag}: SSD-restored V3 decode must equal cold decode");
+            sizes.push(bytes);
+        }
+        // MLA caches are trimmed to `pos` rows: payload grows with the position.
+        assert!(sizes[1] > sizes[0], "V3 export must be trimmed to pos rows");
+
+        let store_dir = fresh_dir("ssd_store_bad_v3");
+        let mut a = c.decoder_with_max_model_len(Some(128)).expect("decoder a3");
+        let _ = a.greedy(&prompt[..9]).expect("prefill a3");
+        let fp = c.kv_fingerprint(a.context_limit(), "");
+        {
+            let store = ssd_open(&store_dir, fp);
+            a.persist_prefix(&store, &prompt[..9], &[]).expect("persist a3");
+        }
+        let store = ssd_open(&store_dir, fp);
+        let mut b = c.decoder_with_max_model_len(Some(64)).expect("decoder b3");
+        assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "max_seq mismatch must be rejected");
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+
+    // Adversarial metadata (wrong tag, V4.1 tag into V3, huge counts) must fail cleanly.
+    let c = unsafe { Checkpoint::open(&dir) }.expect("open v3 mal");
+    let mal_cases: Vec<(Vec<u8>, Vec<Vec<u8>>)> = vec![
+        (vec![], vec![]),
+        (vec![1, 1, 1], vec![]), // V4.1 tag fed into V3 decoder
+        ([2u8, 1, 1].into_iter().chain([0xffu8; 64]).collect(), vec![vec![0u8; 16]]),
+    ];
+    for (ci, (meta, bufs)) in mal_cases.into_iter().enumerate() {
+        let store_dir = fresh_dir("ssd_v3_mal");
+        let mut b = c.decoder_with_max_model_len(Some(128)).expect("decoder v3 mal");
+        let fp = c.kv_fingerprint(b.context_limit(), "");
+        let store = ssd_open(&store_dir, fp);
+        assert!(store.submit(prompt[..5].to_vec(), vec![], 1, meta, Box::new(bufs), false));
+        store.flush();
+        assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "malicious V3 meta #{ci} must be rejected");
+        assert!(b.position().is_none());
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

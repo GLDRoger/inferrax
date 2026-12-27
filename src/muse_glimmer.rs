@@ -1980,17 +1980,137 @@ mod tests {
 // Persistent SSD prefix cache (`IRXKV001`) state export / import.
 // ---------------------------------------------------------------------------
 
+const MUSE_SSD_TAG: u8 = 1;
+const MUSE_SSD_VERSION: u8 = 1;
+
+impl LayerKvCache {
+    /// Expected byte lengths per buffer in `raw_ptrs` order for a snapshot at `pos`.
+    fn ssd_expected_lens(&self, pos: usize) -> Option<(usize, usize)> {
+        let rows = if self.is_sliding { self.kv_cap } else { pos };
+        let eb = if self.kv_int8 { 1usize } else { 2usize };
+        let kv_bytes = rows.checked_mul(self.nk)?.checked_mul(self.hd)?.checked_mul(eb)?;
+        let s_bytes = rows.checked_mul(self.nk)?.checked_mul(2)?;
+        Some((kv_bytes, s_bytes))
+    }
+
+    /// SSD plan in `raw_ptrs` order: sliding rings whole (`0`), global layers
+    /// (`[kv_cap, nk, hd]` pos-major, see `prepare_grow`) trimmed to `pos` rows.
+    fn ssd_plan(&self, pos: usize, out: &mut Vec<(*mut c_void, usize)>) -> Option<()> {
+        let (kv_bytes, s_bytes) = if self.is_sliding {
+            (0usize, 0usize)
+        } else {
+            self.ssd_expected_lens(pos)?
+        };
+        out.push((self.k.raw(), kv_bytes));
+        out.push((self.v.raw(), kv_bytes));
+        if let Some(ks) = &self.ks {
+            out.push((ks.raw(), s_bytes));
+        }
+        if let Some(vs) = &self.vs {
+            out.push((vs.raw(), s_bytes));
+        }
+        Some(())
+    }
+}
+
 impl MuseGlimmer {
-    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`)
-    /// as CPU metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
+    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`:
+    /// every layer's K/V[/scales]; global layers trimmed to `pos` rows) as CPU
+    /// metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
     pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
-        let _ = (c, pos);
-        None
+        let gpu = c.gpu().ok()?;
+        self.flush_pending_tree_accept(gpu).ok()?;
+        if pos == 0 || pos > self.limit {
+            return None;
+        }
+        let mut w = crate::kv_store::MetaWriter::default();
+        w.u8(MUSE_SSD_TAG).u8(MUSE_SSD_VERSION).bool(self.kv_int8).usize(self.kv.len());
+        let mut plan = Vec::with_capacity(self.kv.len() * 4);
+        for kv in &self.kv {
+            if !kv.is_sliding && pos > kv.kv_cap {
+                return None;
+            }
+            w.bool(kv.is_sliding).usize(kv.sliding_window).usize(kv.nk).usize(kv.hd).usize(kv.kv_cap);
+            kv.ssd_plan(pos, &mut plan)?;
+        }
+        let bufs = crate::deepseek::ssd_snapshot(c, &plan)?;
+        Some((w.0, bufs))
     }
 
     /// Rebuild a fresh decoder's state at `pos` from `export_state` output.
     pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
-        let _ = (c, pos, meta, bufs);
-        false
+        use crate::kv_store::PayloadSource;
+        let Ok(gpu) = c.gpu() else { return false };
+        if pos == 0 || pos > self.limit {
+            return false;
+        }
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        if (r.u8(), r.u8(), r.bool(), r.usize())
+            != (Some(MUSE_SSD_TAG), Some(MUSE_SSD_VERSION), Some(self.kv_int8), Some(self.kv.len()))
+        {
+            return false;
+        }
+        let per_layer = if self.kv_int8 { 4usize } else { 2usize };
+        if self.kv.len().checked_mul(per_layer) != Some(bufs.len()) {
+            return false;
+        }
+        let bound = crate::deepseek::ssd_cap_bound(self.limit);
+        let mut caps = Vec::with_capacity(self.kv.len());
+        let mut bi = 0usize;
+        for kv in &self.kv {
+            let (Some(sliding), Some(win), Some(nk), Some(hd), Some(cap)) = (r.bool(), r.usize(), r.usize(), r.usize(), r.usize()) else {
+                return false;
+            };
+            if sliding != kv.is_sliding || win != kv.sliding_window || nk != kv.nk || hd != kv.hd {
+                return false;
+            }
+            let ok = if sliding {
+                cap == kv.kv_cap
+            } else {
+                cap >= pos && cap <= kv.kv_cap.max(bound) && cap.is_power_of_two()
+            };
+            if !ok {
+                return false;
+            }
+            // Validate staged buffer byte sizes before allocating or growing any GPU buffer.
+            let Some((kv_bytes, s_bytes)) = kv.ssd_expected_lens(pos) else { return false };
+            if PayloadSource::bytes(bufs, bi).len() != kv_bytes
+                || PayloadSource::bytes(bufs, bi + 1).len() != kv_bytes
+            {
+                return false;
+            }
+            bi += 2;
+            if self.kv_int8 {
+                if PayloadSource::bytes(bufs, bi).len() != s_bytes
+                    || PayloadSource::bytes(bufs, bi + 1).len() != s_bytes
+                {
+                    return false;
+                }
+                bi += 2;
+            }
+            caps.push(cap);
+        }
+        if !r.is_empty() || bi != bufs.len() {
+            return false;
+        }
+        for (kv, &cap) in self.kv.iter_mut().zip(&caps) {
+            if !kv.is_sliding && kv.kv_cap < cap {
+                if kv.ensure_cap(gpu, cap, 0).is_err() || kv.kv_cap < cap {
+                    return false;
+                }
+                self.tree_kv_dirty = true;
+            }
+        }
+        let mut plan = Vec::with_capacity(bufs.len());
+        for kv in &self.kv {
+            if kv.ssd_plan(pos, &mut plan).is_none() {
+                return false;
+            }
+        }
+        if !crate::deepseek::ssd_restore(c, bufs, &plan) {
+            return false;
+        }
+        self.pending_tree_accept = None;
+        true
     }
 }

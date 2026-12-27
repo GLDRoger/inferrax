@@ -7279,17 +7279,257 @@ pub mod oracle {
 // Persistent SSD prefix cache (`IRXKV001`) state export / import.
 // ---------------------------------------------------------------------------
 
+/// Engine tags / layout version of the DeepSeek `IRXKV001` metadata.
+const DS_SSD_V41: u8 = 1;
+const DS_SSD_V3: u8 = 2;
+const DS_SSD_VERSION: u8 = 1;
+
+fn ssd_kv_tag(mode: KvCacheMode) -> u8 {
+    match mode {
+        KvCacheMode::Fp32 => 0,
+        KvCacheMode::Fp16 => 1,
+        KvCacheMode::Int8 => 2,
+    }
+}
+
+/// Capture `plan[i] = (gpu buffer, leading bytes)` (`0` = whole buffer) into
+/// CPU-visible Shared copies with one synchronous blit (SSD prefix cache).
+pub(crate) fn ssd_snapshot(c: &Checkpoint, plan: &[(*mut c_void, usize)]) -> Option<crate::linear::SharedBuffers> {
+    if plan.is_empty() {
+        return Some(crate::linear::SharedBuffers::empty());
+    }
+    let (ptrs, lens): (Vec<*mut c_void>, Vec<usize>) = plan.iter().copied().unzip();
+    c.gpu().ok()?.snapshot_shared(&ptrs, &lens)
+}
+
+/// Strictly validate staged buffers against the importer's plan (same order as
+/// [`ssd_snapshot`]: whole sections must match the destination length exactly,
+/// trimmed sections must hold exactly the planned leading bytes) and blit them.
+pub(crate) fn ssd_restore(c: &Checkpoint, bufs: &crate::linear::SharedBuffers, plan: &[(*mut c_void, usize)]) -> bool {
+    use crate::kv_store::PayloadSource;
+    if bufs.len() != plan.len() {
+        return false;
+    }
+    for (i, &(dst, want)) in plan.iter().enumerate() {
+        if dst.is_null() {
+            return false;
+        }
+        let have = PayloadSource::bytes(bufs, i).len();
+        let cap = crate::linear::Linear::buffer_len(dst);
+        let ok = if want == 0 { have == cap } else { have == want && want <= cap };
+        if !ok {
+            return false;
+        }
+    }
+    let Ok(gpu) = c.gpu() else { return false };
+    let dsts: Vec<*mut c_void> = plan.iter().map(|p| p.0).collect();
+    gpu.restore_shared(bufs, &dsts)
+}
+
+/// Upper bound for a persisted growable KV capacity: twice the context limit,
+/// rounded to a power of two (rejects malicious metadata before allocating).
+pub(crate) fn ssd_cap_bound(limit: usize) -> usize {
+    limit.max(1).saturating_mul(2).checked_next_power_of_two().unwrap_or(usize::MAX)
+}
+
+impl GpuDeepSeekV41 {
+    /// Complete V4.1 state: every `all_kv_bufs()` buffer (window rings, compressor
+    /// state, MTP rings, compressed KV + indexer K; whole buffers) plus Engram
+    /// history and MTP `committed_pos`/`active`.
+    fn export_state(&self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
+        self.flush_pending_mtp_sync(c).ok()?;
+        if pos == 0 || pos > self.max_seq {
+            return None;
+        }
+        let ptrs = self.all_kv_bufs();
+        let mut w = crate::kv_store::MetaWriter::default();
+        w.u8(DS_SSD_V41).u8(DS_SSD_VERSION).u8(ssd_kv_tag(c.kv_cache())).usize(self.max_seq).usize(self.layers.len());
+        w.usize(self.mtp.as_ref().map_or(0, |m| m.layers.len())).usize(ptrs.len());
+        for &p in &ptrs {
+            w.usize(crate::linear::Linear::buffer_len(p));
+        }
+        match &self.engram {
+            Some(e) => {
+                w.bool(true).usize(e.history.len());
+                for &h in &e.history {
+                    w.u64(h as u64);
+                }
+            }
+            None => {
+                w.bool(false);
+            }
+        }
+        match &self.mtp {
+            Some(m) => {
+                w.bool(true).bool(m.active).usize(m.committed_pos);
+            }
+            None => {
+                w.bool(false);
+            }
+        }
+        let plan: Vec<(*mut c_void, usize)> = ptrs.iter().map(|&p| (p, 0)).collect();
+        let bufs = ssd_snapshot(c, &plan)?;
+        Some((w.0, bufs))
+    }
+
+    fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
+        if pos == 0 || pos > self.max_seq {
+            return false;
+        }
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        let dsts = self.all_kv_bufs();
+        if bufs.len() != dsts.len() {
+            return false;
+        }
+        let n_mtp = self.mtp.as_ref().map_or(0, |m| m.layers.len());
+        let header = (r.u8(), r.u8(), r.u8(), r.usize(), r.usize(), r.usize(), r.usize());
+        if header
+            != (
+                Some(DS_SSD_V41),
+                Some(DS_SSD_VERSION),
+                Some(ssd_kv_tag(c.kv_cache())),
+                Some(self.max_seq),
+                Some(self.layers.len()),
+                Some(n_mtp),
+                Some(dsts.len()),
+            )
+        {
+            return false;
+        }
+        for &d in &dsts {
+            if r.usize() != Some(crate::linear::Linear::buffer_len(d)) {
+                return false;
+            }
+        }
+        let history = match (r.bool(), &self.engram) {
+            (Some(true), Some(e)) => {
+                let Some(n) = r.usize() else { return false };
+                if n > e.max_ngram_size.saturating_sub(1) || n > pos {
+                    return false;
+                }
+                let mut h = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let Some(v) = r.u64() else { return false };
+                    h.push(v as i64);
+                }
+                Some(h)
+            }
+            (Some(false), None) => None,
+            _ => return false,
+        };
+        let mtp_state = match (r.bool(), &self.mtp) {
+            (Some(true), Some(m)) => {
+                let (Some(active), Some(committed)) = (r.bool(), r.usize()) else { return false };
+                // Reject importing an unseeded (non-MTP) snapshot into an MTP-enabled decoder.
+                if committed > pos || (m.active && !active) {
+                    return false;
+                }
+                Some((active, committed))
+            }
+            (Some(false), None) => None,
+            _ => return false,
+        };
+        if !r.is_empty() {
+            return false;
+        }
+        let plan: Vec<(*mut c_void, usize)> = dsts.iter().map(|&p| (p, 0)).collect();
+        if !ssd_restore(c, bufs, &plan) {
+            return false;
+        }
+        self.pending_mtp_sync.set(None);
+        if let (Some(e), Some(h)) = (&mut self.engram, history) {
+            e.restore(&EngramSnap { history: h });
+        }
+        if let (Some(m), Some((active, committed))) = (&mut self.mtp, mtp_state) {
+            m.active = active;
+            m.committed_pos = committed;
+        }
+        true
+    }
+}
+
+impl GpuDeepSeekV3 {
+    /// Per-token row bytes of the pos-major MLA caches: (`ckv`, `ckv_scales`, `kpe`).
+    fn ssd_rows(&self, c: &Checkpoint) -> (usize, usize, usize) {
+        let mode = c.kv_cache();
+        let kpe_eb = if mode == KvCacheMode::Fp32 { 4 } else { 2 };
+        (self.cfg.kv_rank * kv_elem_bytes(mode), 4, self.cfg.qk_rope * kpe_eb)
+    }
+
+    /// `[layer] ckv R(pos), ckv_scales? R(pos), kpe R(pos)` (layout `[max_seq, row]`,
+    /// see `new`), i.e. exactly the `all_kv_bufs()` order trimmed to `pos` rows.
+    fn ssd_plan(&self, c: &Checkpoint, pos: usize) -> Option<Vec<(*mut c_void, usize)>> {
+        let (ckv_row, sc_row, kpe_row) = self.ssd_rows(c);
+        let mut plan = Vec::with_capacity(self.layers.len() * 3);
+        for l in &self.layers {
+            plan.push((l.ckv_cache_buf.as_ptr(), pos.checked_mul(ckv_row)?));
+            if let Some(ref b) = l.ckv_scales_buf {
+                plan.push((b.as_ptr(), pos.checked_mul(sc_row)?));
+            }
+            plan.push((l.kpe_cache_buf.as_ptr(), pos.checked_mul(kpe_row)?));
+        }
+        Some(plan)
+    }
+
+    fn export_state(&self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
+        if pos == 0 || pos > self.max_seq {
+            return None;
+        }
+        let plan = self.ssd_plan(c, pos)?;
+        let mut w = crate::kv_store::MetaWriter::default();
+        w.u8(DS_SSD_V3).u8(DS_SSD_VERSION).u8(ssd_kv_tag(c.kv_cache())).usize(self.max_seq).usize(self.layers.len());
+        w.usize(self.cfg.kv_rank).usize(self.cfg.qk_rope).usize(plan.len()).usize(pos);
+        let bufs = ssd_snapshot(c, &plan)?;
+        Some((w.0, bufs))
+    }
+
+    fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
+        if pos == 0 || pos > self.max_seq {
+            return false;
+        }
+        let Some(plan) = self.ssd_plan(c, pos) else { return false };
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        let got = (r.u8(), r.u8(), r.u8(), r.usize(), r.usize(), r.usize(), r.usize(), r.usize(), r.usize());
+        let want = (
+            Some(DS_SSD_V3),
+            Some(DS_SSD_VERSION),
+            Some(ssd_kv_tag(c.kv_cache())),
+            Some(self.max_seq),
+            Some(self.layers.len()),
+            Some(self.cfg.kv_rank),
+            Some(self.cfg.qk_rope),
+            Some(plan.len()),
+            Some(pos),
+        );
+        if got != want || !r.is_empty() {
+            return false;
+        }
+        ssd_restore(c, bufs, &plan)
+    }
+}
+
 impl DeepSeek {
-    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`)
-    /// as CPU metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
+    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`;
+    /// V3 MLA caches trimmed to the first `pos` rows) as CPU metadata plus
+    /// CPU-visible buffer copies. `None` if unsupported/unclean.
     pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
-        let _ = (c, pos);
-        None
+        if pos > self.limit {
+            return None;
+        }
+        match &self.engine {
+            DeepSeekEngine::V41(g) => g.export_state(c, pos),
+            DeepSeekEngine::V3(g) => g.export_state(c, pos),
+        }
     }
 
     /// Rebuild a fresh decoder's state at `pos` from `export_state` output.
     pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
-        let _ = (c, pos, meta, bufs);
-        false
+        if pos > self.limit {
+            return false;
+        }
+        match &mut self.engine {
+            DeepSeekEngine::V41(g) => g.import_state(c, pos, meta, bufs),
+            DeepSeekEngine::V3(g) => g.import_state(c, pos, meta, bufs),
+        }
     }
 }

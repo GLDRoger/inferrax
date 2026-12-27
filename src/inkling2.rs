@@ -3512,17 +3512,217 @@ impl Inkling2 {
 // Persistent SSD prefix cache (`IRXKV001`) state export / import.
 // ---------------------------------------------------------------------------
 
+const INKLING2_SSD_TAG: u8 = 1;
+const INKLING2_SSD_VERSION: u8 = 1;
+
+impl VisitCache {
+    /// Expected byte lengths `(kv_bytes, scale_bytes)` for a snapshot at `pos`.
+    fn ssd_expected_lens(&self, pos: usize) -> Option<(usize, usize)> {
+        let rows = if self.is_sliding { self.kv_cap } else { pos };
+        let eb = if self.kv_int8 { 1usize } else { 2usize };
+        let kv_bytes = rows.checked_mul(self.nk)?.checked_mul(self.hd)?.checked_mul(eb)?;
+        let s_bytes = rows.checked_mul(self.nk)?.checked_mul(2)?;
+        Some((kv_bytes, s_bytes))
+    }
+
+    /// SSD plan in `raw_ptrs` order: sliding rings whole (`0`), global visits
+    /// (`[kv_cap, nk, hd]` pos-major, see `ensure_cap`) trimmed to `pos` rows,
+    /// short-conv states whole.
+    fn ssd_plan(&self, pos: usize, out: &mut Vec<(*mut c_void, usize)>) -> Option<()> {
+        let (kv_bytes, s_bytes) = if self.is_sliding {
+            (0usize, 0usize)
+        } else {
+            self.ssd_expected_lens(pos)?
+        };
+        out.push((self.k_cache.raw(), kv_bytes));
+        out.push((self.v_cache.raw(), kv_bytes));
+        if let (Some(ks), Some(vs)) = (&self.k_scales, &self.v_scales) {
+            out.push((ks.raw(), s_bytes));
+            out.push((vs.raw(), s_bytes));
+        }
+        for c in &self.convs {
+            out.push((c.raw(), 0));
+        }
+        Some(())
+    }
+}
+
 impl Inkling2 {
-    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`)
-    /// as CPU metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
+    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`:
+    /// every visit's K/V[/scales] + conv states, DSpark draft KV + `f_rnn`; global
+    /// KV trimmed to the valid rows) as CPU metadata plus CPU-visible buffer copies.
+    /// `None` if unsupported/unclean.
     pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
-        let _ = (c, pos);
-        None
+        let gpu = c.gpu().ok()?;
+        self.flush_pending_mtp(gpu).ok()?;
+        if pos == 0 || pos > self.limit {
+            return None;
+        }
+        let mut w = crate::kv_store::MetaWriter::default();
+        w.u8(INKLING2_SSD_TAG).u8(INKLING2_SSD_VERSION).bool(self.kv_int8).usize(self.visits.len());
+        let mut plan = Vec::with_capacity(self.visits.len() * 8 + 16);
+        for vc in &self.visits {
+            if !vc.is_sliding && pos > vc.kv_cap {
+                return None;
+            }
+            w.bool(vc.is_sliding).usize(vc.nk).usize(vc.hd).usize(vc.kv_cap);
+            vc.ssd_plan(pos, &mut plan)?;
+        }
+        match &self.dspark {
+            Some(ds) => {
+                let caps = ds.kv_caps();
+                let geo = ds.kv_geometry();
+                if ds.ctx_pos > pos || geo.iter().zip(&caps).any(|(g, &cap)| !g.0 && ds.ctx_pos > cap) {
+                    return None;
+                }
+                w.bool(true).usize(ds.ctx_pos).usize(caps.len());
+                for (&(local, nk, hd), &cap) in geo.iter().zip(&caps) {
+                    w.bool(local).usize(nk).usize(hd).usize(cap);
+                }
+                ds.ssd_plan(ds.ctx_pos, &mut plan)?;
+            }
+            None => {
+                w.bool(false);
+            }
+        }
+        let bufs = crate::deepseek::ssd_snapshot(c, &plan)?;
+        Some((w.0, bufs))
     }
 
     /// Rebuild a fresh decoder's state at `pos` from `export_state` output.
     pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
-        let _ = (c, pos, meta, bufs);
-        false
+        use crate::kv_store::PayloadSource;
+        let Ok(gpu) = c.gpu() else { return false };
+        if pos == 0 || pos > self.limit {
+            return false;
+        }
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        if (r.u8(), r.u8(), r.bool(), r.usize())
+            != (Some(INKLING2_SSD_TAG), Some(INKLING2_SSD_VERSION), Some(self.kv_int8), Some(self.visits.len()))
+        {
+            return false;
+        }
+        let kv_per_layer = if self.kv_int8 { 4usize } else { 2usize };
+        let visit_bufs = match self.visits.len().checked_mul(kv_per_layer + 4) {
+            Some(n) if n <= bufs.len() => n,
+            _ => return false,
+        };
+        let bound = crate::deepseek::ssd_cap_bound(self.limit);
+        let mut caps = Vec::with_capacity(self.visits.len());
+        let mut bi = 0usize;
+        for vc in &self.visits {
+            let (Some(sliding), Some(nk), Some(hd), Some(cap)) = (r.bool(), r.usize(), r.usize(), r.usize()) else {
+                return false;
+            };
+            if sliding != vc.is_sliding || nk != vc.nk || hd != vc.hd {
+                return false;
+            }
+            let ok = if sliding {
+                cap == vc.kv_cap
+            } else {
+                cap >= pos && cap <= vc.kv_cap.max(bound) && cap.is_power_of_two()
+            };
+            if !ok {
+                return false;
+            }
+            let Some((kv_bytes, s_bytes)) = vc.ssd_expected_lens(pos) else { return false };
+            if PayloadSource::bytes(bufs, bi).len() != kv_bytes
+                || PayloadSource::bytes(bufs, bi + 1).len() != kv_bytes
+            {
+                return false;
+            }
+            bi += 2;
+            if self.kv_int8 {
+                if PayloadSource::bytes(bufs, bi).len() != s_bytes
+                    || PayloadSource::bytes(bufs, bi + 1).len() != s_bytes
+                {
+                    return false;
+                }
+                bi += 2;
+            }
+            for conv in &vc.convs {
+                if PayloadSource::bytes(bufs, bi).len() != crate::linear::Linear::buffer_len(conv.raw()) {
+                    return false;
+                }
+                bi += 1;
+            }
+            caps.push(cap);
+        }
+        debug_assert_eq!(bi, visit_bufs);
+        let ds_bound = crate::deepseek::ssd_cap_bound(self.limit.saturating_add(64)).max(256);
+        let dspark = match r.bool() {
+            Some(true) => {
+                if !self.has_mtp {
+                    return false;
+                }
+                let (Some(ctx_pos), Some(n)) = (r.usize(), r.usize()) else { return false };
+                let Some(ds_bufs) = n.checked_mul(kv_per_layer).and_then(|v| v.checked_add(1)) else {
+                    return false;
+                };
+                if ctx_pos > pos || visit_bufs.checked_add(ds_bufs) != Some(bufs.len()) {
+                    return false;
+                }
+                let mut layers = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (Some(local), Some(nk), Some(hd), Some(cap)) = (r.bool(), r.usize(), r.usize(), r.usize()) else {
+                        return false;
+                    };
+                    if !local && (cap < ctx_pos || cap > ds_bound || !cap.is_power_of_two()) {
+                        return false;
+                    }
+                    layers.push(((local, nk, hd), cap));
+                }
+                Some((ctx_pos, layers))
+            }
+            Some(false) => {
+                if visit_bufs != bufs.len() {
+                    return false;
+                }
+                None
+            }
+            None => return false,
+        };
+        if !r.is_empty() || (dspark.is_none() && self.dspark.is_some()) {
+            return false;
+        }
+        for (vc, &cap) in self.visits.iter_mut().zip(&caps) {
+            if !vc.is_sliding && vc.kv_cap < cap {
+                if vc.ensure_cap(gpu, cap, 0).is_err() || vc.kv_cap < cap {
+                    return false;
+                }
+                self.tree_kv_dirty = true;
+            }
+        }
+        if let Some((_, layers)) = &dspark {
+            if self.dspark.is_none() && self.enable_mtp(c).is_err() {
+                return false;
+            }
+            let Some(ds) = &mut self.dspark else { return false };
+            let geo: Vec<(bool, usize, usize)> = layers.iter().map(|l| l.0).collect();
+            let ds_caps: Vec<usize> = layers.iter().map(|l| l.1).collect();
+            if ds.kv_geometry() != geo || !ds.ensure_caps_for_restore(gpu, &ds_caps) {
+                return false;
+            }
+        }
+        let mut plan = Vec::with_capacity(bufs.len());
+        for vc in &self.visits {
+            if vc.ssd_plan(pos, &mut plan).is_none() {
+                return false;
+            }
+        }
+        if let (Some(ds), Some((ctx_pos, _))) = (&self.dspark, &dspark) {
+            if ds.ssd_plan(*ctx_pos, &mut plan).is_none() {
+                return false;
+            }
+        }
+        if !crate::deepseek::ssd_restore(c, bufs, &plan) {
+            return false;
+        }
+        if let (Some(ds), Some((ctx_pos, _))) = (&mut self.dspark, &dspark) {
+            ds.ctx_pos = *ctx_pos;
+        }
+        self.pending_mtp_commit = None;
+        self.pending_tree_accept = None;
+        true
     }
 }

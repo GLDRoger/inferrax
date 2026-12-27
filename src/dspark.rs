@@ -1357,6 +1357,31 @@ impl DsparkSession {
         }
         out.push(self.f_rnn.raw());
     }
+
+    /// Per draft layer `(is_local, nk, head_dim)` geometry (SSD metadata validation).
+    pub(crate) fn kv_geometry(&self) -> Vec<(bool, usize, usize)> {
+        self.kvs.iter().map(|kv| (kv.is_local, kv.nk, kv.hd)).collect()
+    }
+
+    /// SSD plan in `raw_ptrs` order: local rings whole (`0`); global layers
+    /// (`[kv_cap, nk, hd]` pos-major, see `DraftLayerKv::ensure_cap`) trimmed to
+    /// the first `ctx_pos` rows (whole if `ctx_pos == 0`); `f_rnn` whole.
+    pub(crate) fn ssd_plan(&self, ctx_pos: usize, out: &mut Vec<(*mut c_void, usize)>) -> Option<()> {
+        for kv in &self.kvs {
+            let rows = if kv.is_local { 0 } else { ctx_pos };
+            let elem = if kv.kv_int8 { 1 } else { 2 };
+            let kv_bytes = rows.checked_mul(kv.nk)?.checked_mul(kv.hd)?.checked_mul(elem)?;
+            let s_bytes = rows.checked_mul(kv.nk)?.checked_mul(2)?;
+            out.push((kv.k_cache.raw(), kv_bytes));
+            out.push((kv.v_cache.raw(), kv_bytes));
+            if let (Some(ks), Some(vs)) = (&kv.k_scales, &kv.v_scales) {
+                out.push((ks.raw(), s_bytes));
+                out.push((vs.raw(), s_bytes));
+            }
+        }
+        out.push((self.f_rnn.raw(), 0));
+        Some(())
+    }
 }
 
 #[cfg(test)]
