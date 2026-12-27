@@ -517,6 +517,17 @@ impl Checkpoint {
             let len = src.metadata().map_or(0, |md| md.len());
             field("shard", name.as_bytes());
             field("shard_len", &len.to_le_bytes());
+            if self.is_rax {
+                if let Some(mmap) = self.shards.get(i) {
+                    // Fixed 128-byte RAX header embeds header_sha256 and payload_sha256.
+                    field("rax_hdr", &mmap[..mmap.len().min(128)]);
+                }
+            }
+        }
+        field("n_entries", &(self.entries.len() as u64).to_le_bytes());
+        for (name, e) in self.entry_names.iter().zip(&self.entries) {
+            field("t", name.as_bytes());
+            field("td", format!("{:?}:{:?}:{}:{}..{}", e.dtype, e.shape, e.shard, e.range.start, e.range.end).as_bytes());
         }
         if let Some(q) = &self.rax_default_quant {
             field("rax_quant", q.as_bytes());

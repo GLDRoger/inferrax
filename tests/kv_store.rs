@@ -381,3 +381,16 @@ fn kv_store_concurrent_read_write_evict_stress() {
     assert_eq!(s2.stats().corrupt, 0);
     assert!(s2.stats().entries >= 1);
 }
+
+#[test]
+fn kv_store_lookup_waits_for_matching_inflight_write_and_never_misses() {
+    let d = TempDir::new("inflight");
+    let s = open(&d.0, 1 << 30, fp("a"));
+    let toks: Vec<u32> = (0..500).collect();
+    let p = payload(99, &[512 << 10]);
+    assert!(s.submit(toks[..400].to_vec(), Vec::new(), 9, b"m".to_vec(), Box::new(p.clone()), false));
+    // Immediately look up without calling flush(): must hit the in-flight prefix!
+    let (n, bufs, _) = load(&s, &toks, &[]).expect("lookup must wait for matching in-flight write");
+    assert_eq!(n, 400);
+    assert_eq!(bufs, p);
+}

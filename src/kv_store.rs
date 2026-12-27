@@ -666,6 +666,7 @@ struct Job {
 struct Queue {
     jobs: VecDeque<Job>,
     bytes: u64,
+    active: Option<(Vec<u32>, Vec<ImageSpanKey>)>,
     busy: bool,
     shutdown: bool,
 }
@@ -809,7 +810,7 @@ impl KvStore {
             label: cfg.label,
             fingerprint,
             index: Mutex::new(index),
-            queue: Mutex::new(Queue { jobs: VecDeque::new(), bytes: 0, busy: false, shutdown: false }),
+            queue: Mutex::new(Queue { jobs: VecDeque::new(), bytes: 0, active: None, busy: false, shutdown: false }),
             queue_cv: Condvar::new(),
             idle_cv: Condvar::new(),
             counters,
@@ -860,12 +861,44 @@ impl KvStore {
     }
 
     /// Like [`lookup`](Self::lookup) but only entries of at most `max_len` tokens.
+    /// If a queued or currently-writing snapshot matches a strictly longer prefix
+    /// than what is already indexed, waits briefly for that write to land so
+    /// back-to-back requests never miss an in-flight SSD snapshot.
     pub fn lookup_bounded(&self, tokens: &[u32], image_keys: &[ImageSpanKey], max_len: usize) -> Option<DiskHit> {
+        let cap_len = max_len.min(tokens.len().saturating_sub(1));
+        if cap_len == 0 {
+            return None;
+        }
+        let best_indexed = {
+            let idx = lock(&self.shared.index);
+            idx.entries
+                .iter()
+                .filter(|e| e.tokens.len() <= cap_len)
+                .filter(|e| tokens[..e.tokens.len()] == e.tokens[..])
+                .filter(|e| multimodal_lcp(tokens, image_keys, &e.tokens, &e.image_keys) == e.tokens.len())
+                .map(|e| e.tokens.len())
+                .max()
+                .unwrap_or(0)
+        };
+        let matches_pending = |t: &[u32], k: &[ImageSpanKey]| -> bool {
+            t.len() > best_indexed
+                && t.len() <= cap_len
+                && tokens[..t.len()] == *t
+                && multimodal_lcp(tokens, image_keys, t, k) == t.len()
+        };
+        {
+            let mut q = lock(&self.shared.queue);
+            while q.active.as_ref().is_some_and(|(t, k)| matches_pending(t, k))
+                || q.jobs.iter().any(|j| matches_pending(&j.tokens, &j.image_keys))
+            {
+                q = self.shared.idle_cv.wait(q).unwrap_or_else(|p| p.into_inner());
+            }
+        }
         let idx = lock(&self.shared.index);
         let best = idx
             .entries
             .iter()
-            .filter(|e| e.tokens.len() <= max_len && e.tokens.len() < tokens.len())
+            .filter(|e| e.tokens.len() <= cap_len)
             .filter(|e| tokens[..e.tokens.len()] == e.tokens[..])
             .filter(|e| multimodal_lcp(tokens, image_keys, &e.tokens, &e.image_keys) == e.tokens.len())
             .max_by_key(|e| (e.tokens.len(), e.last_used))?;
@@ -886,7 +919,9 @@ impl KvStore {
                 return true;
             }
         }
-        lock(&self.shared.queue).jobs.iter().any(|j| j.tokens == tokens && j.image_keys == image_keys)
+        let q = lock(&self.shared.queue);
+        q.active.as_ref().is_some_and(|(t, k)| t == tokens && k == image_keys)
+            || q.jobs.iter().any(|j| j.tokens == tokens && j.image_keys == image_keys)
     }
 
     /// Count a lookup that found nothing usable.
@@ -1133,6 +1168,7 @@ impl Shared {
                 loop {
                     if let Some(job) = q.jobs.pop_front() {
                         q.bytes -= job.bytes;
+                        q.active = Some((job.tokens.clone(), job.image_keys.clone()));
                         q.busy = true;
                         break Some(job);
                     }
@@ -1149,7 +1185,11 @@ impl Shared {
             if let Err(e) = self.write_job(job) {
                 eprintln!("warning: prefix-cache write failed: {e}");
             }
-            lock(&self.queue).busy = false;
+            {
+                let mut q = lock(&self.queue);
+                q.active = None;
+                q.busy = false;
+            }
             self.idle_cv.notify_all();
         }
     }
