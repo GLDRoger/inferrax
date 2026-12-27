@@ -859,3 +859,151 @@ impl Qwen4Mtp {
         Ok(drafts)
     }
 }
+
+/// Validated persistent-SSD import plan for the MTP drafter (CPU fields + per-layer states).
+pub(crate) struct Qwen4MtpImport {
+    active: bool,
+    committed_pos: usize,
+    rope_delta: i32,
+    mrope_axis_bits: [u64; 2],
+    last_target_hc: Option<Vec<f32>>,
+    last_target_mrope: Option<[u32; 3]>,
+    pending_tokens: Vec<u32>,
+    pending_hcs: Vec<Vec<f32>>,
+    pending_mrope: Vec<Option<[u32; 3]>>,
+    states: Vec<crate::linear::attention::StateImport>,
+}
+
+fn put_mrope(w: &mut crate::kv_store::MetaWriter, m: Option<[u32; 3]>) {
+    match m {
+        Some([a, b, c]) => { w.u8(1).u32(a).u32(b).u32(c); }
+        None => { w.u8(0); }
+    }
+}
+
+fn get_mrope(r: &mut crate::kv_store::MetaReader<'_>) -> Option<Option<[u32; 3]>> {
+    match r.u8()? {
+        0 => Some(None),
+        1 => Some(Some([r.u32()?, r.u32()?, r.u32()?])),
+        _ => None,
+    }
+}
+
+fn get_hc(r: &mut crate::kv_store::MetaReader<'_>, ch: usize) -> Option<Vec<f32>> {
+    let hc = r.f32s()?;
+    (hc.len() == ch && hc.iter().all(|v| v.is_finite())).then_some(hc)
+}
+
+impl Qwen4Mtp {
+    /// Persistent SSD export: every `Qwen4MtpSnap` CPU field plus each (resident) MTP layer's
+    /// complete GPU state at `committed_pos` (same buffer set as [`Self::clone_live`]).
+    pub(crate) fn export_ssd(
+        &mut self,
+        w: &mut crate::kv_store::MetaWriter,
+        ptrs: &mut Vec<*mut std::ffi::c_void>,
+        lens: &mut Vec<usize>,
+    ) -> Option<()> {
+        w.usize(self.limit).bool(self.active).usize(self.committed_pos).i32(self.rope_delta);
+        w.u64(self.mrope_axis_bits[0]).u64(self.mrope_axis_bits[1]);
+        match &self.last_target_hc {
+            Some(hc) => { w.u8(1).f32s(hc); }
+            None => { w.u8(0); }
+        }
+        put_mrope(w, self.last_target_mrope);
+        w.u32s(&self.pending_tokens).usize(self.pending_hcs.len());
+        for hc in &self.pending_hcs { w.f32s(hc); }
+        w.usize(self.pending_mrope.len());
+        for &m in &self.pending_mrope { put_mrope(w, m); }
+        w.usize(self.layers.len());
+        let committed = self.committed_pos;
+        for l in &mut self.layers {
+            let st = l.block.resident_state()?;
+            if !st.is_clean_for_prefill(committed, 0) {
+                return None;
+            }
+            st.export_ssd(w, ptrs, lens)?;
+        }
+        Some(())
+    }
+
+    /// Strictly validate an [`Self::export_ssd`] record for a FRESH drafter of a target at `pos`,
+    /// appending expected staged buffer lengths to `want`.
+    pub(crate) fn parse_ssd(
+        &mut self,
+        r: &mut crate::kv_store::MetaReader<'_>,
+        pos: usize,
+        vocab: usize,
+        want: &mut Vec<usize>,
+    ) -> Option<Qwen4MtpImport> {
+        let ch = STREAMS * self.shared.width;
+        let (limit, active, committed_pos, rope_delta) = (r.usize()?, r.bool()?, r.usize()?, r.i32()?);
+        let mrope_axis_bits = [r.u64()?, r.u64()?];
+        if limit != self.limit || committed_pos > pos || self.committed_pos != 0 || (self.active && !active) {
+            return None;
+        }
+        let last_target_hc = match r.u8()? {
+            0 => None,
+            1 => Some(get_hc(r, ch)?),
+            _ => return None,
+        };
+        let last_target_mrope = get_mrope(r)?;
+        let pending_tokens = r.u32s()?;
+        if committed_pos.checked_add(pending_tokens.len())? > pos
+            || pending_tokens.iter().any(|&t| t as usize >= vocab)
+            || (!active && (committed_pos != 0 || last_target_hc.is_some() || !pending_tokens.is_empty()))
+        {
+            return None;
+        }
+        let n = r.usize()?;
+        if n != pending_tokens.len() {
+            return None;
+        }
+        let mut pending_hcs = Vec::with_capacity(n);
+        for _ in 0..n {
+            pending_hcs.push(get_hc(r, ch)?);
+        }
+        if r.usize()? != n {
+            return None;
+        }
+        let mut pending_mrope = Vec::with_capacity(n);
+        for _ in 0..n {
+            pending_mrope.push(get_mrope(r)?);
+        }
+        if r.usize()? != self.layers.len() {
+            return None;
+        }
+        let mut states = Vec::with_capacity(self.layers.len());
+        for l in &mut self.layers {
+            states.push(l.block.resident_state()?.parse_ssd(r, committed_pos, want)?);
+        }
+        Some(Qwen4MtpImport {
+            active, committed_pos, rope_delta, mrope_axis_bits, last_target_hc, last_target_mrope,
+            pending_tokens, pending_hcs, pending_mrope, states,
+        })
+    }
+
+    /// Allocate/adopt the planned MTP layer buffers (appending blit destinations) and apply CPU state.
+    pub(crate) fn apply_ssd(
+        &mut self,
+        gpu: &crate::linear::Linear,
+        plan: Qwen4MtpImport,
+        dsts: &mut Vec<*mut std::ffi::c_void>,
+    ) -> bool {
+        for (l, sp) in self.layers.iter_mut().zip(&plan.states) {
+            let Some(st) = l.block.resident_state() else { return false };
+            if !st.apply_ssd(gpu, sp, dsts) {
+                return false;
+            }
+        }
+        self.set_rope_delta(plan.rope_delta);
+        self.active = plan.active;
+        self.committed_pos = plan.committed_pos;
+        self.mrope_axis_bits = plan.mrope_axis_bits;
+        self.last_target_hc = plan.last_target_hc;
+        self.last_target_mrope = plan.last_target_mrope;
+        self.pending_tokens = plan.pending_tokens;
+        self.pending_hcs = plan.pending_hcs;
+        self.pending_mrope = plan.pending_mrope;
+        true
+    }
+}

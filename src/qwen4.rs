@@ -1901,17 +1901,173 @@ mod tests {
 // Persistent SSD prefix cache (`IRXKV001`) state export / import.
 // ---------------------------------------------------------------------------
 
+const QWEN4_SSD_V1: u8 = 1;
+
+/// Validated persistent-SSD import plan for one PLE block.
+struct PleImport {
+    previous: Vec<u32>,
+    history: std::collections::VecDeque<Vec<f32>>,
+    gpu_pos: u32,
+    ring: Option<usize>,
+}
+
 impl Qwen4 {
     /// Export the complete decoder state at `pos` (same buffer set as `clone_live`)
     /// as CPU metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
+    ///
+    /// Layout: per layer the resident attention state (`memory` — GQA KV trimmed to the
+    /// first `pos` token rows, whole Delta state — and whole QSA `raw_k`/`block_k`), then
+    /// the PLE n-gram/conv history, `gpu_pos` and whole ring; then the MTP drafter (CPU
+    /// fields + layer states at its `committed_pos`). Every buffer's total capacity is
+    /// stored so the importer reproduces identical growth behaviour.
     pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
-        let _ = (c, pos);
-        None
+        if pos == 0 || pos > self.limit || !self.can_verify() {
+            return None;
+        }
+        let gpu = c.gpu().ok()?;
+        let mut w = crate::kv_store::MetaWriter::default();
+        let mut ptrs = Vec::with_capacity(self.layers.len() * 2 + 4);
+        let mut lens = Vec::with_capacity(self.layers.len() * 2 + 4);
+        w.u8(QWEN4_SSD_V1).usize(self.limit).i32(self.rope_delta).usize(self.layers.len());
+        for l in &mut self.layers {
+            let st = l.block.resident_state()?;
+            if !st.is_clean_for_prefill(pos, 0) {
+                return None;
+            }
+            st.export_ssd(&mut w, &mut ptrs, &mut lens)?;
+            match &l.ple {
+                None => { w.u8(0); }
+                Some(p) => {
+                    w.u8(1);
+                    p.ngrams.put_state(&mut w);
+                    p.conv.put_state(&mut w)?;
+                    w.u32(p.gpu_pos);
+                    let ring = p.gpu_state.ring_ptr();
+                    if ring.is_null() {
+                        if p.gpu_pos > 0 {
+                            return None;
+                        }
+                        w.bool(false);
+                    } else {
+                        let total = crate::linear::Linear::buffer_len(ring);
+                        if total == 0 {
+                            return None;
+                        }
+                        w.bool(true).usize(total);
+                        ptrs.push(ring);
+                        lens.push(total);
+                    }
+                }
+            }
+        }
+        match &mut self.mtp {
+            None => { w.u8(0); }
+            Some(m) => {
+                w.u8(1);
+                m.export_ssd(&mut w, &mut ptrs, &mut lens)?;
+            }
+        }
+        let bufs = if ptrs.is_empty() {
+            crate::linear::SharedBuffers::empty()
+        } else {
+            gpu.snapshot_shared(&ptrs, &lens)?
+        };
+        Some((w.0, bufs))
     }
 
     /// Rebuild a fresh decoder's state at `pos` from `export_state` output.
     pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
-        let _ = (c, pos, meta, bufs);
-        false
+        use crate::kv_store::PayloadSource;
+        let Ok(gpu) = c.gpu() else { return false };
+        let Ok(vocab) = dim(c.text(), "vocab_size") else { return false };
+        let vocab = u32::try_from(vocab).unwrap_or(u32::MAX);
+        if pos == 0 || pos > self.limit || !self.can_verify() {
+            return false;
+        }
+        // Phase 1: parse and validate meta + staged buffer geometry without mutating `self` or allocating.
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        let (Some(QWEN4_SSD_V1), Some(limit), Some(rope_delta), Some(n)) = (r.u8(), r.usize(), r.i32(), r.usize()) else {
+            return false;
+        };
+        if limit != self.limit || n != self.layers.len() {
+            return false;
+        }
+        let ring_bytes = self.width * STREAMS * size_of::<f32>();
+        let mut plans = Vec::with_capacity(n);
+        let mut want = Vec::with_capacity(bufs.len());
+        for l in &mut self.layers {
+            let Some(st) = l.block.resident_state() else { return false };
+            let Some(sp) = st.parse_ssd(&mut r, pos, &mut want) else { return false };
+            let ple = match (r.u8(), &l.ple) {
+                (Some(0), None) => None,
+                (Some(1), Some(p)) => {
+                    if p.gpu_pos != 0 || !p.gpu_state.ring_ptr().is_null() {
+                        return false;
+                    }
+                    let Some(previous) = p.ngrams.parse_state(&mut r, vocab) else { return false };
+                    let Some(history) = p.conv.parse_state(&mut r) else { return false };
+                    let (Some(gpu_pos), Some(has_ring)) = (r.u32(), r.bool()) else { return false };
+                    if gpu_pos as usize > pos || (gpu_pos > 0 && !has_ring) {
+                        return false;
+                    }
+                    let ring = if has_ring {
+                        match r.usize() {
+                            Some(total) if Some(total) == p.meta.ring_cap.checked_mul(ring_bytes) => {
+                                want.push(total);
+                                Some(total)
+                            }
+                            _ => return false,
+                        }
+                    } else {
+                        None
+                    };
+                    Some(PleImport { previous, history, gpu_pos, ring })
+                }
+                _ => return false,
+            };
+            plans.push((sp, ple));
+        }
+        let mtp_plan = match (r.u8(), &mut self.mtp) {
+            (Some(0), None) => None,
+            (Some(1), Some(m)) => match m.parse_ssd(&mut r, pos, vocab as usize, &mut want) {
+                Some(p) => Some(p),
+                None => return false,
+            },
+            _ => return false,
+        };
+        if !r.is_empty() || bufs.len() != want.len() || (0..bufs.len()).any(|i| bufs.bytes(i).len() != want[i]) {
+            return false;
+        }
+        // Phase 2: allocate exact capacities from the decoder pool and hand them over
+        // exactly as `clone_live` does, then apply the CPU-side state.
+        let mut dsts = Vec::with_capacity(want.len());
+        for (l, (sp, ple)) in self.layers.iter_mut().zip(plans) {
+            let Some(st) = l.block.resident_state() else { return false };
+            if !st.apply_ssd(gpu, &sp, &mut dsts) {
+                return false;
+            }
+            if let (Some(p), Some(pi)) = (&mut l.ple, ple) {
+                p.ngrams.set_previous(pi.previous);
+                p.conv.set_history(pi.history);
+                p.gpu_pos = pi.gpu_pos;
+                if let Some(total) = pi.ring {
+                    let b = gpu.alloc_private(total);
+                    if b.is_null() {
+                        return false;
+                    }
+                    p.gpu_state.adopt_cloned_ring(gpu, b);
+                    dsts.push(b);
+                }
+            }
+        }
+        self.set_rope_delta(rope_delta);
+        if let (Some(m), Some(mp)) = (&mut self.mtp, mtp_plan) {
+            if !m.apply_ssd(gpu, mp, &mut dsts) {
+                return false;
+            }
+        }
+        // Phase 3: one synchronous blit of all staged sections into the adopted private buffers.
+        debug_assert_eq!(dsts.len(), bufs.len());
+        gpu.restore_shared(bufs, &dsts)
     }
 }
