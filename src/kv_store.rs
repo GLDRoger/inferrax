@@ -220,19 +220,9 @@ impl MetaWriter {
     pub(crate) fn i32(&mut self, v: i32) -> &mut Self { self.0.extend_from_slice(&v.to_le_bytes()); self }
     pub(crate) fn u64(&mut self, v: u64) -> &mut Self { self.0.extend_from_slice(&v.to_le_bytes()); self }
     pub(crate) fn usize(&mut self, v: usize) -> &mut Self { self.u64(v as u64) }
-    pub(crate) fn bytes(&mut self, v: &[u8]) -> &mut Self {
-        self.usize(v.len());
-        self.0.extend_from_slice(v);
-        self
-    }
     pub(crate) fn u32s(&mut self, v: &[u32]) -> &mut Self {
         self.usize(v.len());
         for &x in v { self.u32(x); }
-        self
-    }
-    pub(crate) fn usizes(&mut self, v: &[usize]) -> &mut Self {
-        self.usize(v.len());
-        for &x in v { self.usize(x); }
         self
     }
     pub(crate) fn f32s(&mut self, v: &[f32]) -> &mut Self {
@@ -268,17 +258,9 @@ impl<'a> MetaReader<'a> {
         let n = self.usize()?;
         (n.checked_mul(elem)? <= self.data.len()).then_some(n)
     }
-    pub(crate) fn bytes(&mut self) -> Option<Vec<u8>> {
-        let n = self.len(1)?;
-        self.take(n).map(<[u8]>::to_vec)
-    }
     pub(crate) fn u32s(&mut self) -> Option<Vec<u32>> {
         let n = self.len(4)?;
         (0..n).map(|_| self.u32()).collect()
-    }
-    pub(crate) fn usizes(&mut self) -> Option<Vec<usize>> {
-        let n = self.len(8)?;
-        (0..n).map(|_| self.usize()).collect()
     }
     pub(crate) fn f32s(&mut self) -> Option<Vec<f32>> {
         let n = self.len(4)?;
@@ -1421,16 +1403,16 @@ mod tests {
     #[test]
     fn meta_reader_rejects_truncated_and_huge_lengths() {
         let mut w = MetaWriter::default();
-        w.u32(7).usizes(&[1, 2, 3]).bytes(b"abc");
+        w.u32(7).u32s(&[1, 2, 3]).f32s(&[1.5, -2.25]);
         let mut r = MetaReader::new(&w.0);
         assert_eq!(r.u32(), Some(7));
-        assert_eq!(r.usizes(), Some(vec![1, 2, 3]));
-        assert_eq!(r.bytes(), Some(b"abc".to_vec()));
+        assert_eq!(r.u32s(), Some(vec![1, 2, 3]));
+        assert_eq!(r.f32s(), Some(vec![1.5, -2.25]));
         assert!(r.is_empty());
         let mut evil = MetaWriter::default();
         evil.u64(u64::MAX);
-        assert!(MetaReader::new(&evil.0).bytes().is_none());
         assert!(MetaReader::new(&evil.0).u32s().is_none());
-        assert!(MetaReader::new(&w.0[..9]).usizes().is_none());
+        assert!(MetaReader::new(&evil.0).f32s().is_none());
+        assert!(MetaReader::new(&w.0[..14]).u32s().is_none());
     }
 }
