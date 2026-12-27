@@ -2524,6 +2524,8 @@ fn deepseek_v41_ssd_prefix_persist_restore_bit_exact() {
         let mut b = c.decoder_with_max_model_len(Some(64)).expect("decoder b3");
         assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "max_seq mismatch must be rejected");
         assert!(b.position().is_none(), "failed import must invalidate the decoder");
+        // Re-persist because a rejected import discards the incompatible file from `store`.
+        a.persist_prefix(&store, &prompt[..9], &[]).expect("re-persist a3");
         let mut b_mtp = c.decoder_with_max_model_len(Some(128)).expect("decoder b_mtp");
         b_mtp.enable_mtp().expect("enable mtp b_mtp");
         assert!(
