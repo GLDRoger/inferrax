@@ -3350,17 +3350,243 @@ mod tests {
 // Persistent SSD prefix cache (`IRXKV001`) state export / import.
 // ---------------------------------------------------------------------------
 
+const M5_SSD_V1: u8 = 1;
+
+/// Persistent-SSD section record: `(total capacity, staged copy length)` of one GPU buffer.
+type M5Section = Option<(usize, usize)>;
+
+fn m5_put_section(
+    w: &mut crate::kv_store::MetaWriter,
+    buf: *mut c_void,
+    copy: Option<usize>,
+    ptrs: &mut Vec<*mut c_void>,
+    lens: &mut Vec<usize>,
+) -> Option<()> {
+    if buf.is_null() {
+        w.bool(false);
+        return Some(());
+    }
+    let total = crate::linear::Linear::buffer_len(buf);
+    let copy = copy.unwrap_or(total);
+    if total == 0 || copy == 0 || copy > total {
+        return None;
+    }
+    w.bool(true).usize(total).usize(copy);
+    ptrs.push(buf);
+    lens.push(copy);
+    Some(())
+}
+
+fn m5_get_section(r: &mut crate::kv_store::MetaReader<'_>) -> Option<M5Section> {
+    if !r.bool()? {
+        return Some(None);
+    }
+    Some(Some((r.usize()?, r.usize()?)))
+}
+
+/// Validate a growable pos-major section (`rows` valid rows of `row` bytes; doubling growth
+/// from a 64 KiB minimum never exceeds 4x the context bound).
+fn m5_check_rows(sec: M5Section, rows: usize, row: usize, limit: usize) -> Option<()> {
+    let Some((total, copy)) = sec else { return (rows == 0).then_some(()) };
+    let cap = row.checked_mul(4)?.checked_mul(limit.checked_add(16)?)?.max(65_536);
+    (rows > 0 && copy == rows.checked_mul(row)? && total >= copy && total <= cap).then_some(())
+}
+
+fn m5_alloc(gpu: &crate::linear::Linear, pool: *mut c_void, slot: &mut *mut c_void, sec: M5Section,
+            dsts: &mut Vec<*mut c_void>) -> bool {
+    let Some((total, copy)) = sec else { return true };
+    let b = gpu.alloc_private(total);
+    if b.is_null() {
+        return false;
+    }
+    if !slot.is_null() {
+        // SAFETY: replacing a buffer this fresh decoder owns; same pool as `Drop`.
+        unsafe { emlx_pool_recycle(pool, *slot) };
+    }
+    *slot = b;
+    if copy > 0 {
+        dsts.push(b);
+    }
+    true
+}
+
 impl Mistral5 {
     /// Export the complete decoder state at `pos` (same buffer set as `clone_live`)
     /// as CPU metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
+    ///
+    /// Sections: per layer `state_buf` (whole Gated-DeltaProduct state for kind 0, MQA KV
+    /// trimmed to the first `pos` rows otherwise) and `idx_k_buf` (first `pos` rows); then
+    /// the MTP `kv_buf`/`idx_k_buf` (first `committed_pos` rows). Meta stores every buffer's
+    /// total capacity plus all `Mistral5MtpSnap` CPU fields. GPU engine only.
     pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
-        let _ = (c, pos);
-        None
+        let limit = self.context_limit();
+        let Engine::Gpu(gpu) = &self.engine else { return None };
+        if pos == 0 || pos > limit || gpu.pending_gdp_restore.is_some() {
+            return None;
+        }
+        let eb = if c.kv_fp16() { 2 } else { 4 };
+        let kv_row = 2 * self.cfg.dim * eb;
+        let idx_row = gpu.idx_dim * eb;
+        let mut w = crate::kv_store::MetaWriter::default();
+        let mut ptrs = Vec::with_capacity(gpu.layers.len() * 2 + 2);
+        let mut lens = Vec::with_capacity(gpu.layers.len() * 2 + 2);
+        w.u8(M5_SSD_V1).usize(limit).usize(gpu.layers.len());
+        for l in &gpu.layers {
+            if l.state_buf.is_null() {
+                return None;
+            }
+            w.u32(l.attn_kind).bool(l.has_indexer);
+            let copy = if l.attn_kind == 0 { None } else { Some(pos.checked_mul(kv_row)?) };
+            m5_put_section(&mut w, l.state_buf, copy, &mut ptrs, &mut lens)?;
+            if l.attn_kind != 0 && l.has_indexer {
+                if l.idx_k_buf.is_null() {
+                    return None;
+                }
+                m5_put_section(&mut w, l.idx_k_buf, Some(pos.checked_mul(idx_row)?), &mut ptrs, &mut lens)?;
+            } else {
+                w.bool(false);
+            }
+        }
+        match &gpu.mtp {
+            None => { w.u8(0); }
+            Some(m) => {
+                let cp = m.committed_pos;
+                if cp.checked_add(m.pending_tokens.len())? > pos {
+                    return None;
+                }
+                w.u8(1).bool(m.active).usize(cp).bool(m.has_indexer);
+                match &m.last_target_h {
+                    Some(h) => { w.u8(1).f32s(h); }
+                    None => { w.u8(0); }
+                }
+                w.u32s(&m.pending_tokens).f32s(&m.pending_hiddens);
+                if cp == 0 {
+                    w.bool(false).bool(false);
+                } else {
+                    if m.kv_buf.is_null() || (m.has_indexer && m.idx_k_buf.is_null()) {
+                        return None;
+                    }
+                    m5_put_section(&mut w, m.kv_buf, Some(cp.checked_mul(kv_row)?), &mut ptrs, &mut lens)?;
+                    if m.has_indexer {
+                        m5_put_section(&mut w, m.idx_k_buf, Some(cp.checked_mul(idx_row)?), &mut ptrs, &mut lens)?;
+                    } else {
+                        w.bool(false);
+                    }
+                }
+            }
+        }
+        let bufs = if ptrs.is_empty() {
+            crate::linear::SharedBuffers::empty()
+        } else {
+            c.gpu().ok()?.snapshot_shared(&ptrs, &lens)?
+        };
+        Some((w.0, bufs))
     }
 
     /// Rebuild a fresh decoder's state at `pos` from `export_state` output.
     pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
-        let _ = (c, pos, meta, bufs);
-        false
+        use crate::kv_store::PayloadSource;
+        let limit = self.context_limit();
+        let hidden = self.cfg.hidden;
+        let vocab = c.text()["vocab_size"].as_u64().unwrap_or(0);
+        let gdp_bytes = (self.cfg.linear_heads * self.cfg.dv * self.cfg.dk
+            + self.cfg.channels() * self.cfg.kernel.saturating_sub(1)) * 4;
+        let eb = if c.kv_fp16() { 2 } else { 4 };
+        let kv_row = 2 * self.cfg.dim * eb;
+        let Engine::Gpu(gpu) = &mut self.engine else { return false };
+        let Ok(lin) = c.gpu() else { return false };
+        let idx_row = gpu.idx_dim * eb;
+        if pos == 0 || pos > limit || gpu.pending_gdp_restore.is_some() {
+            return false;
+        }
+        // Phase 1: parse and validate meta + staged buffer geometry without mutating `self` or allocating.
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        let (Some(M5_SSD_V1), Some(mlimit), Some(n)) = (r.u8(), r.usize(), r.usize()) else { return false };
+        if mlimit != limit || n != gpu.layers.len() {
+            return false;
+        }
+        let mut plans = Vec::with_capacity(n);
+        let mut want = Vec::with_capacity(bufs.len());
+        for l in &gpu.layers {
+            let (Some(kind), Some(has_idx)) = (r.u32(), r.bool()) else { return false };
+            let (Some(state), Some(idx)) = (m5_get_section(&mut r), m5_get_section(&mut r)) else { return false };
+            if kind != l.attn_kind || has_idx != l.has_indexer || !l.state_buf.is_null() || !l.idx_k_buf.is_null() {
+                return false;
+            }
+            let state_ok = if kind == 0 {
+                state == Some((gdp_bytes, gdp_bytes)) && idx.is_none()
+            } else {
+                state.is_some() && m5_check_rows(state, pos, kv_row, limit).is_some()
+                    && (idx.is_some() == l.has_indexer)
+                    && (!l.has_indexer || m5_check_rows(idx, pos, idx_row, limit).is_some())
+            };
+            if !state_ok {
+                return false;
+            }
+            if let Some((_, copy)) = state { if copy > 0 { want.push(copy); } }
+            if let Some((_, copy)) = idx { if copy > 0 { want.push(copy); } }
+            plans.push((state, idx));
+        }
+        let mtp_plan = match (r.u8(), &gpu.mtp) {
+            (Some(0), None) => None,
+            (Some(1), Some(m)) => {
+                let (Some(active), Some(cp), Some(has_idx)) = (r.bool(), r.usize(), r.bool()) else { return false };
+                let last_target_h = match r.u8() {
+                    Some(0) => None,
+                    Some(1) => match r.f32s() {
+                        Some(h) if h.len() == hidden && h.iter().all(|v| v.is_finite()) => Some(h),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                let (Some(pending_tokens), Some(pending_hiddens)) = (r.u32s(), r.f32s()) else { return false };
+                let (Some(kv), Some(ik)) = (m5_get_section(&mut r), m5_get_section(&mut r)) else { return false };
+                let Some(total_mtp) = cp.checked_add(pending_tokens.len()) else { return false };
+                if total_mtp > pos || has_idx != m.has_indexer || m.committed_pos != 0
+                    || !m.kv_buf.is_null() || !m.idx_k_buf.is_null() || (m.active && !active)
+                    || (!active && (cp != 0 || last_target_h.is_some() || !pending_tokens.is_empty()))
+                    || pending_tokens.iter().any(|&t| u64::from(t) >= vocab)
+                    || Some(pending_hiddens.len()) != pending_tokens.len().checked_mul(hidden)
+                    || !pending_hiddens.iter().all(|v| v.is_finite())
+                    || (kv.is_some() != (cp > 0)) || m5_check_rows(kv, cp, kv_row, limit).is_none()
+                    || (ik.is_some() != (cp > 0 && has_idx))
+                    || (cp > 0 && has_idx && m5_check_rows(ik, cp, idx_row, limit).is_none())
+                {
+                    return false;
+                }
+                if let Some((_, copy)) = kv { if copy > 0 { want.push(copy); } }
+                if let Some((_, copy)) = ik { if copy > 0 { want.push(copy); } }
+                Some(((active, cp, last_target_h, pending_tokens, pending_hiddens), kv, ik))
+            }
+            _ => return false,
+        };
+        if !r.is_empty() || bufs.len() != want.len() || (0..bufs.len()).any(|i| bufs.bytes(i).len() != want[i]) {
+            return false;
+        }
+        // Phase 2: allocate exact capacities from the decoder pool (recycled by `Drop`).
+        let pool = gpu.pool;
+        let mut dsts = Vec::with_capacity(want.len());
+        for (l, &(state, idx)) in gpu.layers.iter_mut().zip(&plans) {
+            if !m5_alloc(lin, pool, &mut l.state_buf, state, &mut dsts)
+                || !m5_alloc(lin, pool, &mut l.idx_k_buf, idx, &mut dsts)
+            {
+                return false;
+            }
+        }
+        if let (Some(m), Some((cpu, kv, ik))) = (&mut gpu.mtp, mtp_plan) {
+            if !m5_alloc(lin, pool, &mut m.kv_buf, kv, &mut dsts)
+                || !m5_alloc(lin, pool, &mut m.idx_k_buf, ik, &mut dsts)
+            {
+                return false;
+            }
+            (m.active, m.committed_pos, m.last_target_h, m.pending_tokens, m.pending_hiddens) = cpu;
+        }
+        // Phase 3: one synchronous blit of all staged sections into the allocated private buffers.
+        debug_assert_eq!(dsts.len(), bufs.len());
+        if !lin.restore_shared(bufs, &dsts) {
+            return false;
+        }
+        gpu.pending_gdp_restore = None;
+        true
     }
 }

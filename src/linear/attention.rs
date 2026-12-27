@@ -154,6 +154,16 @@ pub(crate) struct State {
     max_pos: usize,
 }
 
+/// A validated persistent-SSD import plan for one resident [`State`]
+/// (`(total capacity, staged copy length)` per present buffer).
+pub(crate) struct StateImport {
+    pos: usize,
+    qk_slot: u32,
+    mem: Option<(usize, usize)>,
+    raw: Option<(usize, usize)>,
+    blk: Option<(usize, usize)>,
+}
+
 /// A Qwen4 span stops at the first missing expert or the end of the group.
 pub(crate) struct RoutedInput {
     pub complete: bool,
@@ -758,6 +768,195 @@ impl State {
         self.backup_qk_slot = qk_slot;
         self.from_backup = false;
         self.recording = None;
+    }
+
+    /// Bytes of one interleaved GQA KV token row (mirrors native `gqa_kv_token_bytes`).
+    fn gqa_token_bytes(&self) -> usize {
+        let (nk, dk) = (self.shape.nk as usize, self.shape.dk as usize);
+        match self.shape.gate {
+            3 => (2 * nk * dk + 4 * nk + 15) & !15,
+            2 => 2 * nk * dk * 2,
+            _ => 2 * nk * dk * 4,
+        }
+    }
+
+    /// Exact byte size of a fixed Gated-DeltaNet recurrent + conv state (native `attention_memory_batched`).
+    fn delta_state_bytes(&self) -> usize {
+        let s = self.shape;
+        let (width, values) = ((s.nk * s.dk) as usize, (s.heads * s.dv) as usize);
+        let conv = s.conv as usize;
+        let qk_extra = if conv > 1 { (conv - 1) * 2 * width } else { 0 };
+        (values * s.dk as usize + (conv - 1) * (2 * width + values) + qk_extra) * 4
+    }
+
+    /// Upper bound for a growable pos-major buffer (KV / QSA) with `row` bytes per token:
+    /// prefill rounds `max_pos + 256` up to a power of two and doubling never exceeds 4x.
+    fn growable_cap(&self, row: usize) -> usize {
+        row.saturating_mul(4).saturating_mul(self.max_pos.saturating_add(256))
+    }
+
+    /// Persistent SSD export of this resident state at its current position: geometry, position,
+    /// `qk_slot` and every owned GPU buffer (`memory` — GQA KV trimmed to the first `pos` token
+    /// rows, whole Delta state — plus trimmed pos/block-major `qsa_raw_k`/`qsa_block_k`). Buffer
+    /// pointers and copy lengths are appended to `ptrs`/`lens` in the order [`Self::apply_ssd`]
+    /// expects.
+    pub(crate) fn export_ssd(
+        &self,
+        w: &mut crate::kv_store::MetaWriter,
+        ptrs: &mut Vec<*mut c_void>,
+        lens: &mut Vec<usize>,
+    ) -> Option<()> {
+        if self.poisoned || self.from_backup || self.recording.is_some() {
+            return None;
+        }
+        let s = self.shape;
+        let pos = s.pos as usize;
+        w.u32(s.nk).u32(s.heads).u32(s.dk).u32(s.dv).u32(s.conv).u32(s.gate);
+        w.u32(s.pos).u32(self.qk_slot).usize(self.max_pos);
+        // Position zero holds no state (fresh buffers are zero-filled / empty on first use).
+        let live = pos > 0;
+        let has_qsa = s.conv == 0 && self.qsa.block_topk > 0 && self.qsa.compress_ratio > 0;
+        let mut section = |w: &mut crate::kv_store::MetaWriter, p: *mut c_void, copy: Option<usize>| -> Option<()> {
+            if !live || p.is_null() {
+                w.bool(false);
+                return Some(());
+            }
+            let total = Linear::buffer_len(p);
+            let copy = copy.unwrap_or(total);
+            if total == 0 || copy > total {
+                return None;
+            }
+            w.bool(true).usize(total).usize(copy);
+            if copy > 0 {
+                ptrs.push(p);
+                lens.push(copy);
+            }
+            Some(())
+        };
+        if live && (self.memory.is_null() || (has_qsa && (self.qsa_raw_k.is_null() || self.qsa_block_k.is_null()))) {
+            return None;
+        }
+        let mem_copy = if s.conv == 0 { Some(pos.checked_mul(self.gqa_token_bytes())?) } else { None };
+        section(w, self.memory, mem_copy)?;
+        if has_qsa {
+            let qsa_row = self.qsa.head_dim as usize * std::mem::size_of::<u16>();
+            let raw_copy = pos.checked_mul(qsa_row)?;
+            let blk_copy = (pos / self.qsa.compress_ratio as usize).checked_mul(qsa_row)?;
+            section(w, self.qsa_raw_k, Some(raw_copy))?;
+            section(w, self.qsa_block_k, Some(blk_copy))?;
+        } else {
+            w.bool(false).bool(false);
+        }
+        Some(())
+    }
+
+    /// Strictly validate an [`Self::export_ssd`] record against this FRESH state's geometry for
+    /// position `pos`, appending each expected staged buffer byte length to `want`. Never mutates;
+    /// rejects any mismatch or implausible buffer size.
+    pub(crate) fn parse_ssd(
+        &self,
+        r: &mut crate::kv_store::MetaReader<'_>,
+        pos: usize,
+        want: &mut Vec<usize>,
+    ) -> Option<StateImport> {
+        let s = self.shape;
+        let geom = [r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+        if geom != [s.nk, s.heads, s.dk, s.dv, s.conv, s.gate] {
+            return None;
+        }
+        let (spos, qk_slot, max_pos) = (r.u32()? as usize, r.u32()?, r.usize()?);
+        if spos != pos || max_pos != self.max_pos || pos > self.max_pos || !self.is_clean_for_prefill(0, 0)
+            || !self.memory.is_null() || !self.qsa_raw_k.is_null() || !self.qsa_block_k.is_null()
+        {
+            return None;
+        }
+        // Delta Q/K conv history ping-pongs between two slots (only when conv > 1).
+        if qk_slot > u32::from(s.conv > 1) {
+            return None;
+        }
+        let mut section = || -> Option<Option<(usize, usize)>> {
+            if !r.bool()? {
+                return Some(None);
+            }
+            Some(Some((r.usize()?, r.usize()?)))
+        };
+        let (mem, raw, blk) = (section()?, section()?, section()?);
+        let has_qsa = s.conv == 0 && self.qsa.block_topk > 0 && self.qsa.compress_ratio > 0;
+        if pos > 0 && mem.is_none() {
+            return None;
+        }
+        if pos == 0 && (mem.is_some() || raw.is_some() || blk.is_some()) {
+            return None;
+        }
+        if let Some((total, copy)) = mem {
+            if s.conv != 0 {
+                if total != self.delta_state_bytes() || copy != total {
+                    return None;
+                }
+            } else {
+                let row = self.gqa_token_bytes();
+                if copy != pos.checked_mul(row)? || total < copy.max(row) || total % row != 0
+                    || total > self.growable_cap(row)
+                {
+                    return None;
+                }
+            }
+            if copy > 0 {
+                want.push(copy);
+            }
+        }
+        if pos > 0 && has_qsa {
+            let (Some((rtotal, rcopy)), Some((btotal, bcopy))) = (raw, blk) else {
+                return None;
+            };
+            let qsa_row = self.qsa.head_dim as usize * std::mem::size_of::<u16>();
+            let want_raw = pos.checked_mul(qsa_row)?;
+            let want_blk = (pos / self.qsa.compress_ratio as usize).checked_mul(qsa_row)?;
+            if qsa_row == 0 || rcopy != want_raw || rtotal < rcopy.max(qsa_row) || rtotal % qsa_row != 0
+                || rtotal > self.growable_cap(qsa_row)
+                || bcopy != want_blk || btotal < bcopy.max(qsa_row) || btotal % qsa_row != 0
+                || btotal > self.growable_cap(qsa_row)
+            {
+                return None;
+            }
+            if rcopy > 0 { want.push(rcopy); }
+            if bcopy > 0 { want.push(bcopy); }
+        } else if raw.is_some() || blk.is_some() {
+            return None;
+        }
+        Some(StateImport { pos, qk_slot, mem, raw, blk })
+    }
+
+    /// Allocate this fresh state's buffers with the exported capacities from the decoder pool
+    /// (so recycle / `Drop` work exactly as for `adopt_cloned_state`), restore its position and
+    /// `qk_slot`, and append blit destinations to `dsts` for every section with `copy > 0`.
+    pub(crate) fn apply_ssd(&mut self, gpu: &Linear, plan: &StateImport, dsts: &mut Vec<*mut c_void>) -> bool {
+        self.bind_pool(gpu);
+        let slots: [(*mut *mut c_void, Option<(usize, usize)>); 3] = [
+            (ptr::addr_of_mut!(self.memory), plan.mem),
+            (ptr::addr_of_mut!(self.qsa_raw_k), plan.raw),
+            (ptr::addr_of_mut!(self.qsa_block_k), plan.blk),
+        ];
+        for (slot, sec) in slots {
+            let Some((total, copy)) = sec else { continue };
+            let b = gpu.alloc_private(total);
+            if b.is_null() {
+                return false;
+            }
+            // SAFETY: `slot` points at one of this state's owned buffer fields.
+            unsafe {
+                if !(*slot).is_null() {
+                    emlx_pool_recycle(self.pool, *slot);
+                }
+                *slot = b;
+            }
+            if copy > 0 {
+                dsts.push(b);
+            }
+        }
+        self.restore_prompt_meta(plan.pos, plan.qk_slot);
+        self.poisoned = false;
+        true
     }
     pub(crate) fn weights_slice(&self) -> &[f32] { &self.weights }
     pub(crate) fn weights_buf_ptr(&self) -> *mut c_void {
