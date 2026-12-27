@@ -928,3 +928,166 @@ fn scheduler_qwen4_cross_session_system_prompt_hits_ssd_with_and_without_tools()
         assert_eq!(out2, cold(&c, &p2, 3), "case `{tag}` SSD-restored output must be bit-exact");
     }
 }
+
+#[test]
+fn scheduler_mid_prefill_cancel_splitting_image_span_never_poisons_ram_or_ssd() {
+    use inferrax::vision::{ImageSpan, PromptMultimodal};
+    use std::sync::Arc;
+
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("split-img-cancel");
+    let mut s = Scheduler::new(&c, 2, 4).unwrap(); // budget=4 chunks an 8-token prompt at pos 4
+    s.set_prefix_cache_capacity(2);
+    s.set_disk_min_tokens(1);
+    s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+
+    // Prompt length 8 with an image spanning positions [2..6): chunk 1 stops at pos 4 (splitting the image!).
+    let prompt = vec![0, 1, 1, 1, 1, 1, 0, 1];
+    let make_mm = |hash: u64, fill: f32| {
+        Arc::new(PromptMultimodal::build(
+            prompt.len(),
+            vec![ImageSpan {
+                start: 2,
+                grid_thw: [1, 2, 2],
+                n_tokens: 4,
+                out_hidden: 2,
+                hash,
+                embeds: Arc::new(vec![fill; 4 * 2]),
+            }],
+            1,
+            [1, 1, 1],
+            false,
+            1,
+        ))
+    };
+
+    let l1 = s.submit_multimodal("img-a", prompt.clone(), 2, &[], Some(make_mm(0xaaaa, 0.5))).unwrap();
+    assert_eq!(l1.cached_tokens, 0);
+    // Tick 1 prefills tokens [0..4), stopping right in the middle of image span [2..6).
+    assert!(s.tick().unwrap().is_empty());
+    // Cancel mid-prefill: MUST NOT cache split-image state in RAM or SSD!
+    s.cancel("img-a").unwrap();
+    let _ = drain(&mut s);
+    s.flush_disk_cache();
+
+    let st = s.prefix_cache_stats();
+    assert_eq!(st.entries, 0, "split-image mid-prefill cancel must NOT populate RAM prefix cache");
+    assert_eq!(st.disk.unwrap().entries, 0, "split-image mid-prefill cancel must NOT populate SSD cache");
+
+    // A follow-up text-only or different-image request with the exact same tokens MUST miss cleanly.
+    let l2 = s.submit_multimodal("text-only", prompt.clone(), 2, &[], None).unwrap();
+    assert_eq!(l2.cached_tokens, 0);
+    let _ = drain(&mut s);
+    let mm_b = make_mm(0xbbbb, -0.5);
+    let l3 = s.submit_multimodal("img-b", prompt, 2, &[], Some(mm_b)).unwrap();
+    assert_eq!(l3.cached_tokens, 0);
+    let _ = drain(&mut s);
+}
+
+#[test]
+fn scheduler_ssd_multimodal_image_isolation_and_entries_0_1_4_cc4() {
+    use inferrax::vision::{ImageSpan, PromptMultimodal};
+    use std::sync::Arc;
+
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("mm-ssd-iso");
+
+    // 1. Multimodal ImageSpanKey isolation on SSD hits across restart.
+    let p1 = vec![0, 1, 1, 1, 0, 1];
+    let make_mm = |len: usize, hash: u64, fill: f32| {
+        Arc::new(PromptMultimodal::build(
+            len,
+            vec![ImageSpan {
+                start: 2,
+                grid_thw: [1, 1, 2],
+                n_tokens: 2,
+                out_hidden: 2,
+                hash,
+                embeds: Arc::new(vec![fill; 2 * 2]),
+            }],
+            1,
+            [1, 1, 1],
+            false,
+            1,
+        ))
+    };
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        s.submit_multimodal("img1", p1.clone(), 2, &[], Some(make_mm(p1.len(), 0x1111, 0.25))).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+        assert!(s.prefix_cache_stats().disk.unwrap().entries >= 1);
+    }
+    let mut p2 = p1.clone();
+    p2.push(0);
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        // Different image hash at identical token positions MUST NEVER hit SSD!
+        let l_diff = s.submit_multimodal("diff", p2.clone(), 2, &[], Some(make_mm(p2.len(), 0x2222, -0.25))).unwrap();
+        assert_eq!(l_diff.disk_tokens, 0, "different image at same token positions must never hit SSD");
+        let _ = drain(&mut s);
+
+        // Text-only prompt with identical token IDs MUST NEVER hit SSD!
+        let l_txt = s.submit_multimodal("txt", p2.clone(), 2, &[], None).unwrap();
+        assert_eq!(l_txt.disk_tokens, 0, "text-only prompt must never hit multimodal SSD snapshot");
+        let _ = drain(&mut s);
+
+        // Exact matching image hash HITS SSD cleanly!
+        let l_same = s.submit_multimodal("same", p2.clone(), 2, &[], Some(make_mm(p2.len(), 0x1111, 0.25))).unwrap();
+        assert_eq!(l_same.disk_tokens, p1.len(), "matching image span must hit SSD across restart");
+        let _ = drain(&mut s);
+    }
+
+    // 2. Verify `--prefix-cache-entries 0`, `1`, and `4` + `--cc 4` concurrent warm SSD restore.
+    let dir_cc = DiskDir::new("cc4-tiers");
+    let shared_sys = vec![0, 1, 0, 1, 1, 0, 0, 1];
+    {
+        let mut s = disk_scheduler(&c, &dir_cc, 0);
+        let mut seed = shared_sys.clone();
+        seed.extend([2, 2]);
+        s.submit_with_checkpoints("seed", seed, 2, &[shared_sys.len()]).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+    }
+    for ram_entries in [0usize, 1, 4] {
+        let mut s = Scheduler::with_options(&c, None, SchedulerOptions {
+            max_sequences: 4,
+            token_budget: 64,
+            lookahead: 0,
+            max_model_len: Some(64),
+            prefix_cache_entries: ram_entries,
+        }).unwrap();
+        s.set_disk_min_tokens(1);
+        s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir_cc.0.clone(), 1 << 30)).unwrap();
+
+        let suffixes: [[u32; 3]; 4] = [[0, 0, 1], [0, 1, 0], [1, 0, 1], [1, 1, 0]];
+        let prompts: Vec<Vec<u32>> = suffixes
+            .iter()
+            .map(|suf| {
+                let mut p = shared_sys.clone();
+                p.extend_from_slice(suf);
+                p
+            })
+            .collect();
+        for (i, p) in prompts.iter().enumerate() {
+            let l = s.submit_with_checkpoints(&format!("r{i}"), p.clone(), 3, &[shared_sys.len()]).unwrap();
+            assert_eq!(
+                l.disk_tokens,
+                shared_sys.len(),
+                "ram_entries={ram_entries} req={i} must restore shared prefix from SSD"
+            );
+        }
+        let events = drain(&mut s);
+        assert!(events.iter().all(|e| e.error.is_none()));
+        for (i, p) in prompts.iter().enumerate() {
+            let actual: Vec<u32> = events
+                .iter()
+                .filter(|e| e.id == format!("r{i}"))
+                .filter_map(|e| e.token)
+                .collect();
+            assert_eq!(actual, cold(&c, p, 3), "ram_entries={ram_entries} req={i} parity mismatch");
+        }
+    }
+}

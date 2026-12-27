@@ -711,3 +711,221 @@ fn kv_store_clear_wakes_lookup_waiter_and_submit_rejection_preserves_queued_job(
     assert_eq!(n, 50);
     assert_eq!(bufs, payload(2, &[30_000]));
 }
+
+#[test]
+fn kv_store_future_mtime_and_same_pid_active_tmp_survive_open_and_clear_dir() {
+    use std::sync::{Condvar, Mutex};
+
+    struct BlockingPayload {
+        data: Vec<u8>,
+        gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    }
+    impl kv_store::PayloadSource for BlockingPayload {
+        fn count(&self) -> usize { 1 }
+        fn bytes(&self, _index: usize) -> &[u8] {
+            if std::thread::current().name() == Some("inferrax-kv-writer") {
+                let (lock, cv) = &*self.gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            &self.data
+        }
+    }
+
+    let d = TempDir::new("future-tmp");
+    let f = fp("ftmp");
+    let s1 = open(&d.0, 1 << 30, f);
+    let sub = s1.dir().to_path_buf();
+
+    // 1. A foreign temp file with a FUTURE mtime (clock skew) MUST NOT be treated as stale!
+    let future_tmp = sub.join(".tmp.999997.42");
+    fs::write(&future_tmp, b"skewed-live").unwrap();
+    let future_time = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::File::options().write(true).open(&future_tmp).unwrap().set_modified(future_time).unwrap();
+
+    // 2. Start an in-flight write on `s1` and pause mid-write while `s1` holds its `.tmp.<our_pid>.*`.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let toks: Vec<u32> = (0..64).collect();
+    assert!(s1.submit(
+        toks[..32].to_vec(),
+        Vec::new(),
+        9,
+        Vec::new(),
+        Box::new(BlockingPayload { data: vec![5u8; 4096], gate: Arc::clone(&gate) }),
+        false,
+    ));
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    // Actively writing job must be counted in `pending_writes` even when `jobs` queue is empty.
+    assert_eq!(s1.stats().pending_writes, 1);
+
+    // 3. Opening a second store `s2` in the SAME process MUST preserve both `future_tmp`
+    //    AND `s1`'s active `.tmp.<our_pid>.*`, and `s2`'s own writes must not collide on tmp_seq!
+    let s2 = open(&d.0, 1 << 30, f);
+    assert!(future_tmp.exists(), "future-mtime foreign temp file must survive open()");
+    save(&s2, &toks[..40], &[], payload(8, &[512]), false);
+    assert_eq!(s2.stats().writes, 1);
+
+    // `clear_dir` must also leave fresh/future foreign temp files intact.
+    let _ = kv_store::clear_dir(&d.0).unwrap();
+    assert!(future_tmp.exists(), "future-mtime foreign temp file must survive clear_dir()");
+
+    // Release `s1`'s active write: must still finish cleanly without ENOENT/collision!
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    s1.flush();
+    assert_eq!(s1.stats().pending_writes, 0);
+    assert_eq!(s1.stats().writes, 1);
+    assert!(load(&s1, &toks, &[]).is_some(), "in-flight write must survive concurrent same-PID open()");
+}
+
+#[test]
+fn kv_store_rejects_hardlinks_preserves_entry_on_alloc_none_and_validates_bounds() {
+    let d = TempDir::new("hardlink");
+    let ext = TempDir::new("hardlink-ext");
+    let f = fp("hl");
+    let toks: Vec<u32> = (0..128).collect();
+    let s = open(&d.0, 1 << 30, f);
+    save(&s, &toks[..64], &[], payload(3, &[256]), false);
+    let real_file = kv_files(&d.0).pop().unwrap();
+
+    // 1. Transient `alloc` returning `None` must NOT forget the valid snapshot or leak its bytes.
+    let hit = s.lookup(&toks, &[]).unwrap();
+    let fail: Result<(_, Vec<Vec<u8>>), _> = s.load(&hit, |_| None);
+    assert!(fail.is_err());
+    assert_eq!(s.stats().entries, 1, "transient alloc failure must keep valid snapshot indexed");
+    assert_eq!(s.stats().corrupt, 0);
+    let (n, bufs, _) = load(&s, &toks, &[]).expect("subsequent load after transient alloc failure must succeed");
+    assert_eq!(n, 64);
+    assert_eq!(bufs, payload(3, &[256]));
+
+    // 2. Replace indexed file with a hardlink (`nlink == 2`) to an external file.
+    fs::create_dir_all(&ext.0).unwrap();
+    let external = ext.0.join("secret.dat");
+    fs::copy(&real_file, &external).unwrap();
+    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    fs::File::options().write(true).open(&external).unwrap().set_modified(old_mtime).unwrap();
+    let mtime_before = fs::metadata(&external).unwrap().modified().unwrap();
+    fs::remove_file(&real_file).unwrap();
+    fs::hard_link(&external, &real_file).unwrap();
+
+    assert!(kv_store::summarize_dir(&d.0).is_empty(), "summarize_dir must ignore hardlinks");
+    let hit2 = s.lookup(&toks, &[]).unwrap();
+    let hl_res: Result<(_, Vec<Vec<u8>>), _> = s.load(&hit2, |h| {
+        Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect())
+    });
+    assert!(hl_res.is_err(), "load must refuse hardlinked snapshot");
+    assert!(external.exists());
+    assert_eq!(
+        fs::metadata(&external).unwrap().modified().unwrap(),
+        mtime_before,
+        "external hardlink target mtime must never be modified"
+    );
+    drop(s);
+    let s2 = open(&d.0, 1 << 30, f);
+    assert_eq!(s2.stats().entries, 0, "startup scan must ignore hardlinked files");
+
+    // 3. `submit` rejects out-of-bounds image_keys and handles `cap_bytes == 0` cleanly.
+    let bad_img = ImageSpanKey { start: 60, n_tokens: 10, hash: 1 };
+    assert!(!s2.submit(toks[..64].to_vec(), vec![bad_img], 9, Vec::new(), Box::new(payload(1, &[64])), false));
+    let zero_dir = TempDir::new("zero-cap");
+    let sz = open(&zero_dir.0, 0, f);
+    assert!(!sz.submit(toks[..16].to_vec(), Vec::new(), 9, Vec::new(), Box::new(payload(1, &[64])), false));
+    assert_eq!(sz.stats().entries, 0);
+
+    // 4. Straddling image span must NOT supersede a shorter text-only ephemeral snapshot.
+    let img_dir = TempDir::new("straddle");
+    let si = open(&img_dir.0, 1 << 30, f);
+    save(&si, &toks[..50], &[], payload(1, &[64]), true);
+    let straddle = ImageSpanKey { start: 40, n_tokens: 20, hash: 0xbeef };
+    save(&si, &toks[..100], &[straddle], payload(2, &[64]), false);
+    assert_eq!(si.stats().entries, 2, "straddling image span must not delete text-only ephemeral prefix");
+    assert_eq!(load(&si, &toks[..60], &[]).unwrap().0, 50);
+
+    // 5. Bloated header padding (var.len() > pad(FIXED + need) - FIXED) is rejected.
+    let bloat = img_dir.0.join("bloat.kvcache");
+    let mut var = Vec::new();
+    for &t in &toks[..4] {
+        var.extend_from_slice(&t.to_le_bytes());
+    }
+    var.extend_from_slice(&16u64.to_le_bytes());
+    var.resize(4096 - 128, 0); // inflated far beyond exact 64-byte alignment
+    let mut h = vec![0u8; 128];
+    h[0..8].copy_from_slice(kv_store::MAGIC);
+    h[8..12].copy_from_slice(&kv_store::FORMAT_VERSION.to_le_bytes());
+    h[16..48].copy_from_slice(&f.0);
+    h[48..56].copy_from_slice(&4096u64.to_le_bytes());
+    h[56..64].copy_from_slice(&16u64.to_le_bytes());
+    h[64..72].copy_from_slice(&4u64.to_le_bytes());
+    h[80..84].copy_from_slice(&4u32.to_le_bytes());
+    h[88..92].copy_from_slice(&9u32.to_le_bytes());
+    h[96..100].copy_from_slice(&1u32.to_le_bytes());
+    h[104..108].copy_from_slice(&kv_store::crc32c_update(0, &var).to_le_bytes());
+    let hcrc = kv_store::crc32c_update(0, &h[..124]);
+    h[124..128].copy_from_slice(&hcrc.to_le_bytes());
+    h.extend_from_slice(&var);
+    h.extend_from_slice(&[0u8; 16]);
+    fs::write(&bloat, &h).unwrap();
+    assert!(kv_store::read_header(&bloat).is_err(), "inflated header padding must be rejected");
+}
+
+#[test]
+fn kv_store_multiprocess_shared_dir_enforces_cap_and_reconciles_external_deletes() {
+    let d = TempDir::new("multiproc");
+    let f = fp("shared");
+    let entry = 40_000usize;
+    let cap = (entry as u64 + 4096) * 3 + 1000;
+    // Two independent stores opened simultaneously on the exact same model directory.
+    let a = open(&d.0, cap, f);
+    let b = open(&d.0, cap, f);
+    let base: Vec<u32> = (0..16).collect();
+    let prompt = |k: u32| -> Vec<u32> { base.iter().copied().chain([2000 + k, 7]).collect() };
+
+    save(&a, &prompt(0)[..17], &[], payload(0, &[entry]), false);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    save(&a, &prompt(1)[..17], &[], payload(1, &[entry]), false);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // `b` was opened BEFORE `a` wrote, yet `b`'s cap enforcement must see `a`'s files in `self.dir`!
+    save(&b, &prompt(2)[..17], &[], payload(2, &[entry]), false);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    save(&b, &prompt(3)[..17], &[], payload(3, &[entry]), false);
+
+    let on_disk: u64 = kv_files(&d.0).iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+    assert!(on_disk <= cap, "shared-dir multi-instance usage {on_disk} exceeded cap {cap}");
+    assert_eq!(kv_files(&d.0).len(), 3);
+
+    // Externally delete one of `b`'s files (simulating `cache clear` / peer unlink),
+    // then save another entry on `b`: `b` must drop the vanished ghost cleanly and keep live files.
+    let doomed = kv_files(&d.0).pop().unwrap();
+    fs::remove_file(&doomed).unwrap();
+    save(&b, &prompt(4)[..17], &[], payload(4, &[entry]), false);
+    let on_disk2: u64 = kv_files(&d.0).iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+    assert!(on_disk2 <= cap);
+    assert_eq!(kv_files(&d.0).len(), 3);
+
+    // `a.clear()` must remove ALL snapshots in the shared model dir (including `b`'s).
+    let (cleared, _) = a.clear();
+    assert_eq!(cleared, 3);
+    assert!(kv_files(&d.0).is_empty());
+
+    // `clear_dir` refuses a regular file path and refuses a symlinked root.
+    let reg = d.0.join("not-a-dir");
+    fs::write(&reg, b"x").unwrap();
+    assert!(kv_store::clear_dir(&reg).is_err());
+    let sym = d.0.join("sym-root");
+    std::os::unix::fs::symlink(&d.0, &sym).unwrap();
+    assert!(kv_store::clear_dir(&sym).is_err());
+}

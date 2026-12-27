@@ -384,7 +384,7 @@ pub fn render_hud_panel(
         "{left_prefix}{title_part}{}{right_part}",
         st.border(&"━".repeat(fill))
     );
-    rows.push(truncate_ansi(&top, outer_w));
+    rows.push(fit_ansi(&top, outer_w));
 
     for line in lines {
         let content = fit_ansi(line, inner_w);
@@ -2001,7 +2001,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
             s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
             s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory (default: ~/.cache/inferrax/kv-cache)"));
-            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (e.g. 32g, 64g, 0 disables; default: 32g)"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; e.g. 32g, 0 disables)"));
             s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
             s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
             s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
@@ -2085,7 +2085,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
             s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
             s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory"));
-            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (default: 32g, 0 disables)"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; default: 32g, 0 disables)"));
             s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
             s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
             s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
@@ -2162,7 +2162,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("clear", "Delete all cached `.kvcache` snapshots in the cache directory"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
-            s.push_str(&flag("--dir <PATH>", "Cache root directory (default: $INFERRAX_CACHE_DIR/kv-cache or ~/.cache/inferrax/kv-cache)"));
+            s.push_str(&flag("--dir, --prefix-cache-dir <PATH>", "Cache root directory (default: $INFERRAX_CACHE_DIR/kv-cache or ~/.cache/inferrax/kv-cache)"));
             s.push('\n');
         }
         other => {

@@ -722,10 +722,14 @@ fn parse_serve_args_with_harness(
             }
             "--prefix-cache-disk-gb" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
-                let with_unit = if val.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
-                    val.to_owned()
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("invalid {flag} size: '{val}'"));
+                }
+                let with_unit = if trimmed.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    trimmed.to_owned()
                 } else {
-                    format!("{val}g")
+                    format!("{trimmed}g")
                 };
                 prefix_cache_disk_bytes = parse_byte_size(flag, &with_unit, false)?;
             }
@@ -935,10 +939,14 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
             }
             "--prefix-cache-disk-gb" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
-                let with_unit = if val.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
-                    val.to_owned()
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("invalid {flag} size: '{val}'"));
+                }
+                let with_unit = if trimmed.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    trimmed.to_owned()
                 } else {
-                    format!("{val}g")
+                    format!("{trimmed}g")
                 };
                 prefix_cache_disk_bytes = parse_byte_size(flag, &with_unit, false)?;
             }

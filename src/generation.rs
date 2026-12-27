@@ -18,7 +18,7 @@ use inferrax::{
     ui,
 };
 use serde_json::json;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -70,10 +70,94 @@ extern "C" fn handle_launcher_sigterm(_sig: i32) {
     inferrax::request_interrupt();
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SigAction {
+    sa_handler: extern "C" fn(i32),
+    sa_mask: u32,
+    sa_flags: i32,
+}
+
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    #[cfg(target_os = "macos")]
+    fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
     fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     fn _exit(status: i32) -> !;
+}
+
+/// Install SIGINT/SIGTERM handlers without `SA_RESTART` so blocking `read(0, ...)`
+/// calls return `EINTR` immediately and `chat` drains queued SSD writes before exiting.
+fn install_chat_stop_signals() {
+    SIGINT_COUNT.store(0, Ordering::Relaxed);
+    inferrax::clear_interrupt();
+    #[cfg(target_os = "macos")]
+    {
+        let act = SigAction {
+            sa_handler: handle_stop_signal,
+            sa_mask: 0,
+            sa_flags: 0,
+        };
+        // SAFETY: `SigAction` matches macOS `<sys/signal.h>` `struct sigaction` and
+        // `handle_stop_signal` uses only async-signal-safe operations.
+        unsafe {
+            sigaction(SIGINT, &act, std::ptr::null_mut());
+            sigaction(SIGTERM, &act, std::ptr::null_mut());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // SAFETY: `handle_stop_signal` uses only async-signal-safe operations.
+        unsafe {
+            signal(SIGINT, handle_stop_signal);
+            signal(SIGTERM, handle_stop_signal);
+        }
+    }
+}
+
+/// Buffered line reader that surfaces `EINTR` instead of looping forever inside `BufRead::read_line`.
+struct InterruptibleLines<R: Read> {
+    reader: R,
+    buf: Vec<u8>,
+}
+
+impl<R: Read> InterruptibleLines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Returns `Ok(Some(line))`, `Ok(None)` on EOF or stop signal (`SIGINT`/`SIGTERM`).
+    fn next_line(&mut self) -> Result<Option<String>, String> {
+        loop {
+            if SIGINT_COUNT.load(Ordering::Relaxed) > 0 {
+                return Ok(None);
+            }
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+                return Ok(Some(String::from_utf8_lossy(&raw).into_owned()));
+            }
+            let mut chunk = [0u8; 4096];
+            match self.reader.read(&mut chunk) {
+                Ok(0) => {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    let raw = std::mem::take(&mut self.buf);
+                    return Ok(Some(String::from_utf8_lossy(&raw).into_owned()));
+                }
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if SIGINT_COUNT.load(Ordering::Relaxed) > 0 {
+                        return Ok(None);
+                    }
+                }
+                Err(e) => return Err(format!("reading stdin: {e}")),
+            }
+        }
+    }
 }
 
 fn install_sigint_bridge(shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
@@ -1240,7 +1324,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     };
     let spinner = ui::Spinner::start(spin_label);
 
-    let init_res: Result<(Checkpoint, ChatFormatter, Option<DFlash2>, QuantFormat, Option<usize>), String> = (|| {
+    let init_res: Result<(Checkpoint, ChatFormatter, Option<DFlash2>, QuantFormat, Option<usize>, usize), String> = (|| {
         // SAFETY: local immutable checkpoint directories.
         let mut model = unsafe { Checkpoint::open(dir) }?;
         model.set_target_quant(target_quant);
@@ -1310,10 +1394,10 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             }
             None => None,
         };
-        Ok((model, formatter, draft, eff_draft_fmt, effective_len))
+        Ok((model, formatter, draft, eff_draft_fmt, effective_len, effective_expert))
     })();
 
-    let (model, formatter, draft, eff_draft_fmt, effective_len) = match init_res {
+    let (model, formatter, draft, eff_draft_fmt, effective_len, effective_expert) = match init_res {
         Ok(tuple) => tuple,
         Err(e) => {
             spinner.finish_clear();
@@ -1473,13 +1557,19 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         });
     }
 
+    install_chat_stop_signals();
+
     let stdin = io::stdin();
-    let mut stdin_lock = stdin.lock();
+    let mut lines = InterruptibleLines::new(stdin.lock());
     let mut turn_num: u64 = 0;
     let mut turn_tps: Vec<f64> = Vec::new();
     let mut turn_ttft: Vec<f64> = Vec::new();
 
     loop {
+        if SIGINT_COUNT.load(Ordering::Relaxed) > 0 {
+            eprintln!();
+            break;
+        }
         eprint!(
             "\n{} {} {} ",
             st.magenta_bold(&format!("◢ T{:02}", turn_num + 1)),
@@ -1487,14 +1577,10 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             st.cyan_bold("❯")
         );
         let _ = io::stderr().flush();
-        let mut line = String::new();
-        let n = stdin_lock
-            .read_line(&mut line)
-            .map_err(|e| format!("reading stdin: {e}"))?;
-        if n == 0 {
+        let Some(line) = lines.next_line()? else {
             eprintln!();
             break;
-        }
+        };
         let input = line.trim();
         if input.is_empty() {
             continue;
@@ -1601,8 +1687,8 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                         ds.verified,
                     ));
                     if let Some(e) = model.expert_stats() {
-                        let er = if expert_bytes > 0 {
-                            e.resident_bytes as f64 / expert_bytes as f64
+                        let er = if effective_expert > 0 {
+                            e.resident_bytes as f64 / effective_expert as f64
                         } else {
                             0.0
                         };
@@ -1611,7 +1697,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                             st.amber_bold("EXPERTS"),
                             ui::render_hud_bar(st, er, 14, ui::BarTheme::Thermal),
                             ui::fmt_bytes(e.resident_bytes),
-                            ui::fmt_bytes(expert_bytes),
+                            ui::fmt_bytes(effective_expert),
                             e.hits,
                             e.misses,
                         ));
@@ -1651,13 +1737,14 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             reasoning: String::new(),
         });
 
-        let (prompt_ids, mut stream) = formatter.render(&history, &thinking)?;
+        let (prompt_ids, mut stream, checkpoints) =
+            formatter.render_with_checkpoints(&history, &thinking)?;
         let prompt_len = prompt_ids.len();
         turn_num += 1;
         let req_id = format!("chat-{turn_num}");
         let draft_before = sched.draft_stats();
         let started = Instant::now();
-        let lookup = sched.submit_with_checkpoints(&req_id, prompt_ids, max_tokens, &[])?;
+        let lookup = sched.submit_with_checkpoints(&req_id, prompt_ids, max_tokens, &checkpoints)?;
         let cached = lookup.cached_tokens;
         let disk_cached = lookup.disk_tokens;
 
@@ -1724,30 +1811,68 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             }
         };
 
+        let mut interrupted = false;
         while !sched.is_empty() {
-            for ev in sched.tick()? {
-                if let Some(err) = ev.error {
+            if SIGINT_COUNT.load(Ordering::Relaxed) > 0 {
+                let _ = sched.cancel(&req_id);
+                interrupted = true;
+                break;
+            }
+            match sched.tick() {
+                Ok(events) => {
+                    for ev in events {
+                        if let Some(err) = ev.error {
+                            if SIGINT_COUNT.load(Ordering::Relaxed) > 0 {
+                                interrupted = true;
+                                break;
+                            }
+                            history.pop();
+                            sched.flush_disk_cache();
+                            inferrax::clear_interrupt();
+                            return Err(err);
+                        }
+                        if let Some(tok) = ev.token {
+                            if ttft.is_none() {
+                                ttft = Some(Instant::now());
+                            }
+                            out_tokens += 1;
+                            if !formatter.is_eos(tok) {
+                                let deltas = stream.push_token(&formatter, tok)?;
+                                emit_deltas(
+                                    deltas,
+                                    &mut stdout,
+                                    &mut think_acc,
+                                    &mut text_acc,
+                                    &mut in_think,
+                                    &mut printed_any_text,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if SIGINT_COUNT.load(Ordering::Relaxed) > 0 {
+                        interrupted = true;
+                        break;
+                    }
                     history.pop();
+                    sched.flush_disk_cache();
+                    inferrax::clear_interrupt();
                     return Err(err);
                 }
-                if let Some(tok) = ev.token {
-                    if ttft.is_none() {
-                        ttft = Some(Instant::now());
-                    }
-                    out_tokens += 1;
-                    if !formatter.is_eos(tok) {
-                        let deltas = stream.push_token(&formatter, tok)?;
-                        emit_deltas(
-                            deltas,
-                            &mut stdout,
-                            &mut think_acc,
-                            &mut text_acc,
-                            &mut in_think,
-                            &mut printed_any_text,
-                        );
-                    }
-                }
             }
+            if interrupted {
+                break;
+            }
+        }
+        if interrupted {
+            if in_think {
+                let _ = writeln!(stdout, "\n  {}", out_st.indigo("╰─"));
+            }
+            let _ = writeln!(stdout);
+            let _ = stdout.flush();
+            history.pop();
+            break;
         }
         let tail = stream.finish(&formatter)?;
         emit_deltas(
@@ -1834,6 +1959,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     }
 
     sched.flush_disk_cache();
+    inferrax::clear_interrupt();
     eprintln!("  {}\n", st.muted("Bye!"));
     Ok(())
 }

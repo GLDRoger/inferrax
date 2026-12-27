@@ -425,6 +425,15 @@ impl ChatFormatter {
     }
 
     pub fn render(&self, turns: &[ChatTurn], effort: &str) -> Result<(Vec<u32>, ChatStream), String> {
+        let (ids, stream, _) = self.render_with_checkpoints(turns, effort)?;
+        Ok((ids, stream))
+    }
+
+    pub fn render_with_checkpoints(
+        &self,
+        turns: &[ChatTurn],
+        effort: &str,
+    ) -> Result<(Vec<u32>, ChatStream, Vec<usize>), String> {
         let msgs: Vec<ChatMessage> = turns
             .iter()
             .map(|t| ChatMessage {
@@ -436,8 +445,13 @@ impl ChatFormatter {
                 tool_call_id: None,
             })
             .collect();
-        let (ids, think_close, _) = self.0.render_chat(&msgs, &[], effort, &RenderOptions::default())?;
-        Ok((ids, ChatStream(StreamParser::new("cli".into(), Vec::new(), think_close, true))))
+        let (ids, think_close, bounds) =
+            self.0.render_chat(&msgs, &[], effort, &RenderOptions::default())?;
+        Ok((
+            ids,
+            ChatStream(StreamParser::new("cli".into(), Vec::new(), think_close, true)),
+            bounds,
+        ))
     }
 }
 
@@ -3728,12 +3742,14 @@ struct LiveStats {
 pub struct ServerTelemetry {
     stats: Arc<Mutex<LiveStats>>,
     total_tokens_generated: Arc<AtomicU64>,
+    kv_store: Option<Arc<crate::kv_store::KvStore>>,
 }
 
 impl ServerTelemetry {
     pub fn dashboard_sample(&self) -> DashboardSample {
         let now = Instant::now();
         let st = self.stats.lock().map(|g| g.clone()).unwrap_or_default();
+        let disk = self.kv_store.as_ref().map(|k| k.stats()).or(st.prefix.disk);
         let in_flight = st
             .in_flight
             .iter()
@@ -3766,13 +3782,13 @@ impl ServerTelemetry {
             prefix_hits: st.prefix.hits,
             prefix_misses: st.prefix.misses,
             prefix_cached_tokens: st.prefix.cached_tokens_read,
-            disk_enabled: st.prefix.disk.is_some(),
-            disk_entries: st.prefix.disk.map_or(0, |d| d.entries),
-            disk_bytes: st.prefix.disk.map_or(0, |d| d.bytes),
-            disk_cap_bytes: st.prefix.disk.map_or(0, |d| d.cap_bytes),
-            disk_hits: st.prefix.disk.map_or(0, |d| d.hits),
-            disk_misses: st.prefix.disk.map_or(0, |d| d.misses),
-            disk_tokens_restored: st.prefix.disk.map_or(0, |d| d.tokens_restored),
+            disk_enabled: disk.is_some(),
+            disk_entries: disk.map_or(0, |d| d.entries),
+            disk_bytes: disk.map_or(0, |d| d.bytes),
+            disk_cap_bytes: disk.map_or(0, |d| d.cap_bytes),
+            disk_hits: disk.map_or(0, |d| d.hits),
+            disk_misses: disk.map_or(0, |d| d.misses),
+            disk_tokens_restored: disk.map_or(0, |d| d.tokens_restored),
             draft_verified: st.draft.verified,
             draft_accepted: st.draft.accepted,
             draft_replayed: st.draft.replayed,
@@ -3886,6 +3902,10 @@ struct SharedState {
     vision_config: Option<VisionConfig>,
     /// Resolved SSD prefix-cache root when the disk tier is enabled.
     disk_dir: Option<PathBuf>,
+    /// Live handle to the persistent SSD store (for non-stale `/health` & HUD telemetry).
+    kv_store: Option<Arc<crate::kv_store::KvStore>>,
+    /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
+    bound_loopback: bool,
 }
 
 impl SharedState {
@@ -3958,11 +3978,9 @@ impl SharedState {
             .map_err(|_| "inference engine stopped".to_owned())
     }
 
-    fn finish_request(&self, id: &str, r: RequestLog<'_>) {
+    fn finish_request(&self, id: &str, disk_tokens: usize, r: RequestLog<'_>) {
         let tok_s = ui::compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
-        let mut disk_tokens = 0usize;
         if let Ok(mut st) = self.stats.lock() {
-            disk_tokens = st.in_flight.iter().find(|f| f.id == id).map_or(0, |f| f.disk_tokens);
             st.in_flight.retain(|f| f.id != id);
             if st.recent.len() >= 32 {
                 st.recent.pop_front();
@@ -4025,8 +4043,17 @@ impl Server {
             .set_nonblocking(true)
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
-        let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>, usize, Option<PathBuf>), String>>(1);
+        type InitBundle = (
+            ChatTokenizer,
+            bool,
+            Option<String>,
+            usize,
+            Option<VisionConfig>,
+            usize,
+            Option<PathBuf>,
+            Option<Arc<crate::kv_store::KvStore>>,
+        );
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<InitBundle, String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
@@ -4197,6 +4224,7 @@ impl Server {
                     Ok(mut s) => {
                         s.add_stop_ids(&chat_tok.extra_eos_ids());
                         let mut resolved_disk_dir: Option<PathBuf> = None;
+                        let mut opened_kv_store: Option<Arc<crate::kv_store::KvStore>> = None;
                         if cfg_for_thread.prefix_cache_disk_bytes > 0 {
                             let explicit_dir = cfg_for_thread.prefix_cache_dir.is_some();
                             let dir = cfg_for_thread
@@ -4210,8 +4238,9 @@ impl Server {
                             kv_cfg.label = cfg_for_thread.model_name.clone();
                             s.set_disk_min_tokens(cfg_for_thread.prefix_cache_min_tokens);
                             match s.open_disk_cache(kv_cfg) {
-                                Ok(_) => {
+                                Ok(store) => {
                                     resolved_disk_dir = Some(dir);
+                                    opened_kv_store = Some(store);
                                 }
                                 Err(err) if explicit_dir => {
                                     let _ = init_tx.send(Err(format!("failed to open SSD prefix cache: {err}")));
@@ -4243,7 +4272,7 @@ impl Server {
                             st.shared_cache_bytes = model.shared_cache_bytes();
                             st.memory = model.memory_stats();
                         }
-                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public, cfg_for_thread.expert_cache_bytes, resolved_disk_dir)));
+                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public, cfg_for_thread.expert_cache_bytes, resolved_disk_dir, opened_kv_store)));
                         s
                     }
                     Err(e) => {
@@ -4407,8 +4436,8 @@ impl Server {
                                 let ram = sched.prefix_cache_stats().entries;
                                 sched.clear_prefix_cache();
                                 let (files, bytes) = sched.clear_disk_cache();
+                                sync_stats(&sched, &model, clients.len(), total_requests, true);
                                 let _ = ack.send((ram, files, bytes));
-                                stats_dirty = true;
                             }
                         }
                     }
@@ -4520,7 +4549,7 @@ impl Server {
             })
             .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
-        let (tokenizer, draft_active, spec_format, max_model_len, vision_config, resolved_expert_budget, disk_dir) = init_rx
+        let (tokenizer, draft_active, spec_format, max_model_len, vision_config, resolved_expert_budget, disk_dir, kv_store) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
 
@@ -4546,6 +4575,8 @@ impl Server {
             max_model_len,
             vision_config,
             disk_dir,
+            kv_store,
+            bound_loopback: addr.ip().is_loopback(),
         });
 
         Ok(Self {
@@ -4594,11 +4625,15 @@ impl Server {
         ServerTelemetry {
             stats: Arc::clone(&self.shared.stats),
             total_tokens_generated: Arc::clone(&self.shared.total_tokens_generated),
+            kv_store: self.shared.kv_store.clone(),
         }
     }
 
     pub fn stats(&self) -> ServerStats {
-        let st = self.shared.stats.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut st = self.shared.stats.lock().map(|g| g.clone()).unwrap_or_default();
+        if let Some(kv) = &self.shared.kv_store {
+            st.prefix.disk = Some(kv.stats());
+        }
         ServerStats {
             prefix: st.prefix,
             draft: st.draft,
@@ -5207,6 +5242,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") | ("GET", "/") => {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
+            let disk = state.kv_store.as_ref().map(|k| k.stats()).or(st.prefix.disk);
             let template = match state.tokenizer.kind {
                 TemplateKind::Qwen4 => "qwen4",
                 TemplateKind::Qwen35 => "qwen35",
@@ -5246,21 +5282,21 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                         "hits": st.prefix.hits,
                         "misses": st.prefix.misses,
                         "cached_tokens_read": st.prefix.cached_tokens_read,
-                        "disk_enabled": st.prefix.disk.is_some(),
+                        "disk_enabled": disk.is_some(),
                         "disk_dir": state.disk_dir.as_ref().map(|d| d.display().to_string()),
-                        "disk_entries": st.prefix.disk.map_or(0, |d| d.entries),
-                        "disk_bytes": st.prefix.disk.map_or(0, |d| d.bytes),
-                        "disk_cap_bytes": st.prefix.disk.map_or(0, |d| d.cap_bytes),
-                        "disk_hits": st.prefix.disk.map_or(0, |d| d.hits),
-                        "disk_misses": st.prefix.disk.map_or(0, |d| d.misses),
-                        "disk_tokens_restored": st.prefix.disk.map_or(0, |d| d.tokens_restored),
-                        "disk_bytes_read": st.prefix.disk.map_or(0, |d| d.bytes_read),
-                        "disk_bytes_written": st.prefix.disk.map_or(0, |d| d.bytes_written),
-                        "disk_writes": st.prefix.disk.map_or(0, |d| d.writes),
-                        "disk_write_skips": st.prefix.disk.map_or(0, |d| d.write_skips),
-                        "disk_evictions": st.prefix.disk.map_or(0, |d| d.evictions),
-                        "disk_corrupt": st.prefix.disk.map_or(0, |d| d.corrupt),
-                        "disk_pending_writes": st.prefix.disk.map_or(0, |d| d.pending_writes),
+                        "disk_entries": disk.map_or(0, |d| d.entries),
+                        "disk_bytes": disk.map_or(0, |d| d.bytes),
+                        "disk_cap_bytes": disk.map_or(0, |d| d.cap_bytes),
+                        "disk_hits": disk.map_or(0, |d| d.hits),
+                        "disk_misses": disk.map_or(0, |d| d.misses),
+                        "disk_tokens_restored": disk.map_or(0, |d| d.tokens_restored),
+                        "disk_bytes_read": disk.map_or(0, |d| d.bytes_read),
+                        "disk_bytes_written": disk.map_or(0, |d| d.bytes_written),
+                        "disk_writes": disk.map_or(0, |d| d.writes),
+                        "disk_write_skips": disk.map_or(0, |d| d.write_skips),
+                        "disk_evictions": disk.map_or(0, |d| d.evictions),
+                        "disk_corrupt": disk.map_or(0, |d| d.corrupt),
+                        "disk_pending_writes": disk.map_or(0, |d| d.pending_writes),
                     },
                     "expert_cache": {
                         "resident_bytes": st.expert_resident_bytes,
@@ -5337,14 +5373,20 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
             handle_anthropic_count_tokens(&mut stream, &req.body, &state);
         }
         ("POST", "/v1/cache/clear") => {
-            let is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+            let peer_loopback = stream.peer_addr().is_ok_and(|a| match a.ip() {
+                std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            });
+            let is_loopback = state.bound_loopback && peer_loopback;
             if !is_loopback {
                 openai_error(
                     &mut stream,
                     403,
                     "Forbidden",
                     "permission_error",
-                    "cache management is only permitted from loopback clients",
+                    "cache management is only permitted on loopback-bound servers from loopback clients",
                 );
                 return;
             }
@@ -6609,6 +6651,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         let _ = write_sse_data(stream, "[DONE]");
         state.finish_request(
             &req_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/chat/completions",
@@ -6758,6 +6801,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     );
     state.finish_request(
         &req_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/chat/completions",
@@ -7426,6 +7470,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         );
         state.finish_request(
             &resp_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/responses",
@@ -7577,6 +7622,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
     );
     state.finish_request(
         &resp_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/responses",
@@ -7902,6 +7948,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         let _ = write_sse_data(stream, "[DONE]");
         state.finish_request(
             &req_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/completions",
@@ -8016,6 +8063,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
     );
     state.finish_request(
         &req_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/completions",
@@ -8580,6 +8628,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         let _ = write_anthropic_sse(stream, "message_stop", &json!({"type": "message_stop"}));
         state.finish_request(
             &req_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/messages",
@@ -8722,6 +8771,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     );
     state.finish_request(
         &req_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/messages",

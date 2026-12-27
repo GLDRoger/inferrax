@@ -705,3 +705,159 @@ fn server_ssd_prefix_cache_persists_across_restart_and_clear_endpoint_works() {
 
     let _ = fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn server_cache_clear_enforces_loopback_only_ipv4_ipv6_and_blocks_wildcard_bind() {
+    let f = Fixture::new();
+    let make_cfg = |host: &str| {
+        let mut cfg = ServerConfig::new(f.0.clone());
+        cfg.host = host.to_owned();
+        cfg.port = 0;
+        cfg.model_name = "test-model".to_owned();
+        cfg.shared_cache_bytes = 0;
+        cfg.expert_cache_bytes = 0;
+        cfg.max_sequences = 2;
+        cfg.max_model_len = Some(32);
+        cfg.token_budget = 16;
+        cfg.prefix_cache_disk_bytes = 0;
+        cfg
+    };
+
+    // 1. IPv4 loopback `127.0.0.1` -> 200 OK.
+    {
+        let server = unsafe { Server::start(make_cfg("127.0.0.1")) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let h = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 200, "127.0.0.1 cache clear failed: {body}");
+        shutdown.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+
+    // 2. IPv6 loopback `::1` -> 200 OK.
+    if let Ok(server) = unsafe { Server::start(make_cfg("::1")) } {
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let h = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 200, "::1 cache clear failed: {body}");
+        shutdown.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+
+    // 3. Wildcard bind `0.0.0.0` -> MUST refuse `POST /v1/cache/clear` with 403 Forbidden even from 127.0.0.1!
+    {
+        let server = unsafe { Server::start(make_cfg("0.0.0.0")) }.unwrap();
+        let port = server.local_addr().port();
+        let connect_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let shutdown = server.shutdown_handle();
+        let h = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(connect_addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 403, "0.0.0.0 must NEVER expose POST /v1/cache/clear: {body}");
+        shutdown.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn server_health_and_telemetry_show_live_ssd_writes_and_completed_disk_tokens() {
+    let f = Fixture::new();
+    let cache_dir = std::env::temp_dir().join(format!(
+        "emlx-server-live-ssd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    let mut cfg = ServerConfig::new(f.0.clone());
+    cfg.port = 0;
+    cfg.model_name = "test-model".to_owned();
+    cfg.shared_cache_bytes = 0;
+    cfg.expert_cache_bytes = 0;
+    cfg.max_sequences = 2;
+    cfg.max_model_len = Some(48);
+    cfg.token_budget = 32;
+    cfg.prefix_cache_entries = 0;
+    cfg.prefix_cache_dir = Some(cache_dir.clone());
+    cfg.prefix_cache_disk_bytes = 64 << 20;
+    cfg.prefix_cache_min_tokens = 1;
+
+    let server = unsafe { Server::start(cfg) }.unwrap();
+    let addr = server.local_addr();
+    let telemetry = server.telemetry();
+    let shutdown = server.shutdown_handle();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    // Turn 1: queues async SSD snapshot; engine then goes idle.
+    let req1 = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 3,
+        "stream": false
+    })
+    .to_string();
+    let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req1));
+    assert_eq!(st, 200, "body={body}");
+    let reply1 = serde_json::from_str::<Value>(&body).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Poll `/health` while server is IDLE (no second request!): live KvStore stats must update
+    // once the background writer finishes instead of remaining stuck at 0 entries / 1 pending!
+    let mut saw_live = false;
+    for _ in 0..40 {
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        if h["prefix_cache"]["disk_entries"].as_u64().unwrap_or(0) >= 1
+            && h["prefix_cache"]["disk_writes"].as_u64().unwrap_or(0) >= 1
+            && h["prefix_cache"]["disk_pending_writes"].as_u64().unwrap_or(1) == 0
+        {
+            saw_live = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(saw_live, "idle /health must reflect completed background SSD writes live");
+    let dash1 = telemetry.dashboard_sample();
+    assert!(dash1.disk_entries >= 1 && dash1.disk_bytes > 0);
+
+    // Turn 2 hits SSD: CompletedReqView in telemetry MUST record `disk_tokens > 0`!
+    let req2 = json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hello world"},
+            {"role": "assistant", "content": reply1},
+            {"role": "user", "content": "hello"}
+        ],
+        "max_tokens": 3,
+        "stream": false
+    })
+    .to_string();
+    let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req2));
+    assert_eq!(st, 200, "body={body}");
+    let dash2 = telemetry.dashboard_sample();
+    let last = dash2.recent.last().expect("completed request recorded in telemetry");
+    assert!(
+        last.disk_tokens > 0 && last.disk_tokens == last.cached_tokens,
+        "completed request telemetry lost disk_tokens: {last:?}"
+    );
+
+    // Clear cache -> immediate `/health` must synchronously observe 0 entries.
+    let (st, _, _) = http_call(addr, "POST", "/v1/cache/clear", None);
+    assert_eq!(st, 200);
+    let (st, _, body) = http_call(addr, "GET", "/health", None);
+    assert_eq!(st, 200);
+    let h: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(h["prefix_cache"]["ram_entries"], 0);
+    assert_eq!(h["prefix_cache"]["disk_entries"], 0);
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&cache_dir);
+}

@@ -371,6 +371,7 @@ impl<'a> Scheduler<'a> {
 
     /// Delete every persisted SSD prefix state of this model. Returns `(files, bytes)`.
     pub fn clear_disk_cache(&mut self) -> (usize, u64) {
+        self.disk_last_export = 0;
         self.kv_store.as_ref().map_or((0, 0), |s| s.clear())
     }
 
@@ -642,6 +643,13 @@ impl<'a> Scheduler<'a> {
                 best = best.max(e.tokens.len());
             } else if let Some(sp) = e.snapshots.iter().map(|s| s.pos()).filter(|&sp| sp > 0 && sp <= lcp && sp < tokens.len() && sp <= e.tokens.len()).max() {
                 best = best.max(sp);
+            }
+        }
+        if let Some(store) = &self.kv_store {
+            let limit = self.context_limit.min(tokens.len().saturating_sub(1));
+            let disk_best = store.best_indexed_prefix_len(tokens, image_keys, limit);
+            if best == 0 || disk_best >= best.saturating_add(self.disk_min_gain.max(1)) {
+                best = best.max(disk_best);
             }
         }
         best
@@ -965,9 +973,14 @@ impl<'a> Scheduler<'a> {
         let store = self.kv_store.clone()?;
         let limit = self.context_limit.min(tokens.len().saturating_sub(1));
         // A corrupt or concurrently evicted file is dropped from the index, so a
-        // retry falls through to the next-longest valid prefix.
+        // retry falls through to the next-longest valid prefix. Stop immediately
+        // if a non-corrupt transient error leaves the same hit at the head.
+        let mut last_hit_id: Option<u64> = None;
         for _ in 0..3 {
             let Some(hit) = store.lookup_bounded(tokens, keys, limit) else { break };
+            if last_hit_id == Some(hit.id) {
+                break;
+            }
             if ram_len > 0 && hit.len() < ram_len.saturating_add(self.disk_min_gain.max(1)) {
                 return None;
             }
@@ -983,6 +996,7 @@ impl<'a> Scheduler<'a> {
             let (decoder, n) = match restored {
                 Ok(v) => v,
                 Err(e) => {
+                    last_hit_id = Some(hit.id);
                     eprintln!("warning: SSD prefix-cache restore of {} tokens failed for {id}: {e}; falling back", hit.len());
                     continue;
                 }
@@ -1014,6 +1028,11 @@ impl<'a> Scheduler<'a> {
         }
         let Some(mut decoder) = seq.decoder.take() else { return };
         if decoder.position() != Some(seq.computed) {
+            return;
+        }
+        // Never cache (in RAM or SSD) a partial mid-prefill state that splits an image span:
+        // dropping the straddling `ImageSpanKey` would label half-an-image KV as text-only!
+        if seq.image_keys.iter().any(|k| k.start < seq.computed && k.start + k.n_tokens > seq.computed) {
             return;
         }
         // Keep the whole multi-turn prefix warm on SSD (turn end / cancel).
@@ -1061,7 +1080,11 @@ impl<'a> Scheduler<'a> {
         decoder: Decoder<'a>,
         mut snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
     ) {
-        if self.prefix_cache_cap == 0 || tokens.is_empty() || decoder.position() != Some(tokens.len()) {
+        if self.prefix_cache_cap == 0
+            || tokens.is_empty()
+            || decoder.position() != Some(tokens.len())
+            || image_keys.iter().any(|k| k.start < tokens.len() && k.start + k.n_tokens > tokens.len())
+        {
             return;
         }
         let retained_keys: Vec<ImageSpanKey> = image_keys
@@ -1319,11 +1342,14 @@ impl<'a> Scheduler<'a> {
                         .collect();
                     let disk_cps: Vec<usize> = self.sequences.get(&plan.handles[first])
                         .map_or_else(Vec::new, |seq| self.disk_points(seq, &single_cps));
+                    let seq_ref = &self.sequences[&plan.handles[first]];
                     let (dec, toks) = &mut active[0];
                     let res = self.ordinary_with_checkpoints(
                         dec,
                         toks,
-                        self.sequences[&plan.handles[first]].computed,
+                        seq_ref.computed,
+                        &seq_ref.fed_tokens,
+                        &seq_ref.image_keys,
                         emits[0],
                         capture_layers,
                         &single_cps,
@@ -1457,7 +1483,6 @@ impl<'a> Scheduler<'a> {
                                     for (cp, exp) in mid_exports.drain(..) {
                                         if sequence.fed_tokens.len() >= cp && exp.pos == cp {
                                             let eph = !sequence.disk_checkpoints.contains(&cp);
-                                            sequence.disk_last = sequence.disk_last.max(cp);
                                             disk_mid.push((sequence.fed_tokens[..cp].to_vec(), sequence.image_keys.clone(), exp, eph));
                                         }
                                     }
@@ -1498,8 +1523,8 @@ impl<'a> Scheduler<'a> {
                                 {
                                     let semantic = sequence.disk_checkpoints.contains(&c);
                                     let periodic = sequence.prompt_len >= 2 * self.disk_interval
-                                        && c - sequence.disk_last >= self.disk_interval
-                                        && sequence.prompt_len - c >= 1024;
+                                        && c.saturating_sub(sequence.disk_last) >= self.disk_interval
+                                        && sequence.prompt_len.saturating_sub(c) >= 1024;
                                     if c == sequence.prompt_len || semantic || periodic {
                                         // Prompt ends stay (next turns that strip reasoning rewind
                                         // here); periodic progress points are superseded.
@@ -1543,7 +1568,11 @@ impl<'a> Scheduler<'a> {
                         }
                         if !disk_mid.is_empty() || disk_end.is_some() {
                             for (toks, keys, exp, eph) in disk_mid {
-                                self.submit_export(&toks, &keys, exp, eph);
+                                if self.submit_export(&toks, &keys, exp, eph) {
+                                    if let Some(seq) = self.sequences.get_mut(&handle) {
+                                        seq.disk_last = seq.disk_last.max(toks.len());
+                                    }
+                                }
                             }
                             if let Some((toks, keys, eph)) = disk_end {
                                 let ok = self.persist_to_disk(&mut decoder, &toks, &keys, eph);
@@ -1725,11 +1754,14 @@ impl<'a> Scheduler<'a> {
         }).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ordinary_with_checkpoints(
         &self,
         decoder: &mut Decoder<'a>,
         tokens: &[u32],
         start_pos: usize,
+        fed_prefix: &[u32],
+        image_keys: &[ImageSpanKey],
         emit: bool,
         capture_layers: Option<&[usize]>,
         checkpoints: &[usize],
@@ -1754,18 +1786,40 @@ impl<'a> Scheduler<'a> {
             }
             captured_all.extend(cap);
             let mut exported = false;
-            if disk_at.contains(&cp) && self.kv_store.as_ref().is_some_and(|s| s.has_room(self.disk_last_export)) {
-                if let Some(exp) = decoder.export_state() {
-                    exports_out.push((cp, exp));
-                    exported = true;
+            let splits_image = image_keys.iter().any(|k| k.start < cp && k.start + k.n_tokens > cp);
+            if disk_at.contains(&cp) && !splits_image {
+                if let Some(store) = &self.kv_store {
+                    let already = if fed_prefix.len() == start_pos {
+                        let mut full = Vec::with_capacity(cp);
+                        full.extend_from_slice(fed_prefix);
+                        full.extend_from_slice(&tokens[..next_rel]);
+                        let keys: Vec<ImageSpanKey> = image_keys
+                            .iter()
+                            .copied()
+                            .filter(|k| k.start + k.n_tokens <= cp)
+                            .collect();
+                        store.contains(&full, &keys)
+                    } else {
+                        false
+                    };
+                    if already {
+                        exported = true;
+                    } else if store.has_room(self.disk_last_export) {
+                        if let Some(exp) = decoder.export_state() {
+                            exports_out.push((cp, exp));
+                            exported = true;
+                        }
+                    } else {
+                        store.submit_skipped();
+                    }
                 }
             }
-            if self.prefix_cache_cap > 0 && !exported {
+            if self.prefix_cache_cap > 0 && !exported && !splits_image {
                 if let Some(snap) = decoder.snapshot_prompt() {
                     snaps_out.push(snap);
                 }
             }
-            if clone_at.contains(&cp) {
+            if clone_at.contains(&cp) && !splits_image {
                 if let Some(cloned) = decoder.clone_live() {
                     clones_out.push((cp, cloned));
                 }

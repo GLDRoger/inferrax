@@ -19,13 +19,13 @@
 
 use crate::vision::ImageSpanKey;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// File magic: `IRXKV001`.
@@ -358,7 +358,7 @@ fn encode_header(
     label: &str,
     payload_crc: u32,
 ) -> Vec<u8> {
-    let label = &label.as_bytes()[..label.len().min(MAX_LABEL)];
+    let label = &label.as_bytes()[..label.floor_char_boundary(MAX_LABEL)];
     let mut var = Vec::with_capacity(tokens.len() * 4 + image_keys.len() * 24 + buffer_lens.len() * 8 + meta.len() + label.len());
     for &t in tokens { var.extend_from_slice(&t.to_le_bytes()); }
     for k in image_keys {
@@ -371,7 +371,7 @@ fn encode_header(
     var.extend_from_slice(label);
     let header_len = pad(FIXED + var.len());
     var.resize(header_len - FIXED, 0);
-    let payload_len: u64 = buffer_lens.iter().sum();
+    let payload_len: u64 = buffer_lens.iter().copied().fold(0u64, u64::saturating_add);
     let mut h = vec![0u8; FIXED];
     h[0..8].copy_from_slice(MAGIC);
     h[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -432,8 +432,8 @@ fn parse_var(h: &[u8; FIXED], var: &[u8], header_len: u64, payload_len: u64) -> 
         return Err("header field out of range".into());
     }
     let need = n_tokens * 4 + n_keys * 24 + n_bufs * 8 + meta_len + label_len;
-    if need > var.len() {
-        return Err("header body truncated".into());
+    if need > var.len() || var.len() != pad(FIXED + need) - FIXED {
+        return Err("header body size mismatch".into());
     }
     let mut o = 0;
     let tokens: Vec<u32> = (0..n_tokens).map(|i| le_u32(var, i * 4)).collect();
@@ -480,9 +480,9 @@ fn parse_var(h: &[u8; FIXED], var: &[u8], header_len: u64, payload_len: u64) -> 
     })
 }
 
-fn open_nofollow(path: &Path, write: bool) -> std::io::Result<File> {
+fn open_nofollow(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
-    opts.read(!write).write(write);
+    opts.read(true);
     #[cfg(target_os = "macos")]
     {
         // O_NOFOLLOW from <sys/fcntl.h> on macOS.
@@ -493,12 +493,16 @@ fn open_nofollow(path: &Path, write: bool) -> std::io::Result<File> {
 
 /// Read and validate only the header of a snapshot file (never the payload).
 pub fn read_header(path: &Path) -> Result<SnapshotHeader, String> {
-    let mut f = open_nofollow(path, false).map_err(|e| e.to_string())?;
+    let mut f = open_nofollow(path).map_err(|e| e.to_string())?;
     read_header_from(&mut f)
 }
 
 fn read_header_from(f: &mut File) -> Result<SnapshotHeader, String> {
-    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("not a regular file".into());
+    }
+    let file_len = meta.len();
     let mut fixed = [0u8; FIXED];
     f.read_exact(&mut fixed).map_err(|e| format!("short header: {e}"))?;
     let (header_len, payload_len) = parse_fixed(&fixed, file_len)?;
@@ -699,7 +703,6 @@ struct Shared {
     queue_cv: Condvar,
     idle_cv: Condvar,
     counters: Counters,
-    tmp_seq: AtomicU64,
 }
 
 /// Result of a successful prefix lookup.
@@ -727,15 +730,63 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TMPS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn active_tmps() -> &'static Mutex<HashSet<String>> {
+    ACTIVE_TMPS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct ActiveTmpGuard(String);
+impl ActiveTmpGuard {
+    fn register(name: String) -> Self {
+        lock(active_tmps()).insert(name.clone());
+        Self(name)
+    }
+}
+impl Drop for ActiveTmpGuard {
+    fn drop(&mut self) {
+        lock(active_tmps()).remove(&self.0);
+    }
+}
+
 fn is_tmp(name: &str) -> bool { name.starts_with(".tmp.") }
 
 /// Remove a temp file left by a crashed writer (any PID, older than `STALE_TMP`)
-/// or by an earlier process that reused our PID.
+/// or by an earlier process that reused our PID — never deleting an active in-process
+/// writer's temp file or a fresh/future-mtime temp file from another live process.
 fn stale_tmp(name: &str, meta: &fs::Metadata) -> bool {
+    if lock(active_tmps()).contains(name) {
+        return false;
+    }
     let pid = std::process::id().to_string();
     let ours = name.strip_prefix(".tmp.").and_then(|r| r.split('.').next()) == Some(pid.as_str());
-    let age = meta.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or(Duration::MAX);
-    ours || age >= STALE_TMP
+    let old = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|a| a >= STALE_TMP);
+    ours || old
+}
+
+fn ensure_private_dir(root: &Path, dir: &Path) -> Result<(), String> {
+    if let Ok(m) = fs::symlink_metadata(root) {
+        if m.file_type().is_symlink() {
+            return Err(format!("refusing symlinked prefix-cache root: {}", root.display()));
+        }
+        if !m.file_type().is_dir() {
+            return Err(format!("prefix-cache root is not a directory: {}", root.display()));
+        }
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for d in [root, dir] {
+        let m = fs::symlink_metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        if m.file_type().is_symlink() || !m.file_type().is_dir() {
+            return Err(format!("refusing symlinked or non-directory prefix-cache path: {}", d.display()));
+        }
+        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 impl KvStore {
@@ -743,33 +794,20 @@ impl KvStore {
     /// snapshots from headers only. Corrupt files and stale temp files are removed.
     pub fn open(cfg: KvStoreConfig, fingerprint: Fingerprint) -> Result<Self, String> {
         let root = cfg.dir.clone();
-        if let Ok(m) = fs::symlink_metadata(&root) {
-            if m.file_type().is_symlink() {
-                return Err(format!("refusing symlinked prefix-cache root: {}", root.display()));
-            }
-        }
         let dir = root.join(fingerprint.dir_name());
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if let Ok(m) = fs::symlink_metadata(&dir) {
-            if m.file_type().is_symlink() {
-                return Err(format!("refusing symlinked prefix-cache directory: {}", dir.display()));
-            }
-        }
-        for d in [&root, &dir] {
-            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(&root, &dir)?;
         let counters = Counters {
             hits: AtomicU64::new(0), misses: AtomicU64::new(0), tokens_restored: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0), bytes_written: AtomicU64::new(0), writes: AtomicU64::new(0),
             write_skips: AtomicU64::new(0), evictions: AtomicU64::new(0), corrupt: AtomicU64::new(0),
         };
         let mut index = Index { entries: Vec::new(), foreign: Vec::new(), next_id: 1, clock: 0 };
-        // Own snapshots: header-only scan (never follow symlinks).
+        // Own snapshots: header-only scan (never follow symlinks or hardlinks).
         for item in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
             let path = item.path();
             let name = item.file_name().to_string_lossy().into_owned();
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-            if !meta.file_type().is_file() {
+            if !meta.file_type().is_file() || meta.nlink() > 1 {
                 continue;
             }
             if is_tmp(&name) {
@@ -781,18 +819,28 @@ impl KvStore {
             if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
                 continue;
             }
-            if meta.len() > cfg.cap_bytes {
+            let mut f = match open_nofollow(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            };
+            let Ok(fmeta) = f.metadata() else { continue };
+            if !fmeta.file_type().is_file() || fmeta.nlink() > 1 {
+                continue;
+            }
+            if fmeta.len() > cfg.cap_bytes {
                 eprintln!(
                     "warning: removing oversized prefix-cache file {} ({} > cap {})",
                     path.display(),
-                    meta.len(),
+                    fmeta.len(),
                     cfg.cap_bytes
                 );
-                counters.evictions.fetch_add(1, Ordering::Relaxed);
-                let _ = fs::remove_file(&path);
+                if fs::remove_file(&path).is_ok() {
+                    counters.evictions.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
-            match read_header(&path) {
+            match read_header_from(&mut f) {
                 Ok(h) if h.fingerprint == fingerprint
                     && entry_name(&h.tokens, &h.image_keys) == name
                     && !h.tokens.is_empty()
@@ -805,8 +853,8 @@ impl KvStore {
                         name,
                         tokens: h.tokens.into(),
                         image_keys: h.image_keys,
-                        bytes: meta.len(),
-                        last_used: mtime_ms(&meta),
+                        bytes: fmeta.len(),
+                        last_used: mtime_ms(&fmeta),
                         ephemeral: h.ephemeral,
                     });
                 }
@@ -838,7 +886,6 @@ impl KvStore {
             queue_cv: Condvar::new(),
             idle_cv: Condvar::new(),
             counters,
-            tmp_seq: AtomicU64::new(0),
         });
         shared.enforce_cap(None);
         let worker = Arc::clone(&shared);
@@ -860,7 +907,10 @@ impl KvStore {
             (idx.entries.len(), idx.own_bytes())
         };
         let c = &self.shared.counters;
-        let pending = lock(&self.shared.queue).jobs.len();
+        let pending = {
+            let q = lock(&self.shared.queue);
+            q.jobs.len() + usize::from(q.busy)
+        };
         KvStoreStats {
             entries,
             bytes,
@@ -929,6 +979,28 @@ impl KvStore {
         Some(DiskHit { id: best.id, tokens: Arc::clone(&best.tokens), image_keys: best.image_keys.clone(), bytes: best.bytes })
     }
 
+    /// Longest indexed prefix of `tokens` up to `max_len` without blocking on in-flight writes.
+    pub(crate) fn best_indexed_prefix_len(
+        &self,
+        tokens: &[u32],
+        image_keys: &[ImageSpanKey],
+        max_len: usize,
+    ) -> usize {
+        let cap_len = max_len.min(tokens.len().saturating_sub(1));
+        if cap_len == 0 {
+            return 0;
+        }
+        let idx = lock(&self.shared.index);
+        idx.entries
+            .iter()
+            .filter(|e| e.tokens.len() <= cap_len)
+            .filter(|e| tokens[..e.tokens.len()] == e.tokens[..])
+            .filter(|e| multimodal_lcp(tokens, image_keys, &e.tokens, &e.image_keys) == e.tokens.len())
+            .map(|e| e.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Longest common prefix of `tokens` with any indexed entry (diagnostics only).
     pub fn best_lcp(&self, tokens: &[u32], image_keys: &[ImageSpanKey]) -> usize {
         let idx = lock(&self.shared.index);
@@ -989,15 +1061,27 @@ impl KvStore {
             || n > MAX_BUFFERS
             || meta.len() > MAX_META
             || image_keys.len() > MAX_IMAGE_KEYS
+            || image_keys.iter().any(|k| k.start.checked_add(k.n_tokens).is_none_or(|e| e > tokens.len()))
             || (0..n).any(|i| payload.bytes(i).is_empty())
         {
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let payload_bytes: u64 = (0..n).map(|i| payload.bytes(i).len() as u64).sum();
+        let Some(payload_bytes) = (0..n).try_fold(0u64, |acc, i| acc.checked_add(payload.bytes(i).len() as u64)) else {
+            self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if payload_bytes > MAX_PAYLOAD {
+            self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let bytes = payload_bytes.saturating_add(meta.len() as u64);
-        let label_len = self.shared.label.len().min(MAX_LABEL);
+        let label_len = self.shared.label.floor_char_boundary(MAX_LABEL);
         let var_len = tokens.len() * 4 + image_keys.len() * 24 + n * 8 + meta.len() + label_len;
+        if var_len > MAX_VAR {
+            self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let est_total = (pad(FIXED + var_len) as u64).saturating_add(payload_bytes);
         if est_total > self.shared.cap || bytes > self.shared.queue_cap {
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
@@ -1009,11 +1093,7 @@ impl KvStore {
         let is_superseded = |j: &Job| -> bool {
             (j.ephemeral
                 && j.tokens.len() < tokens.len()
-                && tokens.starts_with(&j.tokens)
-                && image_keys
-                    .iter()
-                    .filter(|k| k.start + k.n_tokens <= j.tokens.len())
-                    .eq(j.image_keys.iter()))
+                && multimodal_lcp(&tokens, &image_keys, &j.tokens, &j.image_keys) == j.tokens.len())
                 || (j.tokens == tokens && j.image_keys == image_keys)
         };
         let mut freed_jobs = 0usize;
@@ -1094,18 +1174,12 @@ impl KvStore {
             e.name.clone()
         };
         let path = self.shared.dir.join(&name);
-        match self.load_path(&path, hit, expected_kind, max_tokens, alloc) {
-            Ok(v) => {
-                // Persist LRU order across restarts without following symlinks.
-                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
-                    if let Ok(f) = open_nofollow(&path, true) {
-                        let _ = f.set_modified(SystemTime::now());
-                    }
+        match self.load_path(&path, &name, hit, expected_kind, max_tokens, alloc) {
+            Ok(v) => Ok(v),
+            Err((err, forget_entry, corrupt)) => {
+                if forget_entry {
+                    self.forget(hit.id);
                 }
-                Ok(v)
-            }
-            Err((err, corrupt)) => {
-                self.forget(hit.id);
                 if corrupt {
                     eprintln!("warning: removing corrupt prefix-cache file {}: {err}", path.display());
                     self.shared.counters.corrupt.fetch_add(1, Ordering::Relaxed);
@@ -1119,55 +1193,68 @@ impl KvStore {
     fn load_path<S: PayloadSink>(
         &self,
         path: &Path,
+        expected_name: &str,
         hit: &DiskHit,
         expected_kind: Option<u32>,
         max_tokens: Option<usize>,
         alloc: impl FnOnce(&SnapshotHeader) -> Option<S>,
-    ) -> Result<(SnapshotHeader, S), (String, bool)> {
-        let lmeta = fs::symlink_metadata(path).map_err(|e| (format!("{}: {e}", path.display()), false))?;
-        if !lmeta.file_type().is_file() {
-            return Err(("refusing non-regular or symlinked snapshot".into(), false));
+    ) -> Result<(SnapshotHeader, S), (String, bool, bool)> {
+        let lmeta = fs::symlink_metadata(path).map_err(|e| (format!("{}: {e}", path.display()), true, false))?;
+        if !lmeta.file_type().is_file() || lmeta.nlink() > 1 {
+            return Err(("refusing non-regular, symlinked, or hardlinked snapshot".into(), true, false));
         }
         if lmeta.len() > self.shared.cap {
-            return Err((format!("snapshot size {} exceeds disk cap {}", lmeta.len(), self.shared.cap), true));
+            return Err((format!("snapshot size {} exceeds disk cap {}", lmeta.len(), self.shared.cap), true, true));
         }
-        let mut f = open_nofollow(path, false).map_err(|e| (format!("{}: {e}", path.display()), false))?;
-        let header = read_header_from(&mut f).map_err(|e| (e, true))?;
+        let mut f = open_nofollow(path).map_err(|e| (format!("{}: {e}", path.display()), true, false))?;
+        let fmeta = f.metadata().map_err(|e| (format!("{}: {e}", path.display()), true, false))?;
+        if !fmeta.file_type().is_file() || fmeta.nlink() > 1 {
+            return Err(("refusing non-regular, symlinked, or hardlinked snapshot".into(), true, false));
+        }
+        if fmeta.len() > self.shared.cap {
+            return Err((format!("snapshot size {} exceeds disk cap {}", fmeta.len(), self.shared.cap), true, true));
+        }
+        let header = read_header_from(&mut f).map_err(|e| (e, true, true))?;
         if header.fingerprint != self.shared.fingerprint {
-            return Err(("fingerprint mismatch".into(), true));
+            return Err(("fingerprint mismatch".into(), true, true));
+        }
+        if entry_name(&header.tokens, &header.image_keys) != expected_name {
+            return Err(("snapshot filename/header mismatch".into(), true, true));
         }
         if header.header_len.saturating_add(header.payload_len) > self.shared.cap {
-            return Err(("snapshot exceeds disk cap".into(), true));
+            return Err(("snapshot exceeds disk cap".into(), true, true));
         }
         if let Some(kind) = expected_kind {
             if header.kind != kind {
-                return Err((format!("snapshot kind {} does not match expected {kind}", header.kind), true));
+                return Err((format!("snapshot kind {} does not match expected {kind}", header.kind), true, true));
             }
         }
         if let Some(limit) = max_tokens {
             if header.tokens.len() > limit {
-                return Err(("snapshot exceeds decoder context limit".into(), false));
+                return Err(("snapshot exceeds decoder context limit".into(), false, false));
             }
         }
         if header.tokens[..] != hit.tokens[..] || header.image_keys != hit.image_keys {
-            return Err(("snapshot replaced concurrently".into(), false));
+            return Err(("snapshot replaced concurrently".into(), true, false));
         }
-        let mut sink = alloc(&header).ok_or_else(|| ("failed to allocate restore buffers".to_owned(), false))?;
+        let mut sink = alloc(&header).ok_or_else(|| ("failed to allocate restore buffers".to_owned(), false, false))?;
         if sink.count() != header.buffer_lens.len() {
-            return Err(("restore buffer count mismatch".into(), false));
+            return Err(("restore buffer count mismatch".into(), false, false));
         }
         let mut crc = 0u32;
         for (i, &len) in header.buffer_lens.iter().enumerate() {
             let dst = sink.bytes_mut(i);
             if dst.len() as u64 != len {
-                return Err(("restore buffer length mismatch".into(), false));
+                return Err(("restore buffer length mismatch".into(), false, false));
             }
-            f.read_exact(dst).map_err(|e| (format!("truncated payload: {e}"), true))?;
+            f.read_exact(dst).map_err(|e| (format!("truncated payload: {e}"), true, true))?;
             crc = crc32c_update(crc, dst);
         }
         if crc != header.payload_crc {
-            return Err(("payload checksum mismatch".into(), true));
+            return Err(("payload checksum mismatch".into(), true, true));
         }
+        // Persist LRU order across restarts directly on the verified open fd (TOCTOU-free).
+        let _ = f.set_modified(SystemTime::now());
         self.shared.counters.bytes_read.fetch_add(header.header_len + header.payload_len, Ordering::Relaxed);
         Ok((header, sink))
     }
@@ -1206,6 +1293,23 @@ impl KvStore {
                 bytes += e.bytes;
             }
         }
+        // Also remove any peer-written snapshots left in this model's directory.
+        if let Ok(rd) = fs::read_dir(&self.shared.dir) {
+            for f in rd.flatten() {
+                let p = f.path();
+                if p.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+                if !meta.file_type().is_file() || meta.nlink() > 1 {
+                    continue;
+                }
+                if fs::remove_file(&p).is_ok() {
+                    n += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
         (n, bytes)
     }
 }
@@ -1240,11 +1344,13 @@ fn scan_foreign(root: &Path, own: &Path) -> Vec<Foreign> {
             let fp = f.path();
             let name = f.file_name().to_string_lossy().into_owned();
             let Ok(meta) = fs::symlink_metadata(&fp) else { continue };
-            if !meta.file_type().is_file() {
+            if !meta.file_type().is_file() || meta.nlink() > 1 {
                 continue;
             }
             if is_tmp(&name) {
-                if meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a >= STALE_TMP) {
+                if !lock(active_tmps()).contains(&name)
+                    && meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a >= STALE_TMP)
+                {
                     let _ = fs::remove_file(&fp);
                 }
                 continue;
@@ -1302,13 +1408,15 @@ impl Shared {
         }
         let header = encode_header(&self.fingerprint, job.kind, job.ephemeral, &job.tokens, &job.image_keys,
             &lens, &job.meta, &self.label, crc);
-        let total = header.len() as u64 + lens.iter().sum::<u64>();
+        let total = (header.len() as u64).saturating_add(lens.iter().copied().fold(0u64, u64::saturating_add));
         if total > self.cap {
             return Err(format!("snapshot of {total} bytes exceeds disk cap {}", self.cap));
         }
-        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        ensure_private_dir(&self.root, &self.dir)?;
         let name = entry_name(&job.tokens, &job.image_keys);
-        let tmp = self.dir.join(format!(".tmp.{}.{}", std::process::id(), self.tmp_seq.fetch_add(1, Ordering::Relaxed)));
+        let tmp_name = format!(".tmp.{}.{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
+        let _tmp_guard = ActiveTmpGuard::register(tmp_name.clone());
+        let tmp = self.dir.join(&tmp_name);
         let result = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
             f.write_all(&header)?;
@@ -1340,8 +1448,9 @@ impl Shared {
             // Drop ephemeral intra-prompt checkpoints superseded by this longer prefix.
             let mut superseded = Vec::new();
             idx.entries.retain(|e| {
-                let keep = !(e.ephemeral && e.tokens.len() < job.tokens.len() && job.tokens.starts_with(&e.tokens)
-                    && job.image_keys.iter().filter(|k| k.start + k.n_tokens <= e.tokens.len()).eq(e.image_keys.iter()));
+                let keep = !(e.ephemeral
+                    && e.tokens.len() < job.tokens.len()
+                    && multimodal_lcp(&job.tokens, &job.image_keys, &e.tokens, &e.image_keys) == e.tokens.len());
                 if !keep {
                     superseded.push(e.name.clone());
                 }
@@ -1371,44 +1480,73 @@ impl Shared {
     /// total bytes under the root fit the hard cap. `keep` is evicted last.
     fn enforce_cap(&self, keep: Option<u64>) {
         let mut idx = lock(&self.index);
-        let total = |idx: &Index| idx.own_bytes() + idx.foreign.iter().map(|f| f.bytes).sum::<u64>();
-        if total(&idx) <= self.cap {
-            return;
-        }
-        // Other processes may have changed foreign directories: refresh sizes first.
+        // Reconcile our own index against disk: drop ghosts deleted by other processes
+        // or `cache clear`, refresh sizes, and discover peer-written files in `self.dir`.
+        let mut known_names = HashSet::with_capacity(idx.entries.len());
+        idx.entries.retain_mut(|e| {
+            let p = self.dir.join(&e.name);
+            let Ok(m) = fs::symlink_metadata(&p) else { return false };
+            if !m.file_type().is_file() || m.nlink() > 1 {
+                return false;
+            }
+            e.bytes = m.len();
+            known_names.insert(e.name.clone());
+            true
+        });
         idx.foreign = scan_foreign(&self.root, &self.dir);
+        if let Ok(files) = fs::read_dir(&self.dir) {
+            for f in files.flatten() {
+                let fp = f.path();
+                let name = f.file_name().to_string_lossy().into_owned();
+                if known_names.contains(&name) || fp.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&fp) else { continue };
+                if !meta.file_type().is_file() || meta.nlink() > 1 {
+                    continue;
+                }
+                idx.foreign.push(Foreign { path: fp, bytes: meta.len(), mtime: mtime_ms(&meta) });
+            }
+        }
+        let total = |idx: &Index| {
+            idx.own_bytes()
+                .saturating_add(idx.foreign.iter().map(|f| f.bytes).fold(0u64, u64::saturating_add))
+        };
         while total(&idx) > self.cap {
             let own = idx.entries.iter().enumerate()
                 .filter(|(_, e)| Some(e.id) != keep)
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(i, e)| (i, e.last_used));
             let foreign = idx.foreign.iter().enumerate().min_by_key(|(_, f)| f.mtime).map(|(i, f)| (i, f.mtime));
-            match (own, foreign) {
+            let removed = match (own, foreign) {
                 (Some((i, t)), Some((_, ft))) if t <= ft => {
                     let e = idx.entries.remove(i);
-                    let _ = fs::remove_file(self.dir.join(&e.name));
+                    fs::remove_file(self.dir.join(&e.name)).is_ok()
                 }
                 (_, Some((j, _))) => {
                     let f = idx.foreign.remove(j);
-                    let _ = fs::remove_file(&f.path);
+                    fs::remove_file(&f.path).is_ok()
                 }
                 (Some((i, _)), None) => {
                     let e = idx.entries.remove(i);
-                    let _ = fs::remove_file(self.dir.join(&e.name));
+                    fs::remove_file(self.dir.join(&e.name)).is_ok()
                 }
                 (None, None) => {
                     // Only `keep` remains and it alone exceeds the cap.
                     if let Some(k) = keep {
                         if let Some(i) = idx.entries.iter().position(|e| e.id == k) {
                             let e = idx.entries.remove(i);
-                            let _ = fs::remove_file(self.dir.join(&e.name));
-                            self.counters.evictions.fetch_add(1, Ordering::Relaxed);
+                            if fs::remove_file(self.dir.join(&e.name)).is_ok() {
+                                self.counters.evictions.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                     break;
                 }
+            };
+            if removed {
+                self.counters.evictions.fetch_add(1, Ordering::Relaxed);
             }
-            self.counters.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1449,7 +1587,7 @@ pub fn summarize_dir(root: &Path) -> Vec<DirModelSummary> {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-            if !meta.file_type().is_file() {
+            if !meta.file_type().is_file() || meta.nlink() > 1 {
                 continue;
             }
             s.entries += 1;
@@ -1470,12 +1608,15 @@ pub fn summarize_dir(root: &Path) -> Vec<DirModelSummary> {
     out
 }
 
-/// Delete all snapshot and temp files under `root` (only files this cache owns).
-/// Refuses to follow a symlinked root directory.
+/// Delete all snapshot and stale temp files under `root` (only files this cache owns).
+/// Refuses to follow a symlinked root directory or delete active live-process temp files.
 pub fn clear_dir(root: &Path) -> Result<(usize, u64), String> {
     if let Ok(m) = fs::symlink_metadata(root) {
         if m.file_type().is_symlink() {
             return Err(format!("refusing to clear symlinked cache directory: {}", root.display()));
+        }
+        if !m.file_type().is_dir() {
+            return Err(format!("cache path is not a directory: {}", root.display()));
         }
     } else {
         return Ok((0, 0));
@@ -1492,11 +1633,12 @@ pub fn clear_dir(root: &Path) -> Result<(usize, u64), String> {
         for f in files.flatten() {
             let p = f.path();
             let Ok(ft) = fs::symlink_metadata(&p) else { continue };
-            if !ft.file_type().is_file() {
+            if !ft.file_type().is_file() || ft.nlink() > 1 {
                 continue;
             }
             let name = f.file_name().to_string_lossy().into_owned();
-            let ours = p.extension().and_then(|e| e.to_str()) == Some(EXTENSION) || is_tmp(&name);
+            let ours = p.extension().and_then(|e| e.to_str()) == Some(EXTENSION)
+                || (is_tmp(&name) && stale_tmp(&name, &ft));
             if !ours {
                 continue;
             }
