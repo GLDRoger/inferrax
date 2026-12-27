@@ -590,6 +590,8 @@ fn scheduler_ssd_prefix_cache_restores_across_restart_bit_for_bit() {
         s.flush_disk_cache();
         let st = s.prefix_cache_stats();
         assert_eq!(st.entries, 0, "no warm decoder kept in RAM");
+        assert_eq!(st.hits, 0);
+        assert_eq!(st.misses, 1, "cold miss in SSD-only mode must increment prefix_misses");
         let disk = st.disk.unwrap();
         // system checkpoint (2), prompt end (6) and turn end (8 = prompt + 2 fed outputs).
         assert_eq!(disk.entries, 3, "{disk:?}");
@@ -713,4 +715,162 @@ fn scheduler_ssd_tier_complements_ram_tier_and_spills_on_eviction() {
     let (n, _) = s.clear_disk_cache();
     assert!(n >= 1);
     assert!(dir.files().is_empty());
+}
+
+#[test]
+fn scheduler_oversized_export_never_bricks_smaller_ssd_snapshots() {
+    // Regression test: if one export exceeds the disk cap or writer queue cap,
+    // `disk_last_export` must NOT stay poisoned above the limit and permanently
+    // disable SSD persistence for all smaller future prompts.
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+
+    // Measure exact file & export size of a short prompt vs a long prompt.
+    let short_p = vec![0, 1, 0, 1];
+    let long_p: Vec<u32> = (0..40).map(|i| (i % 2) as u32).collect();
+
+    let probe_dir = DiskDir::new("probe");
+    let (short_file_len, long_file_len) = {
+        let mut s = disk_scheduler(&c, &probe_dir, 0);
+        s.submit("short", short_p.clone(), 1).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+        let sf = probe_dir.files().iter().map(|p| fs::metadata(p).unwrap().len()).max().unwrap();
+        s.clear_disk_cache();
+        s.submit("long", long_p.clone(), 1).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+        let lf = probe_dir.files().iter().map(|p| fs::metadata(p).unwrap().len()).max().unwrap();
+        (sf, lf)
+    };
+    assert!(long_file_len > short_file_len, "expected long ({long_file_len}) > short ({short_file_len})");
+
+    // Case A: tight disk cap between short and long snapshot sizes.
+    let tight_cap = (short_file_len + long_file_len) / 2;
+    let dir_cap = DiskDir::new("tight-cap");
+    {
+        let mut s = Scheduler::new(&c, 1, 64).unwrap();
+        s.set_prefix_cache_capacity(0);
+        s.set_disk_min_tokens(1);
+        s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir_cap.0.clone(), tight_cap)).unwrap();
+
+        // 1) Oversized prompt is skipped cleanly.
+        s.submit("big", long_p.clone(), 1).unwrap();
+        let ev = drain(&mut s);
+        assert!(ev.iter().all(|e| e.error.is_none()));
+        s.flush_disk_cache();
+        let st1 = s.prefix_cache_stats().disk.unwrap();
+        assert_eq!(st1.writes, 0, "oversized export must be rejected");
+        assert!(st1.write_skips >= 1);
+
+        // 2) Smaller prompt on the SAME scheduler MUST still persist!
+        s.submit("small", short_p.clone(), 1).unwrap();
+        let ev = drain(&mut s);
+        assert!(ev.iter().all(|e| e.error.is_none()));
+        s.flush_disk_cache();
+        let st2 = s.prefix_cache_stats().disk.unwrap();
+        assert!(st2.writes >= 1, "smaller prompt must still persist after an oversized skip: {st2:?}");
+    }
+    // Verify the smaller prompt hits on restart with bit-exact output.
+    {
+        let mut s2 = Scheduler::new(&c, 1, 64).unwrap();
+        s2.set_prefix_cache_capacity(0);
+        s2.set_disk_min_tokens(1);
+        s2.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir_cap.0.clone(), tight_cap)).unwrap();
+        let mut follow = short_p.clone();
+        follow.push(1);
+        let l = s2.submit_with_checkpoints("small2", follow.clone(), 2, &[]).unwrap();
+        assert_eq!(l.disk_tokens, short_p.len());
+        let out: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c, &follow, 2));
+    }
+}
+
+#[test]
+fn scheduler_safetensors_fingerprint_distinguishes_weights_and_mtp() {
+    // Regression test: two SafeTensors checkpoints with identical config.json,
+    // filenames, tensor names/shapes/offsets, and byte sizes — differing ONLY in
+    // weight values — must produce different fingerprints and NEVER cross-hit.
+    let f1 = Fixture::with_head(64, &[], false, &[1., 0., 0., 1., -1., -1.]);
+    let f2 = Fixture::with_head(64, &[], false, &[0., 1., 1., 0., -1., -1.]);
+    assert_eq!(
+        fs::metadata(f1.0.join("model.safetensors")).unwrap().len(),
+        fs::metadata(f2.0.join("model.safetensors")).unwrap().len()
+    );
+    let c1 = f1.open();
+    let c2 = f2.open();
+    assert_ne!(
+        c1.kv_fingerprint(64, ""),
+        c2.kv_fingerprint(64, ""),
+        "SafeTensors checkpoints with different weight bytes must not collide"
+    );
+    // Identical weights in a different directory path must produce the exact same fingerprint.
+    let f1_moved = Fixture::with_head(64, &[], false, &[1., 0., 0., 1., -1., -1.]);
+    assert_eq!(
+        c1.kv_fingerprint(64, ""),
+        f1_moved.open().kv_fingerprint(64, ""),
+        "purely content-based fingerprint must survive directory moves/renames"
+    );
+
+    let dir = DiskDir::new("weight-fp");
+    let prompt = vec![0, 1, 0, 1, 1, 0];
+    {
+        let mut s1 = disk_scheduler(&c1, &dir, 0);
+        s1.submit("m1", prompt.clone(), 2).unwrap();
+        let _ = drain(&mut s1);
+        s1.flush_disk_cache();
+        assert!(s1.prefix_cache_stats().disk.unwrap().entries >= 1);
+    }
+    let mut follow = prompt.clone();
+    follow.push(1);
+    {
+        let mut s2 = disk_scheduler(&c2, &dir, 0);
+        let l = s2.submit_with_checkpoints("m2", follow.clone(), 2, &[]).unwrap();
+        assert_eq!(l.cached_tokens, 0, "different weights must NEVER false-hit SSD cache");
+        let out: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c2, &follow, 2));
+    }
+
+    // Swapping an MTP/DSpark sidecar with the same filename & size (> 24 KiB, differing
+    // only in middle payload bytes) must also yield a distinct fingerprint.
+    let ink_dir = DiskDir::new("ink-mtp");
+    fs::create_dir_all(&ink_dir.0).unwrap();
+    fs::write(
+        ink_dir.0.join("config.json"),
+        json!({"model_type": "inkling2", "mtp_config": {}}).to_string(),
+    )
+    .unwrap();
+    let hdr = json!({"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).to_string();
+    let mut pad_hdr = hdr;
+    while !pad_hdr.len().is_multiple_of(8) {
+        pad_hdr.push(' ');
+    }
+    let mut st_bytes = (pad_hdr.len() as u64).to_le_bytes().to_vec();
+    st_bytes.extend_from_slice(pad_hdr.as_bytes());
+    st_bytes.extend_from_slice(&1.0f32.to_le_bytes());
+    fs::write(ink_dir.0.join("model.safetensors"), &st_bytes).unwrap();
+
+    let mtp_a = DiskDir::new("mtp-a");
+    let mtp_b = DiskDir::new("mtp-b");
+    fs::create_dir_all(&mtp_a.0).unwrap();
+    fs::create_dir_all(&mtp_b.0).unwrap();
+    let pa = mtp_a.0.join("mtp.safetensors");
+    let pb = mtp_b.0.join("mtp.safetensors");
+    let mut buf_a = vec![0x11u8; 65_536];
+    let mut buf_b = buf_a.clone();
+    buf_b[32_768] ^= 0x80; // single bit flipped at 50% sample window
+    buf_a[0] = 0; // avoid accidental huge SafeTensors header len
+    buf_b[0] = 0;
+    fs::write(&pa, &buf_a).unwrap();
+    fs::write(&pb, &buf_b).unwrap();
+    // SAFETY: fixture owns its shards and never edits them while mapped.
+    let mut ca = unsafe { Checkpoint::open(&ink_dir.0) }.unwrap();
+    let mut cb = unsafe { Checkpoint::open(&ink_dir.0) }.unwrap();
+    ca.set_mtp_path(&pa, inferrax::quant::QuantFormat::MxFp8).unwrap();
+    cb.set_mtp_path(&pb, inferrax::quant::QuantFormat::MxFp8).unwrap();
+    assert_ne!(
+        ca.kv_fingerprint(64, ""),
+        cb.kv_fingerprint(64, ""),
+        "MTP sidecars with identical filename/size but different bytes must not collide"
+    );
 }

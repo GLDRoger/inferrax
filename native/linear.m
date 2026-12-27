@@ -1989,9 +1989,18 @@ void *emlx_snapshot_alloc_shared(void *handle, const size_t *lens, size_t count)
         if (!handle || !lens || count == 0) return NULL;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
         id<MTLDevice> dev = linear->queue.device;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (lens[i] == 0 || lens[i] > maxLen) return NULL;
+            if (maxWorkingSet > 0 && ((uint64_t)lens[i] > maxWorkingSet || total > maxWorkingSet - (uint64_t)lens[i])) {
+                return NULL;
+            }
+            total += (uint64_t)lens[i];
+        }
         NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray arrayWithCapacity:count];
         for (size_t i = 0; i < count; ++i) {
-            if (lens[i] == 0) return NULL;
             id<MTLBuffer> b = [dev newBufferWithLength:lens[i] options:MTLResourceStorageModeShared];
             if (!b) return NULL;
             [bufs addObject:b];

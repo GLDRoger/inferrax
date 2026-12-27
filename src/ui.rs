@@ -1566,11 +1566,9 @@ impl DashboardState {
             st.muted(&format!("hit:{exp_hit_pct:.0}%")),
         );
 
-        let pc_hits_all = s.prefix_hits as u64 + if s.prefix_capacity == 0 { s.disk_hits } else { 0 };
-        let pc_misses_all = s.prefix_misses as u64 + if s.prefix_capacity == 0 { s.disk_misses } else { 0 };
-        let pc_total = pc_hits_all + pc_misses_all;
+        let pc_total = s.prefix_hits + s.prefix_misses;
         let pc_ratio = if pc_total > 0 {
-            pc_hits_all as f64 / pc_total as f64
+            s.prefix_hits as f64 / pc_total as f64
         } else if s.disk_enabled && s.disk_cap_bytes > 0 {
             s.disk_bytes as f64 / s.disk_cap_bytes as f64
         } else if s.prefix_capacity > 0 {
@@ -1595,7 +1593,7 @@ impl DashboardState {
                     "{}H({}ssd)/{}M {}tok",
                     s.prefix_hits,
                     s.disk_hits,
-                    pc_misses_all,
+                    s.prefix_misses,
                     fmt_num(s.prefix_cached_tokens)
                 )),
             )
@@ -2502,5 +2500,45 @@ mod tests {
         let _ = render_hud_bar(st, f64::NAN, 10, BarTheme::Thermal);
         let _ = render_hud_bar(st, f64::INFINITY, 10, BarTheme::Thermal);
         let _ = render_hud_bar(st, f64::NEG_INFINITY, 10, BarTheme::Thermal);
+    }
+
+    #[test]
+    fn prefix_hud_does_not_double_count_ssd_only_hits_or_misses() {
+        let st = test_style(false, false);
+        let meta = DashboardMeta {
+            addr: "127.0.0.1:8085".into(),
+            model_name: "TestModel".into(),
+            harness: "none".into(),
+            template: "chatml".into(),
+            thinking: "off".into(),
+            weights_fmt: "native".into(),
+            act_quant: "auto".into(),
+            max_model_len: 32_768,
+            concurrency: 1,
+            token_budget: 4096,
+            spec_label: "off".into(),
+            kv_fmt: "fp16".into(),
+            expert_budget_bytes: 0,
+            total_ram_bytes: 32u64 << 30,
+        };
+        let state = DashboardState::new();
+        let sample = DashboardSample {
+            prefix_capacity: 0,
+            prefix_entries: 0,
+            prefix_hits: 2,
+            prefix_misses: 1,
+            prefix_cached_tokens: 4096,
+            disk_enabled: true,
+            disk_entries: 2,
+            disk_bytes: 100 << 20,
+            disk_cap_bytes: 32u64 << 30,
+            disk_hits: 2,
+            disk_misses: 1,
+            disk_tokens_restored: 4096,
+            ..DashboardSample::default()
+        };
+        let frame = state.render_frame(st, &meta, &sample, 180, 36);
+        assert!(frame.contains("2H(2ssd)/1M"), "expected exact 2H(2ssd)/1M without double-counting, got:\n{frame}");
+        assert!(frame.contains("▰▰▰▰▰▰▰▰▰▱▱▱▱▱"), "expected 2/3 bar ratio (9/14 filled), got:\n{frame}");
     }
 }

@@ -155,6 +155,59 @@ impl Layer {
         }
     }
 
+    pub(crate) fn validate_cpu_state(&self, c: &Checkpoint, snap: &CpuAttentionSnap, pos: usize) -> bool {
+        if pos == 0 {
+            return false;
+        }
+        let all_finite = |xs: &[f32]| xs.iter().all(|v| v.is_finite());
+        match (&self.attention, snap) {
+            (Attention::Linear { config, .. }, CpuAttentionSnap::Linear { history, memory }) => {
+                let d = config.dims;
+                let Some(channels) = (2usize)
+                    .checked_mul(d.nk)
+                    .and_then(|v| v.checked_mul(d.dk))
+                    .and_then(|qk| d.nv.checked_mul(d.dv).and_then(|vv| qk.checked_add(vv)))
+                else {
+                    return false;
+                };
+                let Some(expect_hist) = config.kernel.checked_sub(1).and_then(|k| k.checked_mul(channels)) else {
+                    return false;
+                };
+                history.len() == expect_hist
+                    && memory.len() == config.memory_size
+                    && all_finite(history)
+                    && all_finite(memory)
+            }
+            (
+                Attention::Full { config, .. },
+                CpuAttentionSnap::Full { keys, values, qsa_raw_k, qsa_raw_mrope, qsa_block_k },
+            ) => {
+                let Some(expect_kv) = pos.checked_mul(config.kv_width) else { return false };
+                if keys.len() != expect_kv || values.len() != expect_kv || !all_finite(keys) || !all_finite(values) {
+                    return false;
+                }
+                let has_qsa = config
+                    .qsa
+                    .filter(|_| c.has(&format!("{}.self_attn.indexer.index_qk_proj.weight", self.base)));
+                match has_qsa {
+                    Some(qc) => {
+                        let Some(expect_raw_k) = pos.checked_mul(qc.head_dim) else { return false };
+                        let Some(expect_blk_k) = (pos / qc.compress_ratio).checked_mul(qc.head_dim) else {
+                            return false;
+                        };
+                        qsa_raw_k.len() == expect_raw_k
+                            && qsa_raw_mrope.len() == pos
+                            && qsa_block_k.len() == expect_blk_k
+                            && all_finite(qsa_raw_k)
+                            && all_finite(qsa_block_k)
+                    }
+                    None => qsa_raw_k.is_empty() && qsa_raw_mrope.is_empty() && qsa_block_k.is_empty(),
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn restore_cpu_state(&mut self, snap: &CpuAttentionSnap) -> bool {
         match (&mut self.attention, snap) {
             (Attention::Linear { state, .. }, CpuAttentionSnap::Linear { history, memory }) => {

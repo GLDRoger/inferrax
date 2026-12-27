@@ -305,13 +305,33 @@ impl Decoder<'_> {
         self.restore_hit(store, &hit)
     }
 
+    fn state_kind(&self) -> u32 {
+        match &self.state {
+            State::DeepSeek(_) => state_kind::DEEPSEEK,
+            State::Inkling2(_) => state_kind::INKLING2,
+            State::Mistral5(_) => state_kind::MISTRAL5,
+            State::MuseGlimmer(_) => state_kind::MUSE_GLIMMER,
+            State::Qwen4(_) => state_kind::QWEN4,
+            State::Qwen35(_) => state_kind::QWEN35,
+        }
+    }
+
     pub(crate) fn restore_hit(&mut self, store: &crate::kv_store::KvStore, hit: &crate::kv_store::DiskHit) -> Result<usize, String> {
         let gpu = self.checkpoint.gpu()?;
-        let (header, bufs) = store.load(hit, |h| {
+        let expected_kind = self.state_kind();
+        let cap = store.cap_bytes();
+        let (header, bufs) = store.load_kind(hit, expected_kind, self.limit, |h| {
+            if h.kind != expected_kind || h.header_len.saturating_add(h.payload_len) > cap {
+                return None;
+            }
             let lens: Option<Vec<usize>> = h.buffer_lens.iter().map(|&l| usize::try_from(l).ok()).collect();
             let lens = lens?;
             if lens.is_empty() {
                 return Some(crate::linear::SharedBuffers::empty());
+            }
+            let total = lens.iter().try_fold(0u64, |acc, &l| acc.checked_add(l as u64))?;
+            if total > cap {
+                return None;
             }
             gpu.alloc_shared(&lens)
         })?;

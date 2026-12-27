@@ -399,10 +399,10 @@ impl<'a> Scheduler<'a> {
 
     pub fn kv_store(&self) -> Option<&Arc<KvStore>> { self.kv_store.as_ref() }
 
-    /// Minimum prompt positions before a state is persisted to SSD (default 512).
+    /// Minimum prompt positions before a state is persisted to SSD (default 64).
     pub fn set_disk_min_tokens(&mut self, n: usize) { self.disk_min_tokens = n.max(1); }
 
-    /// Long-prompt SSD checkpoint interval in prefill tokens (default 8192).
+    /// Long-prompt SSD checkpoint interval in prefill tokens (default 4096).
     pub fn set_disk_interval(&mut self, n: usize) { self.disk_interval = n.max(1); }
 
     /// Tokens an SSD prefix must beat the best RAM prefix by to be preferred (default 256).
@@ -447,8 +447,12 @@ impl<'a> Scheduler<'a> {
         }
         let Some(exp) = decoder.export_state() else { return false };
         debug_assert_eq!(exp.pos, tokens.len());
-        self.disk_last_export = exp.bufs.total_bytes() + exp.meta.len() as u64;
-        store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral)
+        let export_bytes = exp.bufs.total_bytes() + exp.meta.len() as u64;
+        let accepted = store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral);
+        if accepted {
+            self.disk_last_export = export_bytes;
+        }
+        accepted
     }
 
     /// Mid-chunk checkpoint positions worth persisting to SSD: semantic template
@@ -484,8 +488,12 @@ impl<'a> Scheduler<'a> {
         if store.contains(tokens, &keys) {
             return true;
         }
-        self.disk_last_export = exp.bufs.total_bytes() + exp.meta.len() as u64;
-        store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral)
+        let export_bytes = exp.bufs.total_bytes() + exp.meta.len() as u64;
+        let accepted = store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral);
+        if accepted {
+            self.disk_last_export = export_bytes;
+        }
+        accepted
     }
 
     /// Remove the least-recently-used RAM entry, spilling its state to SSD first.
@@ -877,7 +885,7 @@ impl<'a> Scheduler<'a> {
                 (Some(entry.decoder), entry.dflash, entry.tokens, entry.snapshots)
             }
             None => {
-                if self.prefix_cache_cap > 0 {
+                if self.prefix_cache_cap > 0 || self.kv_store.is_some() {
                     self.prefix_misses += 1;
                 }
                 (None, None, Vec::new(), Vec::new())

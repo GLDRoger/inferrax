@@ -493,11 +493,34 @@ impl Checkpoint {
     }
 
     /// 256-bit identity for the persistent SSD prefix cache: checkpoint manifest
-    /// (canonical config + shard names/sizes, RAX flag), runtime precision modes
-    /// (`kv_cache`, `target_quant`, `act_quant`, lm-head quant, DSpark format), the
-    /// decoder geometry (`context_limit`), caller flags (e.g. builtin MTP) and the
-    /// Metal path. Any difference yields a different fingerprint (never a false hit).
+    /// (canonical config + shard names/sizes + content samples / RAX header),
+    /// runtime precision modes (`kv_cache`, `target_quant`, `act_quant`, lm-head
+    /// quant, DSpark format, MTP file content), decoder geometry (`context_limit`),
+    /// caller flags (e.g. builtin MTP) and the Metal path. Purely content-based
+    /// (directory renames preserve hits) while different weights never collide.
     pub fn kv_fingerprint(&self, context_limit: usize, flags: &str) -> crate::kv_store::Fingerprint {
+        use std::io::{Read, Seek, SeekFrom};
+        const SAMPLE_WIN: usize = 4096;
+        let sample_offsets = |len: u64, data_start: Option<u64>| -> Vec<(u64, usize)> {
+            if len == 0 {
+                return Vec::new();
+            }
+            let w = SAMPLE_WIN as u64;
+            if len <= 6 * w {
+                return vec![(0, len as usize)];
+            }
+            let last = len - w;
+            let mut offs = vec![0u64, len / 4, len / 2, (len / 4) * 3, last];
+            if let Some(ds) = data_start {
+                if ds < len {
+                    offs.push(ds.min(last));
+                }
+            }
+            offs.sort_unstable();
+            offs.dedup();
+            offs.into_iter().map(|o| (o, SAMPLE_WIN)).collect()
+        };
+
         let mut m: Vec<u8> = Vec::new();
         let mut field = |tag: &str, bytes: &[u8]| {
             m.extend_from_slice(&(tag.len() as u64).to_le_bytes());
@@ -505,7 +528,7 @@ impl Checkpoint {
             m.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             m.extend_from_slice(bytes);
         };
-        field("fp", b"IRXKV-FP-1");
+        field("fp", b"IRXKV-FP-2");
         field("state_rev", &crate::kv_store::KV_STATE_REVISION.to_le_bytes());
         field("crate", env!("CARGO_PKG_VERSION").as_bytes());
         field("config", &serde_json::to_vec(&self.config).unwrap_or_default());
@@ -517,10 +540,21 @@ impl Checkpoint {
             let len = src.metadata().map_or(0, |md| md.len());
             field("shard", name.as_bytes());
             field("shard_len", &len.to_le_bytes());
-            if self.is_rax {
-                if let Some(mmap) = self.shards.get(i) {
+            if let Some(mmap) = self.shards.get(i) {
+                if self.is_rax {
                     // Fixed 128-byte RAX header embeds header_sha256 and payload_sha256.
                     field("rax_hdr", &mmap[..mmap.len().min(128)]);
+                } else {
+                    // Deterministic content samples across the mmap'd SafeTensors shard
+                    // (including the tensor payload start right after the JSON header).
+                    let data_start = (mmap.len() >= 8).then(|| {
+                        let hlen = u64::from_le_bytes(mmap[..8].try_into().unwrap());
+                        hlen.checked_add(8).filter(|&end| end < mmap.len() as u64)
+                    }).flatten();
+                    for (off, take) in sample_offsets(mmap.len() as u64, data_start) {
+                        let s = off as usize;
+                        field("shard_sample", &mmap[s..s + take]);
+                    }
                 }
             }
         }
@@ -544,8 +578,38 @@ impl Checkpoint {
         field("act_quant", format!("{:?}", self.act_quant).as_bytes());
         field("quant_lm_head", &[self.quant_lm_head as u8]);
         field("dspark_format", format!("{:?}", self.dspark_format).as_bytes());
-        let mtp = self.mtp_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        field("mtp", mtp.unwrap_or_default().as_bytes());
+        if let Some(p) = &self.mtp_path {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            field("mtp", name.as_bytes());
+            if let Ok(mut f) = File::open(p) {
+                if let Ok(md) = f.metadata() {
+                    let len = md.len();
+                    field("mtp_len", &len.to_le_bytes());
+                    let data_start = if len >= 8 {
+                        let mut hdr = [0u8; 8];
+                        f.read_exact(&mut hdr).ok().and_then(|()| {
+                            let hlen = u64::from_le_bytes(hdr);
+                            (hlen > 0 && hlen < (64 << 20))
+                                .then(|| hlen.checked_add(8).filter(|&end| end < len))
+                                .flatten()
+                        })
+                    } else {
+                        None
+                    };
+                    let mut buf = Vec::new();
+                    for (off, take) in sample_offsets(len, data_start) {
+                        if f.seek(SeekFrom::Start(off)).is_ok() {
+                            buf.resize(take, 0);
+                            if f.read_exact(&mut buf).is_ok() {
+                                field("mtp_sample", &buf);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            field("mtp", b"");
+        }
         field("context_limit", &(context_limit as u64).to_le_bytes());
         field("flags", flags.as_bytes());
         let metal = std::env::var("EMLX_METAL_VERSION").unwrap_or_default();

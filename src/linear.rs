@@ -569,6 +569,10 @@ impl SharedBuffers {
 
     pub(crate) fn len(&self) -> usize { self.views.len() }
 
+    pub(crate) fn buf_len(&self, index: usize) -> Option<usize> {
+        self.views.get(index).map(|v| v.1)
+    }
+
     pub(crate) fn total_bytes(&self) -> u64 { self.views.iter().map(|v| v.1 as u64).sum() }
 
     pub(crate) fn as_snapshot(&self) -> BufferSnapshotRef<'_> {

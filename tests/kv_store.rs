@@ -394,3 +394,202 @@ fn kv_store_lookup_waits_for_matching_inflight_write_and_never_misses() {
     assert_eq!(n, 400);
     assert_eq!(bufs, p);
 }
+
+/// Build a CRC-valid `IRXKV001` header with arbitrary `buffer_lens` and `payload_len`
+/// (used to craft adversarial sparse / zero-length-buffer test files).
+fn craft_raw_header(
+    fingerprint: Fingerprint,
+    tokens: &[u32],
+    kind: u32,
+    buffer_lens: &[u64],
+    meta: &[u8],
+    payload_crc: u32,
+) -> Vec<u8> {
+    let mut var = Vec::new();
+    for &t in tokens {
+        var.extend_from_slice(&t.to_le_bytes());
+    }
+    for &l in buffer_lens {
+        var.extend_from_slice(&l.to_le_bytes());
+    }
+    var.extend_from_slice(meta);
+    let header_len = (128 + var.len()).div_ceil(64) * 64;
+    var.resize(header_len - 128, 0);
+    let payload_len: u64 = buffer_lens.iter().sum();
+    let mut h = vec![0u8; 128];
+    h[0..8].copy_from_slice(kv_store::MAGIC);
+    h[8..12].copy_from_slice(&kv_store::FORMAT_VERSION.to_le_bytes());
+    h[16..48].copy_from_slice(&fingerprint.0);
+    h[48..56].copy_from_slice(&(header_len as u64).to_le_bytes());
+    h[56..64].copy_from_slice(&payload_len.to_le_bytes());
+    h[64..72].copy_from_slice(&(tokens.len() as u64).to_le_bytes());
+    h[80..84].copy_from_slice(&(tokens.len() as u32).to_le_bytes());
+    h[88..92].copy_from_slice(&kind.to_le_bytes());
+    h[92..96].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+    h[96..100].copy_from_slice(&(buffer_lens.len() as u32).to_le_bytes());
+    h[100..104].copy_from_slice(&payload_crc.to_le_bytes());
+    h[104..108].copy_from_slice(&kv_store::crc32c_update(0, &var).to_le_bytes());
+    let crc = kv_store::crc32c_update(0, &h[..124]);
+    h[124..128].copy_from_slice(&crc.to_le_bytes());
+    h.extend_from_slice(&var);
+    h
+}
+
+#[test]
+fn kv_store_rejects_sparse_oversized_and_zero_len_buffer_files() {
+    let d = TempDir::new("adversarial");
+    let f = fp("sparse");
+    let cap = 1u64 << 20; // 1 MiB
+    let toks: Vec<u32> = (0..128).collect();
+    let s = open(&d.0, cap, f);
+
+    // 1. Live sparse-file tampering (64 GiB st_size, ~4 KiB real disk, valid header CRCs):
+    //    must be rejected BEFORE `alloc` is ever invoked, unlinked, and counted corrupt!
+    save(&s, &toks[..64], &[], payload(1, &[128]), false);
+    let target = kv_files(&d.0).pop().unwrap();
+    let huge_payload: u64 = 64u64 << 30;
+    let raw_hdr = craft_raw_header(f, &toks[..64], 6, &[huge_payload], b"m", 0);
+    {
+        let file = fs::OpenOptions::new().write(true).truncate(true).open(&target).unwrap();
+        use std::io::Write;
+        (&file).write_all(&raw_hdr).unwrap();
+        file.set_len(raw_hdr.len() as u64 + huge_payload).unwrap();
+    }
+    let hit = s.lookup(&toks, &[]).unwrap();
+    let res: Result<(_, Vec<Vec<u8>>), _> = s.load(&hit, |_h| {
+        panic!("alloc must NEVER be called for an oversized sparse file");
+    });
+    assert!(res.is_err());
+    assert!(!target.exists(), "oversized sparse file must be unlinked");
+    assert_eq!(s.stats().corrupt, 1);
+
+    // 2. Startup scan must immediately remove a crafted 64 GiB sparse file without indexing it.
+    {
+        let file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&target).unwrap();
+        use std::io::Write;
+        (&file).write_all(&raw_hdr).unwrap();
+        file.set_len(raw_hdr.len() as u64 + huge_payload).unwrap();
+    }
+    drop(s);
+    let s2 = open(&d.0, cap, f);
+    assert_eq!(s2.stats().entries, 0);
+    assert!(!target.exists(), "startup scan must remove oversized sparse file");
+
+    // 3. Zero-length entry in `buffer_lens` must fail header validation (`corrupt = true`) & be unlinked.
+    save(&s2, &toks[..64], &[], payload(2, &[128]), false);
+    let target2 = kv_files(&d.0).pop().unwrap();
+    let zero_hdr = craft_raw_header(f, &toks[..64], 6, &[0, 16], b"m", 0);
+    let mut zero_file = zero_hdr;
+    zero_file.extend_from_slice(&[0u8; 16]);
+    fs::write(&target2, &zero_file).unwrap();
+    assert!(kv_store::read_header(&target2).unwrap_err().contains("zero-length"));
+    let hit2 = s2.lookup(&toks, &[]).unwrap();
+    let res2: Result<(_, Vec<Vec<u8>>), _> = s2.load(&hit2, |_h| {
+        panic!("alloc must NEVER be called for zero-length buffer_lens");
+    });
+    assert!(res2.is_err());
+    assert!(!target2.exists(), "zero-length buffer file must be unlinked");
+    assert_eq!(s2.stats().corrupt, 1);
+
+    // 4. `submit` itself rejects zero-length payload buffers.
+    assert!(!s2.submit(toks[..64].to_vec(), Vec::new(), 6, Vec::new(), Box::new(vec![Vec::new(), vec![1u8; 8]]), false));
+    assert_eq!(s2.stats().write_skips, 1);
+}
+
+#[test]
+fn kv_store_ignores_symlinks_in_summarize_and_load() {
+    let d = TempDir::new("symlink");
+    let ext = TempDir::new("symlink-ext");
+    let f = fp("sym");
+    let toks: Vec<u32> = (0..64).collect();
+    let s = open(&d.0, 1 << 30, f);
+    save(&s, &toks[..32], &[], payload(5, &[64]), false);
+    let real_file = kv_files(&d.0).pop().unwrap();
+    let outside = ext.0.join("outside.kvcache");
+    fs::create_dir_all(&ext.0).unwrap();
+    fs::copy(&real_file, &outside).unwrap();
+
+    // Replace the indexed file with a symlink pointing outside.
+    fs::remove_file(&real_file).unwrap();
+    std::os::unix::fs::symlink(&outside, &real_file).unwrap();
+
+    // `summarize_dir` must ignore symlinked `.kvcache` entries.
+    assert!(kv_store::summarize_dir(&d.0).is_empty(), "summarize_dir must not follow symlinks");
+
+    // `load` must refuse to follow the symlink and leave the external target untouched.
+    let hit = s.lookup(&toks, &[]).unwrap();
+    let res: Result<(_, Vec<Vec<u8>>), _> = s.load(&hit, |h| {
+        Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect())
+    });
+    assert!(res.is_err());
+    assert!(outside.exists(), "external symlink target must never be deleted or modified");
+}
+
+#[test]
+fn kv_store_active_job_counts_toward_queue_cap() {
+    use std::sync::{Condvar, Mutex};
+
+    struct BlockingPayload {
+        data: Vec<u8>,
+        gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    }
+    impl kv_store::PayloadSource for BlockingPayload {
+        fn count(&self) -> usize { 1 }
+        fn bytes(&self, _index: usize) -> &[u8] {
+            if std::thread::current().name() == Some("inferrax-kv-writer") {
+                let (lock, cv) = &*self.gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true; // signal writer is actively holding this payload
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            &self.data
+        }
+    }
+
+    let d = TempDir::new("active-cap");
+    let mut cfg = KvStoreConfig::new(d.0.clone(), 1 << 30);
+    cfg.queue_bytes = 100_000;
+    let s = KvStore::open(cfg, fp("act")).unwrap();
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let toks: Vec<u32> = (0..100).collect();
+
+    // Job 1 (70 KB) starts writing on the background thread and pauses mid-write.
+    assert!(s.submit(
+        toks[..40].to_vec(),
+        Vec::new(),
+        9,
+        Vec::new(),
+        Box::new(BlockingPayload { data: vec![7u8; 70_000], gate: Arc::clone(&gate) }),
+        false,
+    ));
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    // While Job 1 (70 KB) is actively writing, 70 KB + 40 KB = 110 KB > 100 KB queue_cap!
+    assert!(!s.has_room(40_000), "active job bytes must be accounted in has_room");
+    assert!(
+        !s.submit(toks[..50].to_vec(), Vec::new(), 9, Vec::new(), Box::new(payload(2, &[40_000])), false),
+        "active job bytes must prevent queued + active from exceeding queue_cap"
+    );
+    // Release Job 1 and wait for completion.
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    s.flush();
+    // Once Job 1 finishes, `active_bytes` resets to 0 and Job 2 (40 KB) succeeds!
+    assert!(s.has_room(40_000));
+    assert!(s.submit(toks[..50].to_vec(), Vec::new(), 9, Vec::new(), Box::new(payload(2, &[40_000])), false));
+    s.flush();
+    assert_eq!(s.stats().writes, 2);
+    assert_eq!(s.stats().write_skips, 1);
+}

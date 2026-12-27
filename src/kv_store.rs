@@ -266,6 +266,7 @@ impl<'a> MetaReader<'a> {
         let n = self.len(4)?;
         (0..n).map(|_| self.u32().map(f32::from_bits)).collect()
     }
+    pub(crate) fn remaining(&self) -> usize { self.data.len() }
     pub(crate) fn is_empty(&self) -> bool { self.data.is_empty() }
 }
 
@@ -452,6 +453,9 @@ fn parse_var(h: &[u8; FIXED], var: &[u8], header_len: u64, payload_len: u64) -> 
     o += n_bufs * 8;
     let mut total = 0u64;
     for &l in &buffer_lens {
+        if l == 0 {
+            return Err("zero-length buffer in header".into());
+        }
         total = total.checked_add(l).ok_or("payload length overflow")?;
     }
     if total != payload_len {
@@ -476,9 +480,20 @@ fn parse_var(h: &[u8; FIXED], var: &[u8], header_len: u64, payload_len: u64) -> 
     })
 }
 
+fn open_nofollow(path: &Path, write: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(!write).write(write);
+    #[cfg(target_os = "macos")]
+    {
+        // O_NOFOLLOW from <sys/fcntl.h> on macOS.
+        opts.custom_flags(0x0100);
+    }
+    opts.open(path)
+}
+
 /// Read and validate only the header of a snapshot file (never the payload).
 pub fn read_header(path: &Path) -> Result<SnapshotHeader, String> {
-    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut f = open_nofollow(path, false).map_err(|e| e.to_string())?;
     read_header_from(&mut f)
 }
 
@@ -648,9 +663,16 @@ struct Job {
 struct Queue {
     jobs: VecDeque<Job>,
     bytes: u64,
+    active_bytes: u64,
     active: Option<(Vec<u32>, Vec<ImageSpanKey>)>,
     busy: bool,
     shutdown: bool,
+}
+
+impl Queue {
+    fn total_bytes(&self) -> u64 {
+        self.bytes.saturating_add(self.active_bytes)
+    }
 }
 
 struct Counters {
@@ -759,9 +781,22 @@ impl KvStore {
             if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
                 continue;
             }
+            if meta.len() > cfg.cap_bytes {
+                eprintln!(
+                    "warning: removing oversized prefix-cache file {} ({} > cap {})",
+                    path.display(),
+                    meta.len(),
+                    cfg.cap_bytes
+                );
+                counters.evictions.fetch_add(1, Ordering::Relaxed);
+                let _ = fs::remove_file(&path);
+                continue;
+            }
             match read_header(&path) {
-                Ok(h) if h.fingerprint == fingerprint && entry_name(&h.tokens, &h.image_keys) == name
-                    && !h.tokens.is_empty() =>
+                Ok(h) if h.fingerprint == fingerprint
+                    && entry_name(&h.tokens, &h.image_keys) == name
+                    && !h.tokens.is_empty()
+                    && h.header_len.saturating_add(h.payload_len) <= cfg.cap_bytes =>
                 {
                     let id = index.next_id;
                     index.next_id += 1;
@@ -792,7 +827,14 @@ impl KvStore {
             label: cfg.label,
             fingerprint,
             index: Mutex::new(index),
-            queue: Mutex::new(Queue { jobs: VecDeque::new(), bytes: 0, active: None, busy: false, shutdown: false }),
+            queue: Mutex::new(Queue {
+                jobs: VecDeque::new(),
+                bytes: 0,
+                active_bytes: 0,
+                active: None,
+                busy: false,
+                shutdown: false,
+            }),
             queue_cv: Condvar::new(),
             idle_cv: Condvar::new(),
             counters,
@@ -925,8 +967,9 @@ impl KvStore {
     /// Whether the writer queue could accept `bytes` more without blocking.
     pub fn has_room(&self, bytes: u64) -> bool {
         let q = lock(&self.shared.queue);
-        !q.shutdown && q.jobs.len() < DEFAULT_QUEUE_JOBS && q.bytes.saturating_add(bytes) <= self.shared.queue_cap
-            && bytes <= self.shared.cap
+        !q.shutdown
+            && q.jobs.len() < DEFAULT_QUEUE_JOBS
+            && q.total_bytes().saturating_add(bytes) <= self.shared.queue_cap
     }
 
     /// Queue a snapshot for asynchronous persistence. Never blocks: returns
@@ -941,10 +984,22 @@ impl KvStore {
         ephemeral: bool,
     ) -> bool {
         let n = payload.count();
-        let bytes = (0..n).map(|i| payload.bytes(i).len() as u64).sum::<u64>() + meta.len() as u64;
-        if tokens.is_empty() || tokens.len() > MAX_TOKENS || n > MAX_BUFFERS || meta.len() > MAX_META
+        if tokens.is_empty()
+            || tokens.len() > MAX_TOKENS
+            || n > MAX_BUFFERS
+            || meta.len() > MAX_META
             || image_keys.len() > MAX_IMAGE_KEYS
+            || (0..n).any(|i| payload.bytes(i).is_empty())
         {
+            self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let payload_bytes: u64 = (0..n).map(|i| payload.bytes(i).len() as u64).sum();
+        let bytes = payload_bytes.saturating_add(meta.len() as u64);
+        let label_len = self.shared.label.len().min(MAX_LABEL);
+        let var_len = tokens.len() * 4 + image_keys.len() * 24 + n * 8 + meta.len() + label_len;
+        let est_total = (pad(FIXED + var_len) as u64).saturating_add(payload_bytes);
+        if est_total > self.shared.cap || bytes > self.shared.queue_cap {
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -963,8 +1018,9 @@ impl KvStore {
                 i += 1;
             }
         }
-        if q.shutdown || q.jobs.len() >= DEFAULT_QUEUE_JOBS || q.bytes.saturating_add(bytes) > self.shared.queue_cap
-            || bytes > self.shared.cap
+        if q.shutdown
+            || q.jobs.len() >= DEFAULT_QUEUE_JOBS
+            || q.total_bytes().saturating_add(bytes) > self.shared.queue_cap
         {
             drop(q);
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
@@ -994,6 +1050,28 @@ impl KvStore {
         hit: &DiskHit,
         alloc: impl FnOnce(&SnapshotHeader) -> Option<S>,
     ) -> Result<(SnapshotHeader, S), String> {
+        self.load_inner(hit, None, None, alloc)
+    }
+
+    /// Like [`load`](Self::load), additionally verifying `header.kind == expected_kind`
+    /// and `header.tokens.len() <= max_tokens` before invoking `alloc`.
+    pub(crate) fn load_kind<S: PayloadSink>(
+        &self,
+        hit: &DiskHit,
+        expected_kind: u32,
+        max_tokens: usize,
+        alloc: impl FnOnce(&SnapshotHeader) -> Option<S>,
+    ) -> Result<(SnapshotHeader, S), String> {
+        self.load_inner(hit, Some(expected_kind), Some(max_tokens), alloc)
+    }
+
+    fn load_inner<S: PayloadSink>(
+        &self,
+        hit: &DiskHit,
+        expected_kind: Option<u32>,
+        max_tokens: Option<usize>,
+        alloc: impl FnOnce(&SnapshotHeader) -> Option<S>,
+    ) -> Result<(SnapshotHeader, S), String> {
         let name = {
             let mut idx = lock(&self.shared.index);
             let now = idx.tick();
@@ -1004,11 +1082,13 @@ impl KvStore {
             e.name.clone()
         };
         let path = self.shared.dir.join(&name);
-        match self.load_path(&path, hit, alloc) {
+        match self.load_path(&path, hit, expected_kind, max_tokens, alloc) {
             Ok(v) => {
-                // Persist LRU order across restarts.
-                if let Ok(f) = File::options().write(true).open(&path) {
-                    let _ = f.set_modified(SystemTime::now());
+                // Persist LRU order across restarts without following symlinks.
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                    if let Ok(f) = open_nofollow(&path, true) {
+                        let _ = f.set_modified(SystemTime::now());
+                    }
                 }
                 Ok(v)
             }
@@ -1028,16 +1108,34 @@ impl KvStore {
         &self,
         path: &Path,
         hit: &DiskHit,
+        expected_kind: Option<u32>,
+        max_tokens: Option<usize>,
         alloc: impl FnOnce(&SnapshotHeader) -> Option<S>,
     ) -> Result<(SnapshotHeader, S), (String, bool)> {
         let lmeta = fs::symlink_metadata(path).map_err(|e| (format!("{}: {e}", path.display()), false))?;
         if !lmeta.file_type().is_file() {
             return Err(("refusing non-regular or symlinked snapshot".into(), false));
         }
-        let mut f = File::open(path).map_err(|e| (format!("{}: {e}", path.display()), false))?;
+        if lmeta.len() > self.shared.cap {
+            return Err((format!("snapshot size {} exceeds disk cap {}", lmeta.len(), self.shared.cap), true));
+        }
+        let mut f = open_nofollow(path, false).map_err(|e| (format!("{}: {e}", path.display()), false))?;
         let header = read_header_from(&mut f).map_err(|e| (e, true))?;
         if header.fingerprint != self.shared.fingerprint {
             return Err(("fingerprint mismatch".into(), true));
+        }
+        if header.header_len.saturating_add(header.payload_len) > self.shared.cap {
+            return Err(("snapshot exceeds disk cap".into(), true));
+        }
+        if let Some(kind) = expected_kind {
+            if header.kind != kind {
+                return Err((format!("snapshot kind {} does not match expected {kind}", header.kind), true));
+            }
+        }
+        if let Some(limit) = max_tokens {
+            if header.tokens.len() > limit {
+                return Err(("snapshot exceeds decoder context limit".into(), false));
+            }
         }
         if header.tokens[..] != hit.tokens[..] || header.image_keys != hit.image_keys {
             return Err(("snapshot replaced concurrently".into(), false));
@@ -1117,15 +1215,19 @@ fn scan_foreign(root: &Path, own: &Path) -> Vec<Foreign> {
     let Ok(rd) = fs::read_dir(root) else { return out };
     for sub in rd.flatten() {
         let p = sub.path();
-        if p == own || !sub.file_type().is_ok_and(|t| t.is_dir()) {
+        if p == own {
+            continue;
+        }
+        let Ok(sm) = fs::symlink_metadata(&p) else { continue };
+        if !sm.file_type().is_dir() {
             continue;
         }
         let Ok(files) = fs::read_dir(&p) else { continue };
         for f in files.flatten() {
             let fp = f.path();
             let name = f.file_name().to_string_lossy().into_owned();
-            let Ok(meta) = f.metadata() else { continue };
-            if !meta.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&fp) else { continue };
+            if !meta.file_type().is_file() {
                 continue;
             }
             if is_tmp(&name) {
@@ -1150,6 +1252,7 @@ impl Shared {
                 loop {
                     if let Some(job) = q.jobs.pop_front() {
                         q.bytes -= job.bytes;
+                        q.active_bytes = job.bytes;
                         q.active = Some((job.tokens.clone(), job.image_keys.clone()));
                         q.busy = true;
                         break Some(job);
@@ -1169,6 +1272,7 @@ impl Shared {
             }
             {
                 let mut q = lock(&self.queue);
+                q.active_bytes = 0;
                 q.active = None;
                 q.busy = false;
             }
@@ -1311,12 +1415,17 @@ pub struct DirModelSummary {
     pub newest_ms: u64,
 }
 
-/// Summarize every model's snapshots under `root` (headers only).
+/// Summarize every model's snapshots under `root` (headers only; never follows symlinks).
 pub fn summarize_dir(root: &Path) -> Vec<DirModelSummary> {
     let mut out = Vec::new();
+    let Ok(rm) = fs::symlink_metadata(root) else { return out };
+    if !rm.file_type().is_dir() {
+        return out;
+    }
     let Ok(rd) = fs::read_dir(root) else { return out };
     for sub in rd.flatten() {
-        if !sub.file_type().is_ok_and(|t| t.is_dir()) {
+        let Ok(sm) = fs::symlink_metadata(sub.path()) else { continue };
+        if !sm.file_type().is_dir() {
             continue;
         }
         let mut s = DirModelSummary { fingerprint_dir: sub.file_name().to_string_lossy().into_owned(), ..Default::default() };
@@ -1326,7 +1435,10 @@ pub fn summarize_dir(root: &Path) -> Vec<DirModelSummary> {
             if p.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
                 continue;
             }
-            let Ok(meta) = f.metadata() else { continue };
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if !meta.file_type().is_file() {
+                continue;
+            }
             s.entries += 1;
             s.bytes += meta.len();
             s.newest_ms = s.newest_ms.max(mtime_ms(&meta));
