@@ -492,6 +492,49 @@ impl Checkpoint {
         self.is_rax
     }
 
+    /// 256-bit identity for the persistent SSD prefix cache: checkpoint manifest
+    /// (canonical config + shard names/sizes, RAX flag), runtime precision modes
+    /// (`kv_cache`, `target_quant`, `act_quant`, lm-head quant, DSpark format), the
+    /// decoder geometry (`context_limit`), caller flags (e.g. builtin MTP) and the
+    /// Metal path. Any difference yields a different fingerprint (never a false hit).
+    pub fn kv_fingerprint(&self, context_limit: usize, flags: &str) -> crate::kv_store::Fingerprint {
+        let mut m: Vec<u8> = Vec::new();
+        let mut field = |tag: &str, bytes: &[u8]| {
+            m.extend_from_slice(&(tag.len() as u64).to_le_bytes());
+            m.extend_from_slice(tag.as_bytes());
+            m.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            m.extend_from_slice(bytes);
+        };
+        field("fp", b"IRXKV-FP-1");
+        field("state_rev", &crate::kv_store::KV_STATE_REVISION.to_le_bytes());
+        field("crate", env!("CARGO_PKG_VERSION").as_bytes());
+        field("config", &serde_json::to_vec(&self.config).unwrap_or_default());
+        field("model_type", self.text()["model_type"].as_str().unwrap_or("").as_bytes());
+        field("rax", &[self.is_rax as u8, self.is_standalone_file as u8]);
+        for (i, src) in self.sources.iter().enumerate() {
+            let name = self.shard_paths.get(i).and_then(|p| p.as_ref())
+                .and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let len = src.metadata().map_or(0, |md| md.len());
+            field("shard", name.as_bytes());
+            field("shard_len", &len.to_le_bytes());
+        }
+        if let Some(q) = &self.rax_default_quant {
+            field("rax_quant", q.as_bytes());
+        }
+        field("kv_cache", format!("{:?}", self.kv_cache).as_bytes());
+        field("target_quant", format!("{:?}", self.target_quant).as_bytes());
+        field("act_quant", format!("{:?}", self.act_quant).as_bytes());
+        field("quant_lm_head", &[self.quant_lm_head as u8]);
+        field("dspark_format", format!("{:?}", self.dspark_format).as_bytes());
+        let mtp = self.mtp_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        field("mtp", mtp.unwrap_or_default().as_bytes());
+        field("context_limit", &(context_limit as u64).to_le_bytes());
+        field("flags", flags.as_bytes());
+        let metal = std::env::var("EMLX_METAL_VERSION").unwrap_or_default();
+        field("metal", metal.trim().as_bytes());
+        crate::kv_store::Fingerprint::from_material(&m)
+    }
+
     /// Configure GQA / attention KV cache precision (`Fp32`, `Fp16`, or `Int8`).
     pub fn set_kv_cache(&mut self, mode: KvCacheMode) {
         if self.kv_cache != mode {

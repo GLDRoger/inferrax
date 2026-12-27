@@ -19,6 +19,28 @@ pub(crate) enum PromptSnapshot {
     Qwen35(Qwen35PromptSnap),
 }
 
+/// Architecture tags stored in persistent `IRXKV001` snapshot headers.
+pub(crate) mod state_kind {
+    pub(crate) const DEEPSEEK: u32 = 1;
+    pub(crate) const MUSE_GLIMMER: u32 = 3;
+    pub(crate) const INKLING2: u32 = 4;
+    pub(crate) const QWEN4: u32 = 5;
+    pub(crate) const QWEN35: u32 = 6;
+    pub(crate) const MISTRAL5: u32 = 7;
+}
+
+/// Complete, self-contained decoder state at `pos` for the persistent SSD
+/// prefix cache: model CPU metadata plus CPU-visible copies of every GPU state
+/// buffer (KV, scales, recurrent/conv, rings, compressor/indexer, MTP/DSpark),
+/// i.e. the same buffer set `clone_live` transfers. Unlike [`PromptSnapshot`]
+/// (a rewind delta over a live decoder) it can rebuild a fresh decoder.
+pub(crate) struct StateExport {
+    pub(crate) kind: u32,
+    pub(crate) pos: usize,
+    pub(crate) meta: Vec<u8>,
+    pub(crate) bufs: crate::linear::SharedBuffers,
+}
+
 impl PromptSnapshot {
     pub(crate) fn pos(&self) -> usize {
         match self {
@@ -201,6 +223,104 @@ impl Decoder<'_> {
             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
         }
+    }
+
+    /// Capture the complete decoder state at the current position for SSD
+    /// persistence (`None` if the engine is CPU-only, mid-speculation or unsupported).
+    pub(crate) fn export_state(&mut self) -> Option<StateExport> {
+        let pos = self.position?;
+        if pos == 0 {
+            return None;
+        }
+        let c = self.checkpoint;
+        let (kind, (meta, bufs)) = match &mut self.state {
+            State::DeepSeek(s) => (state_kind::DEEPSEEK, s.export_state(c, pos)?),
+            State::Inkling2(s) => (state_kind::INKLING2, s.export_state(c, pos)?),
+            State::Mistral5(s) => (state_kind::MISTRAL5, s.export_state(c, pos)?),
+            State::MuseGlimmer(s) => (state_kind::MUSE_GLIMMER, s.export_state(c, pos)?),
+            State::Qwen4(s) => (state_kind::QWEN4, s.export_state(c, pos)?),
+            State::Qwen35(s) => (state_kind::QWEN35, s.export_state(c, pos)?),
+        };
+        Some(StateExport { kind, pos, meta, bufs })
+    }
+
+    /// Rebuild this decoder's state at `pos` from a persisted export. Must be
+    /// called on a fresh decoder. On failure the decoder is marked invalid and
+    /// must be discarded (its buffers may be partially overwritten).
+    pub(crate) fn import_state(&mut self, kind: u32, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
+        if pos == 0 || pos > self.limit || self.position != Some(0) {
+            return false;
+        }
+        let c = self.checkpoint;
+        self.position = None;
+        let ok = match (&mut self.state, kind) {
+            (State::DeepSeek(s), state_kind::DEEPSEEK) => s.import_state(c, pos, meta, bufs),
+            (State::Inkling2(s), state_kind::INKLING2) => s.import_state(c, pos, meta, bufs),
+            (State::Mistral5(s), state_kind::MISTRAL5) => s.import_state(c, pos, meta, bufs),
+            (State::MuseGlimmer(s), state_kind::MUSE_GLIMMER) => s.import_state(c, pos, meta, bufs),
+            (State::Qwen4(s), state_kind::QWEN4) => s.import_state(c, pos, meta, bufs),
+            (State::Qwen35(s), state_kind::QWEN35) => s.import_state(c, pos, meta, bufs),
+            _ => false,
+        };
+        if ok {
+            self.position = Some(pos);
+        }
+        ok
+    }
+
+    /// Synchronously persist this decoder's complete state for the processed
+    /// `tokens` (which must equal its position) into `store`.
+    pub fn persist_prefix(
+        &mut self,
+        store: &crate::kv_store::KvStore,
+        tokens: &[u32],
+        image_keys: &[crate::vision::ImageSpanKey],
+    ) -> Result<(), String> {
+        if self.position != Some(tokens.len()) {
+            return Err("tokens must match the decoder position".into());
+        }
+        let exp = self.export_state().ok_or("state export unsupported for this decoder")?;
+        let before = store.stats().writes;
+        if !store.submit(tokens.to_vec(), image_keys.to_vec(), exp.kind, exp.meta, Box::new(exp.bufs), false) {
+            return Err("prefix-cache writer queue full".into());
+        }
+        store.flush();
+        if store.stats().writes == before {
+            return Err("prefix-cache write failed".into());
+        }
+        Ok(())
+    }
+
+    /// Restore the longest persisted strict prefix of `prompt` into this fresh
+    /// decoder. Returns the number of restored positions; the caller then
+    /// prefills `prompt[n..]`. On any failure the decoder must be discarded.
+    pub fn restore_prefix(
+        &mut self,
+        store: &crate::kv_store::KvStore,
+        prompt: &[u32],
+        image_keys: &[crate::vision::ImageSpanKey],
+    ) -> Result<usize, String> {
+        let hit = store.lookup_bounded(prompt, image_keys, self.limit.min(prompt.len().saturating_sub(1)))
+            .ok_or("no persisted prefix")?;
+        self.restore_hit(store, &hit)
+    }
+
+    pub(crate) fn restore_hit(&mut self, store: &crate::kv_store::KvStore, hit: &crate::kv_store::DiskHit) -> Result<usize, String> {
+        let gpu = self.checkpoint.gpu()?;
+        let (header, bufs) = store.load(hit, |h| {
+            let lens: Option<Vec<usize>> = h.buffer_lens.iter().map(|&l| usize::try_from(l).ok()).collect();
+            let lens = lens?;
+            if lens.is_empty() {
+                return Some(crate::linear::SharedBuffers::empty());
+            }
+            gpu.alloc_shared(&lens)
+        })?;
+        if !self.import_state(header.kind, header.tokens.len(), &header.meta, &bufs) {
+            self.position = None;
+            return Err("persisted prefix state is incompatible with this decoder".into());
+        }
+        store.record_restore(header.tokens.len());
+        Ok(header.tokens.len())
     }
 
     /// Rewind this decoder to a previously captured prompt-boundary snapshot.

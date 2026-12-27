@@ -1975,3 +1975,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (`IRXKV001`) state export / import.
+// ---------------------------------------------------------------------------
+
+impl MuseGlimmer {
+    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`)
+    /// as CPU metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
+    pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
+        let _ = (c, pos);
+        None
+    }
+
+    /// Rebuild a fresh decoder's state at `pos` from `export_state` output.
+    pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
+        let _ = (c, pos, meta, bufs);
+        false
+    }
+}

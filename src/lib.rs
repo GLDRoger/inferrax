@@ -10,6 +10,7 @@ mod experts;
 pub mod harness;
 pub mod hf;
 mod inkling2;
+pub mod kv_store;
 mod linear;
 mod prism;
 pub mod quant;

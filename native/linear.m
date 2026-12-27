@@ -1941,6 +1941,101 @@ void emlx_drop_snapshot(void *snapshot) {
     }
 }
 
+// Persistent prefix cache: copy the leading `lens[i]` bytes (0 = whole buffer) of
+// each source buffer into fresh CPU-visible Shared buffers in one blit, so a
+// background thread can stream them to SSD without touching the GPU again.
+void *emlx_snapshot_shared(void *handle, void *const *bufs, const size_t *lens, size_t count) {
+    @autoreleasepool {
+        if (!handle || !bufs || !lens || count == 0) return NULL;
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        linear_drain_mtl4_repair(linear);
+        id<MTLDevice> dev = linear->queue.device;
+        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
+        if (!cmd) return NULL;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) return NULL;
+        for (size_t i = 0; i < count; ++i) {
+            if (!bufs[i]) {
+                [blit endEncoding];
+                return NULL;
+            }
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            NSUInteger n = lens[i] ? (NSUInteger)lens[i] : src.length;
+            if (n > src.length) {
+                [blit endEncoding];
+                return NULL;
+            }
+            id<MTLBuffer> dst = [dev newBufferWithLength:(n ? n : 4) options:MTLResourceStorageModeShared];
+            if (!dst) {
+                [blit endEncoding];
+                return NULL;
+            }
+            if (n) [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:n];
+            [copies addObject:dst];
+        }
+        [blit endEncoding];
+        [cmd commit];
+        ++linear->waits;
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return NULL;
+        return (__bridge_retained void *)copies;
+    }
+}
+
+// Allocate zero-filled CPU-visible Shared buffers of the given lengths (restore staging).
+void *emlx_snapshot_alloc_shared(void *handle, const size_t *lens, size_t count) {
+    @autoreleasepool {
+        if (!handle || !lens || count == 0) return NULL;
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        id<MTLDevice> dev = linear->queue.device;
+        NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            if (lens[i] == 0) return NULL;
+            id<MTLBuffer> b = [dev newBufferWithLength:lens[i] options:MTLResourceStorageModeShared];
+            if (!b) return NULL;
+            [bufs addObject:b];
+        }
+        return (__bridge_retained void *)bufs;
+    }
+}
+
+size_t emlx_buffer_length(void *buf) {
+    if (!buf) return 0;
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+    return b.length;
+}
+
+// Allocate a retained Private state buffer from the decoder pool (same allocator
+// the native forwards use, so the owner's pool recycle/release paths apply).
+void *emlx_alloc_private(void *handle, size_t bytes) {
+    @autoreleasepool {
+        if (!handle || bytes == 0) return NULL;
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        if (bytes > linear->queue.device.maxBufferLength) return NULL;
+        id<MTLBuffer> b = pool_take(linear, bytes);
+        return b ? (__bridge_retained void *)b : NULL;
+    }
+}
+
+size_t emlx_snapshot_count(void *snapshot) {
+    if (!snapshot) return 0;
+    NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
+    return arr.count;
+}
+
+// Expose the CPU contents of buffer `idx` (Shared storage only).
+bool emlx_snapshot_contents(void *snapshot, size_t idx, void **contents, size_t *length) {
+    if (!snapshot || !contents || !length) return false;
+    NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
+    if (idx >= arr.count) return false;
+    id<MTLBuffer> b = arr[idx];
+    if (b.storageMode != MTLStorageModeShared) return false;
+    *contents = b.contents;
+    *length = b.length;
+    return *contents != NULL;
+}
+
 // Allocate independent Metal buffer clones of `src_bufs[0..count]` in one single blit CB.
 // On success, writes retained `id<MTLBuffer>` handles into `dst_bufs[i]` (owned by caller).
 bool emlx_clone_buffers_raw(void *handle, void *const *src_bufs, void **dst_bufs, size_t count) {

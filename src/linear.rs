@@ -495,6 +495,17 @@ unsafe extern "C" {
         count: usize,
     ) -> bool;
     fn emlx_drop_snapshot(snapshot: *mut c_void);
+    fn emlx_snapshot_shared(
+        handle: *mut c_void,
+        bufs: *const *mut c_void,
+        lens: *const usize,
+        count: usize,
+    ) -> *mut c_void;
+    fn emlx_snapshot_alloc_shared(handle: *mut c_void, lens: *const usize, count: usize) -> *mut c_void;
+    fn emlx_snapshot_count(snapshot: *mut c_void) -> usize;
+    fn emlx_buffer_length(buf: *mut c_void) -> usize;
+    fn emlx_alloc_private(handle: *mut c_void, bytes: usize) -> *mut c_void;
+    fn emlx_snapshot_contents(snapshot: *mut c_void, idx: usize, contents: *mut *mut c_void, length: *mut usize) -> bool;
     fn emlx_memory_stats(
         handle: *mut c_void,
         phys_cur: *mut u64,
@@ -512,6 +523,93 @@ impl Drop for BufferSnapshot {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             // SAFETY: unique owner of retained NSArray<id<MTLBuffer>>.
+            unsafe { emlx_drop_snapshot(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+/// CPU-visible (Shared storage) Metal buffer copies used by the persistent SSD
+/// prefix cache. Contents are plain unified memory once the capturing blit has
+/// completed, so they may be read (writer thread) or filled (restore) from any
+/// thread; ownership is unique.
+pub(crate) struct SharedBuffers {
+    handle: *mut c_void,
+    views: Vec<(*mut u8, usize)>,
+}
+
+// SAFETY: the retained NSArray and its Shared MTLBuffers are immutable objects
+// whose CPU contents are only accessed through this unique owner; Metal objects
+// may be released from any thread.
+unsafe impl Send for SharedBuffers {}
+
+impl SharedBuffers {
+    /// A snapshot without GPU buffers (CPU-only engine state lives in metadata).
+    pub(crate) fn empty() -> Self { Self { handle: ptr::null_mut(), views: Vec::new() } }
+
+    fn from_handle(handle: *mut c_void) -> Option<Self> {
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is a retained NSArray<id<MTLBuffer>> returned by the bridge.
+        let n = unsafe { emlx_snapshot_count(handle) };
+        let mut views = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut p = ptr::null_mut();
+            let mut len = 0usize;
+            // SAFETY: valid snapshot handle and index; outputs are writable locals.
+            if !unsafe { emlx_snapshot_contents(handle, i, &mut p, &mut len) } {
+                unsafe { emlx_drop_snapshot(handle) };
+                return None;
+            }
+            views.push((p.cast::<u8>(), len));
+        }
+        Some(Self { handle, views })
+    }
+
+    pub(crate) fn len(&self) -> usize { self.views.len() }
+
+    pub(crate) fn total_bytes(&self) -> u64 { self.views.iter().map(|v| v.1 as u64).sum() }
+
+    /// Convert into a restorable [`BufferSnapshot`] (same native object).
+    pub(crate) fn into_snapshot(mut self) -> BufferSnapshot {
+        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
+        BufferSnapshot { handle }
+    }
+
+    pub(crate) fn as_snapshot(&self) -> BufferSnapshotRef<'_> {
+        BufferSnapshotRef { handle: self.handle, _owner: std::marker::PhantomData }
+    }
+}
+
+/// Borrowed native snapshot handle usable with [`Linear::restore_buffers_ref`].
+pub(crate) struct BufferSnapshotRef<'a> {
+    handle: *mut c_void,
+    _owner: std::marker::PhantomData<&'a SharedBuffers>,
+}
+
+impl crate::kv_store::PayloadSource for SharedBuffers {
+    fn count(&self) -> usize { self.views.len() }
+    fn bytes(&self, index: usize) -> &[u8] {
+        let (p, n) = self.views[index];
+        // SAFETY: Shared MTLBuffer contents of length `n`, retained by `self`.
+        unsafe { std::slice::from_raw_parts(p, n) }
+    }
+}
+
+impl crate::kv_store::PayloadSink for SharedBuffers {
+    fn count(&self) -> usize { self.views.len() }
+    fn bytes_mut(&mut self, index: usize) -> &mut [u8] {
+        let (p, n) = self.views[index];
+        // SAFETY: uniquely owned Shared MTLBuffer contents of length `n`, not in use by the GPU.
+        unsafe { std::slice::from_raw_parts_mut(p, n) }
+    }
+}
+
+impl Drop for SharedBuffers {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: unique owner of the retained NSArray<id<MTLBuffer>>.
             unsafe { emlx_drop_snapshot(self.handle) };
             self.handle = ptr::null_mut();
         }
@@ -568,6 +666,63 @@ impl Linear {
         }
         // SAFETY: `snap.handle` and `dsts` are valid Metal objects; synchronous blit completes before return.
         unsafe { emlx_restore_buffers(self.handle.as_ptr(), snap.handle, dsts.as_ptr(), dsts.len()) }
+    }
+
+    /// Blit each staged buffer (its full length) into the leading bytes of `dsts[i]`.
+    pub(crate) fn restore_buffers_ref(&self, snap: &BufferSnapshotRef<'_>, dsts: &[*mut c_void]) -> bool {
+        if snap.handle.is_null() || dsts.is_empty() || dsts.iter().any(|p| p.is_null()) {
+            return false;
+        }
+        // SAFETY: as for `restore_buffers`; the borrowed snapshot outlives this call.
+        unsafe { emlx_restore_buffers(self.handle.as_ptr(), snap.handle, dsts.as_ptr(), dsts.len()) }
+    }
+
+    /// Copy the leading `lens[i]` bytes (`0` = whole buffer) of each buffer into
+    /// CPU-visible Shared copies (one synchronous blit) for SSD persistence.
+    pub(crate) fn snapshot_shared(&self, bufs: &[*mut c_void], lens: &[usize]) -> Option<SharedBuffers> {
+        if bufs.is_empty() || bufs.len() != lens.len() || bufs.iter().any(|p| p.is_null()) {
+            return None;
+        }
+        // SAFETY: `self.handle` is live and every element of `bufs` is a valid MTLBuffer.
+        let h = unsafe { emlx_snapshot_shared(self.handle.as_ptr(), bufs.as_ptr(), lens.as_ptr(), bufs.len()) };
+        SharedBuffers::from_handle(h)
+    }
+
+    /// Allocate Shared staging buffers of exactly `lens[i]` bytes for an SSD restore.
+    pub(crate) fn alloc_shared(&self, lens: &[usize]) -> Option<SharedBuffers> {
+        if lens.is_empty() || lens.contains(&0) {
+            return None;
+        }
+        // SAFETY: `self.handle` is live; `lens` is a valid slice.
+        let h = unsafe { emlx_snapshot_alloc_shared(self.handle.as_ptr(), lens.as_ptr(), lens.len()) };
+        SharedBuffers::from_handle(h)
+    }
+
+    /// Byte length of a live Metal buffer.
+    pub(crate) fn buffer_len(buf: *mut c_void) -> usize {
+        if buf.is_null() {
+            return 0;
+        }
+        // SAFETY: `buf` is a live MTLBuffer.
+        unsafe { emlx_buffer_length(buf) }
+    }
+
+    /// Allocate a retained Private buffer from this device's state pool (caller owns it;
+    /// release through the model's usual pool-recycle / drop path).
+    pub(crate) fn alloc_private(&self, bytes: usize) -> *mut c_void {
+        // SAFETY: `self.handle` is live.
+        unsafe { emlx_alloc_private(self.handle.as_ptr(), bytes) }
+    }
+
+    /// Blit staged Shared buffers into destination GPU buffers (prefix copies).
+    pub(crate) fn restore_shared(&self, src: &SharedBuffers, dsts: &[*mut c_void]) -> bool {
+        if src.len() != dsts.len() {
+            return false;
+        }
+        if dsts.is_empty() {
+            return true;
+        }
+        self.restore_buffers_ref(&src.as_snapshot(), dsts)
     }
 
     pub(crate) fn memory_stats(&self) -> MemoryStats {
