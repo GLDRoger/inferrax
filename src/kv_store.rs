@@ -52,7 +52,7 @@ const FLAG_EPHEMERAL: u32 = 1;
 /// Stale temp files older than this are removed on startup (any PID).
 const STALE_TMP: Duration = Duration::from_secs(120);
 /// At most this many bytes of captured snapshots may wait for the writer.
-const DEFAULT_QUEUE_BYTES: u64 = 4 << 30;
+const DEFAULT_QUEUE_BYTES: u64 = 2 << 30;
 const DEFAULT_QUEUE_JOBS: usize = 8;
 
 // ---------------------------------------------------------------------------
@@ -738,8 +738,18 @@ impl KvStore {
     /// snapshots from headers only. Corrupt files and stale temp files are removed.
     pub fn open(cfg: KvStoreConfig, fingerprint: Fingerprint) -> Result<Self, String> {
         let root = cfg.dir.clone();
+        if let Ok(m) = fs::symlink_metadata(&root) {
+            if m.file_type().is_symlink() {
+                return Err(format!("refusing symlinked prefix-cache root: {}", root.display()));
+            }
+        }
         let dir = root.join(fingerprint.dir_name());
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if let Ok(m) = fs::symlink_metadata(&dir) {
+            if m.file_type().is_symlink() {
+                return Err(format!("refusing symlinked prefix-cache directory: {}", dir.display()));
+            }
+        }
         for d in [&root, &dir] {
             let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
         }
@@ -749,12 +759,12 @@ impl KvStore {
             write_skips: AtomicU64::new(0), evictions: AtomicU64::new(0), corrupt: AtomicU64::new(0),
         };
         let mut index = Index { entries: Vec::new(), foreign: Vec::new(), next_id: 1, clock: 0 };
-        // Own snapshots: header-only scan.
+        // Own snapshots: header-only scan (never follow symlinks).
         for item in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
             let path = item.path();
             let name = item.file_name().to_string_lossy().into_owned();
-            let Ok(meta) = item.metadata() else { continue };
-            if !meta.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.file_type().is_file() {
                 continue;
             }
             if is_tmp(&name) {
@@ -1003,6 +1013,10 @@ impl KvStore {
         hit: &DiskHit,
         alloc: impl FnOnce(&SnapshotHeader) -> Option<S>,
     ) -> Result<(SnapshotHeader, S), (String, bool)> {
+        let lmeta = fs::symlink_metadata(path).map_err(|e| (format!("{}: {e}", path.display()), false))?;
+        if !lmeta.file_type().is_file() {
+            return Err(("refusing non-regular or symlinked snapshot".into(), false));
+        }
         let mut f = File::open(path).map_err(|e| (format!("{}: {e}", path.display()), false))?;
         let header = read_header_from(&mut f).map_err(|e| (e, true))?;
         if header.fingerprint != self.shared.fingerprint {
@@ -1310,23 +1324,36 @@ pub fn summarize_dir(root: &Path) -> Vec<DirModelSummary> {
 }
 
 /// Delete all snapshot and temp files under `root` (only files this cache owns).
-pub fn clear_dir(root: &Path) -> (usize, u64) {
+/// Refuses to follow a symlinked root directory.
+pub fn clear_dir(root: &Path) -> Result<(usize, u64), String> {
+    if let Ok(m) = fs::symlink_metadata(root) {
+        if m.file_type().is_symlink() {
+            return Err(format!("refusing to clear symlinked cache directory: {}", root.display()));
+        }
+    } else {
+        return Ok((0, 0));
+    }
     let mut n = 0;
     let mut bytes = 0;
-    let Ok(rd) = fs::read_dir(root) else { return (0, 0) };
+    let Ok(rd) = fs::read_dir(root) else { return Ok((0, 0)) };
     for sub in rd.flatten() {
-        if !sub.file_type().is_ok_and(|t| t.is_dir()) {
+        let Ok(st) = fs::symlink_metadata(sub.path()) else { continue };
+        if !st.file_type().is_dir() {
             continue;
         }
         let Ok(files) = fs::read_dir(sub.path()) else { continue };
         for f in files.flatten() {
             let p = f.path();
+            let Ok(ft) = fs::symlink_metadata(&p) else { continue };
+            if !ft.file_type().is_file() {
+                continue;
+            }
             let name = f.file_name().to_string_lossy().into_owned();
             let ours = p.extension().and_then(|e| e.to_str()) == Some(EXTENSION) || is_tmp(&name);
             if !ours {
                 continue;
             }
-            let len = f.metadata().map_or(0, |m| m.len());
+            let len = ft.len();
             if fs::remove_file(&p).is_ok() {
                 n += 1;
                 bytes += len;
@@ -1334,7 +1361,7 @@ pub fn clear_dir(root: &Path) -> (usize, u64) {
         }
         let _ = fs::remove_dir(sub.path());
     }
-    (n, bytes)
+    Ok((n, bytes))
 }
 
 #[cfg(test)]

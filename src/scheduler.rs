@@ -135,9 +135,9 @@ pub struct PrefixCacheStats {
 }
 
 /// Defaults for persisting prompt states to the SSD prefix cache.
-pub const DEFAULT_DISK_MIN_TOKENS: usize = 512;
+pub const DEFAULT_DISK_MIN_TOKENS: usize = 64;
 /// Long prompts are also checkpointed to SSD every this many prefill tokens.
-pub const DEFAULT_DISK_INTERVAL: usize = 8192;
+pub const DEFAULT_DISK_INTERVAL: usize = 4096;
 /// An SSD prefix must beat the best RAM prefix by this many tokens to be preferred.
 pub const DEFAULT_DISK_MIN_GAIN: usize = 256;
 

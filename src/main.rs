@@ -4,8 +4,9 @@ mod generation;
 use fixture::{fixture, max_error, reference};
 use inferrax::{
     Checkpoint, MetalMoe, Shape,
-    cli::{CliCommand, InspectArgs, PackArgs, PushArgs, parse_cli_args},
+    cli::{CacheAction, CacheArgs, CliCommand, InspectArgs, PackArgs, PushArgs, parse_cli_args},
     hf::{PushOptions, push_to_hub},
+    kv_store,
     rax::{self, PackOptions, RaxReader, RaxTensorStorage},
     ui,
 };
@@ -573,6 +574,91 @@ fn push(args: PushArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn cache_cmd(args: CacheArgs) -> Result<(), String> {
+    let dir = args.dir.unwrap_or_else(kv_store::default_cache_dir);
+    let st = ui::Style::stdout();
+    match args.action {
+        CacheAction::Status => {
+            let summaries = kv_store::summarize_dir(&dir);
+            let total_entries: usize = summaries.iter().map(|s| s.entries).sum();
+            let total_bytes: u64 = summaries.iter().map(|s| s.bytes).sum();
+            if st.color {
+                let mut rows = vec![
+                    format!(
+                        "{}  {}",
+                        st.muted("Dir:     "),
+                        st.white_bold(&dir.display().to_string()),
+                    ),
+                    format!(
+                        "{}  {} model(s)  •  {} entries  •  {} on disk",
+                        st.muted("Usage:   "),
+                        st.cyan_bold(&summaries.len().to_string()),
+                        st.green_bold(&ui::fmt_num(total_entries)),
+                        st.magenta_bold(&ui::fmt_bytes(total_bytes as usize)),
+                    ),
+                ];
+                if !summaries.is_empty() {
+                    rows.push(String::new());
+                    for s in &summaries {
+                        let name = if s.label.is_empty() {
+                            s.fingerprint_dir.as_str()
+                        } else {
+                            s.label.as_str()
+                        };
+                        rows.push(format!(
+                            "  {}  {}  ({} entries, max {} tok, {})",
+                            st.cyan(&s.fingerprint_dir[..s.fingerprint_dir.len().min(12)]),
+                            st.white_bold(name),
+                            s.entries,
+                            ui::fmt_num(s.max_tokens),
+                            st.amber(&ui::fmt_bytes(s.bytes as usize)),
+                        ));
+                    }
+                }
+                print!(
+                    "\n{}",
+                    ui::render_card(st, &st.cyan_bold("SSD PREFIX KV CACHE"), &rows, 72)
+                );
+            } else {
+                println!(
+                    "dir={} models={} entries={} bytes={}",
+                    dir.display(),
+                    summaries.len(),
+                    total_entries,
+                    total_bytes
+                );
+                for s in &summaries {
+                    println!(
+                        "model fp={} entries={} bytes={} max_tokens={} label={:?}",
+                        s.fingerprint_dir, s.entries, s.bytes, s.max_tokens, s.label
+                    );
+                }
+            }
+            Ok(())
+        }
+        CacheAction::Clear => {
+            let (files, bytes) = kv_store::clear_dir(&dir)?;
+            if st.color {
+                println!(
+                    "  {} Cleared {} file(s) ({}) from {}",
+                    st.green_bold("✓"),
+                    st.white_bold(&files.to_string()),
+                    st.magenta_bold(&ui::fmt_bytes(bytes as usize)),
+                    st.cyan(&dir.display().to_string()),
+                );
+            } else {
+                println!(
+                    "cleared dir={} files={} bytes={}",
+                    dir.display(),
+                    files,
+                    bytes
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let raw_os: Vec<_> = std::env::args_os().skip(1).collect();
     if raw_os.is_empty() {
@@ -627,6 +713,7 @@ fn main() -> ExitCode {
         }
         CliCommand::Bench { small } => benchmark(if small { SMALL } else { QWEN3_BLOCK }),
         CliCommand::Inspect(inspect_args) => inspect(inspect_args),
+        CliCommand::Cache(cache_args) => cache_cmd(cache_args),
         CliCommand::Serve(serve_args) => generation::serve(serve_args),
         CliCommand::Chat(chat_args) => generation::chat(chat_args),
         CliCommand::Pack(pack_args) => pack(pack_args),

@@ -168,6 +168,7 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     cfg.max_sequences = 3;
     cfg.max_model_len = Some(48);
     cfg.token_budget = 32;
+    cfg.prefix_cache_disk_bytes = 0;
 
     // SAFETY: fixture directory stays immutable until after server thread joins.
     let server = unsafe { Server::start(cfg) }.unwrap();
@@ -394,6 +395,7 @@ fn handles_context_truncation_chunked_transfer_validation_and_malformed_http() {
     cfg.max_sequences = 2;
     cfg.max_model_len = Some(14);
     cfg.token_budget = 32;
+    cfg.prefix_cache_disk_bytes = 0;
 
     // SAFETY: fixture directory stays immutable until after server thread joins.
     let server = unsafe { Server::start(cfg) }.unwrap();
@@ -567,4 +569,139 @@ fn handles_context_truncation_chunked_transfer_validation_and_malformed_http() {
 
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+}
+
+#[test]
+fn server_ssd_prefix_cache_persists_across_restart_and_clear_endpoint_works() {
+    let f = Fixture::new();
+    let cache_dir = std::env::temp_dir().join(format!(
+        "emlx-server-ssd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    let make_cfg = |disk_bytes: u64| {
+        let mut cfg = ServerConfig::new(f.0.clone());
+        cfg.port = 0;
+        cfg.model_name = "test-model".to_owned();
+        cfg.shared_cache_bytes = 0;
+        cfg.expert_cache_bytes = 0;
+        cfg.max_sequences = 2;
+        cfg.max_model_len = Some(48);
+        cfg.token_budget = 32;
+        cfg.prefix_cache_entries = 0; // pure zero-RAM SSD tier!
+        cfg.prefix_cache_dir = Some(cache_dir.clone());
+        cfg.prefix_cache_disk_bytes = disk_bytes;
+        cfg.prefix_cache_min_tokens = 1;
+        cfg
+    };
+
+    // 1. Server #1: handles Turn 1, writes snapshots to SSD, shuts down cleanly (drains writer).
+    let turn1_reply = {
+        let server = unsafe { Server::start(make_cfg(64 << 20)) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let handle = thread::spawn(move || server.run().unwrap());
+
+        let req1 = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello world"}],
+            "max_tokens": 3,
+            "stream": false
+        })
+        .to_string();
+        let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req1));
+        assert_eq!(st, 200, "body={body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        let reply = v["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        reply
+    };
+
+    // Build Turn 2 extending Turn 1.
+    let req2 = json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hello world"},
+            {"role": "assistant", "content": turn1_reply},
+            {"role": "user", "content": "hello"}
+        ],
+        "max_tokens": 4,
+        "stream": false
+    })
+    .to_string();
+
+    // Cold reference server (no disk cache, no RAM cache) for exact greedy parity.
+    let expected_turn2 = {
+        let server = unsafe { Server::start(make_cfg(0)) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let handle = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req2));
+        assert_eq!(st, 200, "body={body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let reply = v["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        reply
+    };
+
+    // 2. Server #2 (fresh restart on the same SSD dir, 0 RAM entries): must hit SSD and match cold bit-exact!
+    {
+        let server = unsafe { Server::start(make_cfg(64 << 20)) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let handle = thread::spawn(move || server.run().unwrap());
+
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["prefix_cache"]["disk_enabled"], true, "health={h}");
+        assert_eq!(h["prefix_cache"]["ram_entries"], 0, "health={h}");
+        assert!(h["prefix_cache"]["disk_entries"].as_u64().unwrap() >= 1, "health={h}");
+        assert!(h["prefix_cache"]["disk_bytes"].as_u64().unwrap() > 0, "health={h}");
+        assert_eq!(h["prefix_cache"]["disk_cap_bytes"], 64u64 << 20);
+        assert_eq!(h["prefix_cache"]["disk_bytes_read"], 0, "startup must not read payloads: {h}");
+
+        let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req2));
+        assert_eq!(st, 200, "body={body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0,
+            "expected SSD prefix cache hit after restart: {v}"
+        );
+        let actual_turn2 = v["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+        assert_eq!(actual_turn2, expected_turn2, "cross-restart SSD reply must match cold prefill bit-for-bit");
+
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["prefix_cache"]["disk_hits"], 1, "health={h}");
+        assert!(h["prefix_cache"]["disk_tokens_restored"].as_u64().unwrap() > 0, "health={h}");
+        assert!(h["prefix_cache"]["disk_bytes_read"].as_u64().unwrap() > 0, "health={h}");
+
+        // 3. POST /v1/cache/clear clears SSD files and updates /health.
+        let (st, _, body) = http_call(addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 200, "body={body}");
+        let cl: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cl["cleared"], true, "clear={cl}");
+        assert!(cl["disk_files_cleared"].as_u64().unwrap() >= 1, "clear={cl}");
+
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["prefix_cache"]["disk_entries"], 0, "health={h}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    let _ = fs::remove_dir_all(&cache_dir);
 }

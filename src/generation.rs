@@ -843,6 +843,16 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
         };
 
         let stats = server.stats();
+        let ssd_part = stats.prefix.disk.map_or_else(String::new, |d| {
+            format!(
+                "  •  SSD {}H/{}M ({} restored, {}e {})",
+                d.hits,
+                d.misses,
+                ui::fmt_num(d.tokens_restored as usize),
+                d.entries,
+                ui::fmt_bytes(d.bytes as usize),
+            )
+        });
         let mut summary_lines = vec![
             format!(
                 "{}  {} ({})   {} {}",
@@ -853,12 +863,13 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
                 st.cyan(&launch_ctx.base_url_root()),
             ),
             format!(
-                "{}  {}   {} {} hits ({} cached tok)",
+                "{}  {}   {} {} hits ({} cached tok){}",
                 st.muted("Requests:  "),
                 st.white_bold(&stats.total_requests.to_string()),
                 st.muted("prefix cache:"),
                 st.green_bold(&stats.prefix.hits.to_string()),
                 st.green(&ui::fmt_num(stats.prefix.cached_tokens_read)),
+                st.cyan(&ssd_part),
             ),
             format!(
                 "{}  {} peak phys  •  {} peak rss  •  {} Metal",
@@ -1030,7 +1041,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
             ),
             format!("{}  {spec_badge}", st.muted("Speculate: ")),
             format!(
-                "{}  shared {}  •  expert {}  •  kv {}  •  prefix {} slots",
+                "{}  shared {}  •  expert {}  •  kv {}  •  prefix {} RAM slots",
                 st.muted("Memory:    "),
                 st.white_bold(&ui::fmt_bytes(
                     server.stats().shared_cache_bytes.max(cfg.shared_cache_bytes)
@@ -1039,6 +1050,18 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
                 st.cyan_bold(cfg.kv_cache.name()),
                 st.green_bold(&cfg.prefix_cache_entries.to_string()),
             ),
+            if let (Some(disk_dir), Some(ds)) = (server.disk_cache_dir(), server.stats().prefix.disk) {
+                format!(
+                    "{}  {} ({} entries, {}/{})",
+                    st.muted("SSD Cache: "),
+                    st.cyan(&disk_dir.display().to_string()),
+                    st.green_bold(&ds.entries.to_string()),
+                    st.white_bold(&ui::fmt_bytes(ds.bytes as usize)),
+                    st.muted(&ui::fmt_bytes(ds.cap_bytes as usize)),
+                )
+            } else {
+                format!("{}  {}", st.muted("SSD Cache: "), st.muted("disabled"))
+            },
             String::new(),
             format!(
                 "{}  {}",
@@ -1115,14 +1138,25 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
     } else {
         "—".into()
     };
+    let ssd_part = stats.prefix.disk.map_or_else(String::new, |d| {
+        format!(
+            "  •  SSD {}H/{}M ({} tok, {}e {})",
+            d.hits,
+            d.misses,
+            ui::fmt_num(d.tokens_restored as usize),
+            d.entries,
+            ui::fmt_bytes(d.bytes as usize),
+        )
+    });
     let mut summary_lines = vec![
         format!(
-            "{}  {}   {} {} hits ({} cached tok)",
+            "{}  {}   {} {} hits ({} cached tok){}",
             st.muted("Requests:  "),
             st.white_bold(&stats.total_requests.to_string()),
             st.muted("prefix cache:"),
             st.green_bold(&stats.prefix.hits.to_string()),
             st.green(&ui::fmt_num(stats.prefix.cached_tokens_read)),
+            st.cyan(&ssd_part),
         ),
         format!(
             "{}  {}   {} {}",
@@ -1189,6 +1223,10 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     let draft_clip = args.draft_clip;
     let mut thinking = args.thinking;
     let system_prompt = args.system_prompt;
+    let prefix_cache_entries = args.prefix_cache_entries;
+    let prefix_cache_dir = args.prefix_cache_dir;
+    let prefix_cache_disk_bytes = args.prefix_cache_disk_bytes;
+    let prefix_cache_min_tokens = args.prefix_cache_min_tokens;
     let target_quant = args.target_quant;
     let act_quant = args.act_quant;
     let model_name = resolved.display_name;
@@ -1300,7 +1338,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                         token_budget: 24576,
                         lookahead: max_d,
                         max_model_len: effective_len,
-                        prefix_cache_entries: 4,
+                        prefix_cache_entries,
                     },
                 ),
             )
@@ -1318,7 +1356,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                 token_budget: 24576,
                 lookahead: la,
                 max_model_len: effective_len,
-                prefix_cache_entries: 4,
+                prefix_cache_entries,
             };
             let s_res = match Scheduler::with_options(&model, None, opts(eff_la)) {
                 Err(error)
@@ -1350,6 +1388,24 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             return Err(e);
         }
     };
+    let mut resolved_disk_dir: Option<std::path::PathBuf> = None;
+    if prefix_cache_disk_bytes > 0 {
+        let explicit_dir = prefix_cache_dir.is_some();
+        let dir = prefix_cache_dir.unwrap_or_else(inferrax::kv_store::default_cache_dir);
+        let mut kv_cfg = inferrax::kv_store::KvStoreConfig::new(dir.clone(), prefix_cache_disk_bytes);
+        kv_cfg.label = model_name.clone();
+        sched.set_disk_min_tokens(prefix_cache_min_tokens);
+        match sched.open_disk_cache(kv_cfg) {
+            Ok(_) => resolved_disk_dir = Some(dir),
+            Err(e) if explicit_dir => {
+                spinner.finish_clear();
+                return Err(format!("failed to open SSD prefix cache: {e}"));
+            }
+            Err(e) => {
+                eprintln!("warning: disabling SSD prefix cache ({e})");
+            }
+        }
+    }
     spinner.finish_ok(&format!("Ready — {}", st.white_bold(&model_name)));
 
     let spec_str = if draft.is_some() {
@@ -1385,6 +1441,18 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             st.muted("speculate:"),
             spec_str
         ),
+        if let (Some(d), Some(ds)) = (&resolved_disk_dir, sched.prefix_cache_stats().disk) {
+            format!(
+                "{}  {} ({}e, {}/{})",
+                st.muted("SSD KV:   "),
+                st.cyan(&d.display().to_string()),
+                st.green_bold(&ds.entries.to_string()),
+                st.white_bold(&ui::fmt_bytes(ds.bytes as usize)),
+                st.muted(&ui::fmt_bytes(ds.cap_bytes as usize)),
+            )
+        } else {
+            format!("{}  {}", st.muted("SSD KV:   "), st.muted("disabled"))
+        },
         format!(
             "{}  {}",
             st.muted("Commands: "),
@@ -1501,6 +1569,24 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                         pc.misses,
                         ui::fmt_num(pc.cached_tokens_read),
                     ));
+                    if let Some(d) = pc.disk {
+                        let dr = if d.cap_bytes > 0 {
+                            d.bytes as f64 / d.cap_bytes as f64
+                        } else {
+                            0.0
+                        };
+                        stats_lines.push(format!(
+                            "{} {} {}e {}/{} ({}H/{}M {} tok)",
+                            st.cyan_bold("SSD KV "),
+                            ui::render_hud_bar(st, dr, 14, ui::BarTheme::Emerald),
+                            d.entries,
+                            ui::fmt_bytes(d.bytes as usize),
+                            ui::fmt_bytes(d.cap_bytes as usize),
+                            d.hits,
+                            d.misses,
+                            ui::fmt_num(d.tokens_restored as usize),
+                        ));
+                    }
                     let d_ratio = if ds.verified > 0 {
                         ds.accepted as f64 / ds.verified as f64
                     } else {
@@ -1571,7 +1657,9 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         let req_id = format!("chat-{turn_num}");
         let draft_before = sched.draft_stats();
         let started = Instant::now();
-        let cached = sched.submit_with_cache(&req_id, prompt_ids, max_tokens)?;
+        let lookup = sched.submit_with_checkpoints(&req_id, prompt_ids, max_tokens, &[])?;
+        let cached = lookup.cached_tokens;
+        let disk_cached = lookup.disk_tokens;
 
         let mut ttft: Option<Instant> = None;
         let mut out_tokens = 0usize;
@@ -1723,7 +1811,13 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
                 d_ver
             ));
         }
-        if cached > 0 {
+        if disk_cached > 0 {
+            meta.push_str(&format!(
+                "  {}  {}",
+                st.muted("•"),
+                st.cyan_bold(&format!("⚡SSD HIT {disk_cached}/{prompt_len}"))
+            ));
+        } else if cached > 0 {
             meta.push_str(&format!(
                 "  {}  {}",
                 st.muted("•"),
@@ -1739,6 +1833,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         });
     }
 
+    sched.flush_disk_cache();
     eprintln!("  {}\n", st.muted("Bye!"));
     Ok(())
 }

@@ -310,7 +310,7 @@ fn kv_store_ephemeral_checkpoints_are_superseded_and_clear_removes_all() {
     assert_eq!(sum.len(), 1);
     assert_eq!(sum[0].entries, 1);
     assert_eq!(sum[0].max_tokens, 10);
-    assert_eq!(kv_store::clear_dir(&d.0).0, 1);
+    assert_eq!(kv_store::clear_dir(&d.0).unwrap().0, 1);
     assert!(kv_files(&d.0).is_empty());
 }
 

@@ -1148,6 +1148,7 @@ pub struct LiveReqView {
     pub stream: bool,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub disk_tokens: usize,
     pub output_tokens: usize,
     pub elapsed_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -1164,6 +1165,7 @@ pub struct CompletedReqView {
     pub stream: bool,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub disk_tokens: usize,
     pub miss_lcp: usize,
     pub miss_cached_len: usize,
     pub output_tokens: usize,
@@ -1185,6 +1187,13 @@ pub struct DashboardSample {
     pub prefix_hits: usize,
     pub prefix_misses: usize,
     pub prefix_cached_tokens: usize,
+    pub disk_enabled: bool,
+    pub disk_entries: usize,
+    pub disk_bytes: u64,
+    pub disk_cap_bytes: u64,
+    pub disk_hits: u64,
+    pub disk_misses: u64,
+    pub disk_tokens_restored: u64,
     pub draft_verified: usize,
     pub draft_accepted: usize,
     pub draft_replayed: usize,
@@ -1557,26 +1566,53 @@ impl DashboardState {
             st.muted(&format!("hit:{exp_hit_pct:.0}%")),
         );
 
-        let pc_total = s.prefix_hits + s.prefix_misses;
+        let pc_hits_all = s.prefix_hits as u64 + if s.prefix_capacity == 0 { s.disk_hits } else { 0 };
+        let pc_misses_all = s.prefix_misses as u64 + if s.prefix_capacity == 0 { s.disk_misses } else { 0 };
+        let pc_total = pc_hits_all + pc_misses_all;
         let pc_ratio = if pc_total > 0 {
-            s.prefix_hits as f64 / pc_total as f64
+            pc_hits_all as f64 / pc_total as f64
+        } else if s.disk_enabled && s.disk_cap_bytes > 0 {
+            s.disk_bytes as f64 / s.disk_cap_bytes as f64
         } else if s.prefix_capacity > 0 {
             s.prefix_entries as f64 / s.prefix_capacity as f64
         } else {
             0.0
         };
-        let g_prefix = format!(
-            "{} {} {} {}",
-            st.green_bold("PREFIX "),
-            render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
-            st.green(&format!("{}/{} slots", s.prefix_entries, s.prefix_capacity)),
-            st.muted(&format!(
-                "{}H/{}M {}tok",
-                s.prefix_hits,
-                s.prefix_misses,
-                fmt_num(s.prefix_cached_tokens)
-            )),
-        );
+        let g_prefix = if s.disk_enabled {
+            format!(
+                "{} {} {} {}",
+                st.green_bold("PREFIX "),
+                render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
+                st.green(&format!(
+                    "RAM:{}/{} SSD:{}e {}/{}",
+                    s.prefix_entries,
+                    s.prefix_capacity,
+                    s.disk_entries,
+                    fmt_bytes(s.disk_bytes as usize),
+                    fmt_bytes(s.disk_cap_bytes as usize)
+                )),
+                st.muted(&format!(
+                    "{}H({}ssd)/{}M {}tok",
+                    s.prefix_hits,
+                    s.disk_hits,
+                    pc_misses_all,
+                    fmt_num(s.prefix_cached_tokens)
+                )),
+            )
+        } else {
+            format!(
+                "{} {} {} {}",
+                st.green_bold("PREFIX "),
+                render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
+                st.green(&format!("{}/{} slots", s.prefix_entries, s.prefix_capacity)),
+                st.muted(&format!(
+                    "{}H/{}M {}tok",
+                    s.prefix_hits,
+                    s.prefix_misses,
+                    fmt_num(s.prefix_cached_tokens)
+                )),
+            )
+        };
 
         let spec_ratio = if s.draft_verified > 0 {
             s.draft_accepted as f64 / s.draft_verified as f64
@@ -1656,7 +1692,9 @@ impl DashboardState {
             } else {
                 st.amber_bold(&format!("{spin_glyph} PREFILL"))
             };
-            let cache_str = if req.cached_tokens > 0 {
+            let cache_str = if req.disk_tokens > 0 {
+                format!(" {}", st.cyan(&format!("({} SSD)", req.disk_tokens)))
+            } else if req.cached_tokens > 0 {
                 format!(" {}", st.green(&format!("({} cached)", req.cached_tokens)))
             } else {
                 String::new()
@@ -1692,7 +1730,9 @@ impl DashboardState {
             } else {
                 st.red_bold(&status_s)
             };
-            let cache_part = if req.cached_tokens > 0 {
+            let cache_part = if req.disk_tokens > 0 {
+                format!(" {}", st.cyan(&format!("({}⚡ssd)", req.disk_tokens)))
+            } else if req.cached_tokens > 0 {
                 format!(" {}", st.green(&format!("({}⚡)", req.cached_tokens)))
             } else if req.miss_cached_len > 0 && req.miss_lcp > 0 {
                 format!(" {}", st.muted(&format!("(miss@{}/{})", req.miss_lcp, req.miss_cached_len)))
@@ -1719,7 +1759,9 @@ impl DashboardState {
             if req.stream {
                 badges.push_str(&format!(" {}", st.muted("sse")));
             }
-            if req.cached_tokens > 0 {
+            if req.disk_tokens > 0 {
+                badges.push_str(&format!(" {}", st.cyan_bold("⚡ssd")));
+            } else if req.cached_tokens > 0 {
                 badges.push_str(&format!(" {}", st.green_bold("⚡cache")));
             }
             if req.used_thinking {
@@ -1869,6 +1911,7 @@ pub fn print_help(to_stderr: bool) {
     s.push('\n');
 
     s.push_str(&section("BENCHMARKS & DIAGNOSTICS"));
+    s.push_str(&row("cache", "<status|clear> [--dir <PATH>]", "Inspect or clear persistent SSD prefix KV cache"));
     s.push_str(&row("bench-decode", "<MODEL> <PROMPT> <N>", "JSON decode latency, TTFT, and cache telemetry"));
     s.push_str(&row("bench-batch", "<MODEL> <N> <CC> <BUDGET> ...", "JSON batched + speculative throughput benchmark"));
     s.push_str(&row("inspect", "<PATH|FILE.rax|REPO> [--verify]", "Inspect .rax or SafeTensors layout, quantization & SHA-256"));
@@ -1958,13 +2001,17 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
-            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU prefix-cache slots (default: 4, 0 disables)"));
+            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
+            s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory (default: ~/.cache/inferrax/kv-cache)"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (e.g. 32g, 64g, 0 disables; default: 32g)"));
+            s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
+            s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
             s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("ENDPOINTS")));
             s.push_str("    OpenAI:     POST /v1/chat/completions • POST /v1/responses • POST /v1/completions • GET /v1/models\n");
             s.push_str("    Anthropic:  POST /v1/messages • POST /v1/messages/count_tokens\n");
-            s.push_str("    Harness:    GET /v1/harness • GET /api/v0/models • GET /props • GET /health\n\n");
+            s.push_str("    Harness:    GET /v1/harness • GET /api/v0/models • GET /props • GET /health • POST /v1/cache/clear\n\n");
         }
         "pack" | "convert" => {
             s.push_str(&format!(
@@ -2038,6 +2085,11 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
+            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
+            s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (default: 32g, 0 disables)"));
+            s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
+            s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
             s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
             s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
             s.push('\n');
@@ -2100,6 +2152,21 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--small", "Run smaller 320x288 resident Metal MoE microbenchmark"));
             s.push('\n');
         }
+        "cache" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax cache"),
+                st.muted("<status|clear> [--dir <PATH>]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SUBCOMMANDS")));
+            s.push_str(&flag("status", "Show cached models, entry counts, and SSD disk usage"));
+            s.push_str(&flag("clear", "Delete all cached `.kvcache` snapshots in the cache directory"));
+            s.push('\n');
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--dir <PATH>", "Cache root directory (default: $INFERRAX_CACHE_DIR/kv-cache or ~/.cache/inferrax/kv-cache)"));
+            s.push('\n');
+        }
         other => {
             return Err(format!(
                 "unknown help topic '{other}' (run `inferrax --help` for all commands)"
@@ -2127,7 +2194,7 @@ pub struct RequestLog<'a> {
     pub used_tools: bool,
 }
 
-pub fn log_server_request(r: &RequestLog<'_>) {
+pub fn log_server_request_with_disk(r: &RequestLog<'_>, disk_tokens: usize) {
     let st = Style::stderr();
     let ts = st.muted(&clock_hms());
     let status_s = format!("{}", r.status);
@@ -2140,7 +2207,12 @@ pub fn log_server_request(r: &RequestLog<'_>) {
     };
     let tok_s = compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
 
-    let cache_part = if r.cached_tokens > 0 {
+    let cache_part = if disk_tokens > 0 {
+        format!(
+            " {}",
+            st.cyan(&format!("({disk_tokens} SSD)"))
+        )
+    } else if r.cached_tokens > 0 {
         format!(
             " {}",
             st.green(&format!("({} cached)", r.cached_tokens))
@@ -2158,7 +2230,9 @@ pub fn log_server_request(r: &RequestLog<'_>) {
     if r.stream {
         badges.push_str(&format!(" {}", st.muted("sse")));
     }
-    if r.cached_tokens > 0 {
+    if disk_tokens > 0 {
+        badges.push_str(&format!(" {}", st.cyan_bold("⚡ssd")));
+    } else if r.cached_tokens > 0 {
         badges.push_str(&format!(" {}", st.green_bold("⚡cache")));
     }
     if r.used_thinking {
@@ -2187,6 +2261,10 @@ pub fn log_server_request(r: &RequestLog<'_>) {
         st.magenta("→"),
         r.output_tokens,
     );
+}
+
+pub fn log_server_request(r: &RequestLog<'_>) {
+    log_server_request_with_disk(r, 0);
 }
 
 /// Compute decode throughput (tok/s) excluding TTFT when `output_tokens > 1`.
@@ -2271,6 +2349,13 @@ mod tests {
             prefix_hits: 3,
             prefix_misses: 2,
             prefix_cached_tokens: 82_000,
+            disk_enabled: true,
+            disk_entries: 6,
+            disk_bytes: 3u64 << 30,
+            disk_cap_bytes: 32u64 << 30,
+            disk_hits: 2,
+            disk_misses: 1,
+            disk_tokens_restored: 54_000,
             draft_verified: 400,
             draft_accepted: 320,
             draft_replayed: 0,
@@ -2287,6 +2372,7 @@ mod tests {
                 stream: true,
                 prompt_tokens: 37292,
                 cached_tokens: 36800,
+                disk_tokens: 36800,
                 output_tokens: 142,
                 elapsed_ms: 1900.0,
                 ttft_ms: Some(420.0),
@@ -2300,6 +2386,7 @@ mod tests {
                 stream: true,
                 prompt_tokens: 17304,
                 cached_tokens: 17200,
+                disk_tokens: 17200,
                 miss_lcp: 0,
                 miss_cached_len: 0,
                 output_tokens: 322,

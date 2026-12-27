@@ -255,6 +255,7 @@ fn cli_serve_launcher_spawns_xerxes_against_live_rax_server() {
             "64",
             "--cc",
             "2",
+            "--no-disk-cache",
             "--",
             "--resume",
             "check",
@@ -508,6 +509,131 @@ fn cli_inspect_rejects_rax_with_path_traversal_asset_name() {
     assert!(!out.status.success(), "inspect must reject traversal asset: {out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("invalid .rax asset name"), "stderr={stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_cache_flags_and_status_clear_subcommands_work() {
+    use inferrax::cli::{CacheAction, CliCommand, parse_cli_args};
+    use inferrax::kv_store::{Fingerprint, KvStore, KvStoreConfig};
+
+    // 1. Parse serve / launch / chat SSD cache flags.
+    let serve = parse_cli_args(&[
+        "serve".into(),
+        "--model".into(),
+        "/tmp/m".into(),
+        "--prefix-cache-dir".into(),
+        "/tmp/kv".into(),
+        "--prefix-cache-disk-size".into(),
+        "64g".into(),
+        "--prefix-cache-entries".into(),
+        "0".into(),
+        "--prefix-cache-min-tokens".into(),
+        "256".into(),
+    ])
+    .unwrap();
+    match serve {
+        CliCommand::Serve(a) => {
+            assert_eq!(a.prefix_cache_dir, Some(std::path::PathBuf::from("/tmp/kv")));
+            assert_eq!(a.prefix_cache_disk_bytes, 64u64 << 30);
+            assert_eq!(a.prefix_cache_entries, 0);
+            assert_eq!(a.prefix_cache_min_tokens, 256);
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    let serve_no_disk = parse_cli_args(&[
+        "--model".into(),
+        "/tmp/m".into(),
+        "--no-disk-cache".into(),
+    ])
+    .unwrap();
+    match serve_no_disk {
+        CliCommand::Serve(a) => assert_eq!(a.prefix_cache_disk_bytes, 0),
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    let chat = parse_cli_args(&[
+        "chat".into(),
+        "--model".into(),
+        "/tmp/m".into(),
+        "--prefix-cache-dir".into(),
+        "/tmp/kv-chat".into(),
+        "--prefix-cache-disk-gb".into(),
+        "16".into(),
+    ])
+    .unwrap();
+    match chat {
+        CliCommand::Chat(a) => {
+            assert_eq!(a.prefix_cache_dir, Some(std::path::PathBuf::from("/tmp/kv-chat")));
+            assert_eq!(a.prefix_cache_disk_bytes, 16u64 << 30);
+        }
+        other => panic!("expected Chat, got {other:?}"),
+    }
+
+    let c_status = parse_cli_args(&[
+        "cache".into(),
+        "status".into(),
+        "--dir".into(),
+        "/tmp/kv".into(),
+    ])
+    .unwrap();
+    match c_status {
+        CliCommand::Cache(c) => {
+            assert_eq!(c.action, CacheAction::Status);
+            assert_eq!(c.dir, Some(std::path::PathBuf::from("/tmp/kv")));
+        }
+        other => panic!("expected Cache, got {other:?}"),
+    }
+
+    // 2. End-to-end binary execution of `inferrax cache status` and `inferrax cache clear`.
+    let dir = std::env::temp_dir().join(format!("inferrax-cli-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let mut cfg = KvStoreConfig::new(dir.clone(), 1 << 30);
+        cfg.label = "demo-model".into();
+        let store = KvStore::open(cfg, Fingerprint::from_material(b"cli-test")).unwrap();
+        assert!(store.submit(
+            vec![1, 2, 3, 4],
+            Vec::new(),
+            1,
+            b"m".to_vec(),
+            Box::new(vec![vec![42u8; 256]]),
+            false
+        ));
+        store.flush();
+    }
+
+    let help = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["cache", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "cache --help failed: {help:?}");
+
+    let st = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["cache", "status", "--dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "cache status failed: {st:?}");
+    let out = String::from_utf8_lossy(&st.stdout);
+    assert!(out.contains("entries=1") && out.contains("demo-model"), "stdout={out}");
+
+    let cl = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["cache", "clear", "--dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cl.status.success(), "cache clear failed: {cl:?}");
+    let out = String::from_utf8_lossy(&cl.stdout);
+    assert!(out.contains("files=1"), "stdout={out}");
+
+    let st2 = Command::new(env!("CARGO_BIN_EXE_inferrax"))
+        .args(["cache", "status", "--dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(st2.status.success());
+    let out2 = String::from_utf8_lossy(&st2.stdout);
+    assert!(out2.contains("entries=0"), "stdout={out2}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

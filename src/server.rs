@@ -20,7 +20,7 @@ use crate::{
         HarnessToolCall, resolve_harness,
     },
     scheduler::{CacheLookup, DraftStats, PrefixCacheStats, Scheduler, SchedulerOptions},
-    ui::{self, CompletedReqView, DashboardSample, LiveReqView, RequestLog, log_server_request},
+    ui::{self, CompletedReqView, DashboardSample, LiveReqView, RequestLog, log_server_request_with_disk},
     vision::{
         EncodedImage, ImageInput, ImageSpan, PromptMultimodal, VisionConfig, VisionEncoder,
         decode_and_resize_rgb, smart_resize,
@@ -70,6 +70,12 @@ pub struct ServerConfig {
     pub default_thinking: String,
     /// Number of finished GPU decoder states kept warm for multi-turn prefix cache hits (`0` disables).
     pub prefix_cache_entries: usize,
+    /// Persistent SSD prefix-cache root (`None` = `kv_store::default_cache_dir()`).
+    pub prefix_cache_dir: Option<PathBuf>,
+    /// Hard disk cap for the SSD prefix cache in bytes (`0` disables the SSD tier).
+    pub prefix_cache_disk_bytes: u64,
+    /// Minimum prefix length in tokens before persisting to SSD.
+    pub prefix_cache_min_tokens: usize,
     /// KV cache storage precision (`Fp16`, `Int8`, or `Fp32`).
     pub kv_cache: crate::KvCacheMode,
     /// Optional target-model weight quantization format (`--quant` / `--model-format`).
@@ -343,7 +349,10 @@ impl ServerConfig {
             draft_format_explicit: false,
             draft_clip: None,
             default_thinking: "high".to_owned(),
-            prefix_cache_entries: 4,
+            prefix_cache_entries: 1,
+            prefix_cache_dir: None,
+            prefix_cache_disk_bytes: crate::kv_store::DEFAULT_DISK_CAP,
+            prefix_cache_min_tokens: crate::scheduler::DEFAULT_DISK_MIN_TOKENS,
             kv_cache: crate::KvCacheMode::Fp16,
             target_quant: None,
             act_quant: ActQuantMode::Auto,
@@ -3673,6 +3682,10 @@ enum EngineMsg {
         images: Vec<Vec<u8>>,
         ack: mpsc::SyncSender<Result<Vec<EncodedImage>, String>>,
     },
+    /// Drop warm RAM prefix decoders and every persisted SSD prefix state.
+    ClearCache {
+        ack: mpsc::SyncSender<(usize, usize, u64)>,
+    },
     Cancel {
         id: String,
     },
@@ -3687,6 +3700,7 @@ struct InFlightTrack {
     stream: bool,
     prompt_tokens: usize,
     cached_tokens: usize,
+    disk_tokens: usize,
     output_tokens: usize,
     started: Instant,
     first_token_at: Option<Instant>,
@@ -3733,6 +3747,7 @@ impl ServerTelemetry {
                     stream: r.stream,
                     prompt_tokens: r.prompt_tokens,
                     cached_tokens: r.cached_tokens,
+                    disk_tokens: r.disk_tokens,
                     output_tokens: r.output_tokens,
                     elapsed_ms,
                     ttft_ms,
@@ -3749,6 +3764,13 @@ impl ServerTelemetry {
             prefix_hits: st.prefix.hits,
             prefix_misses: st.prefix.misses,
             prefix_cached_tokens: st.prefix.cached_tokens_read,
+            disk_enabled: st.prefix.disk.is_some(),
+            disk_entries: st.prefix.disk.map_or(0, |d| d.entries),
+            disk_bytes: st.prefix.disk.map_or(0, |d| d.bytes),
+            disk_cap_bytes: st.prefix.disk.map_or(0, |d| d.cap_bytes),
+            disk_hits: st.prefix.disk.map_or(0, |d| d.hits),
+            disk_misses: st.prefix.disk.map_or(0, |d| d.misses),
+            disk_tokens_restored: st.prefix.disk.map_or(0, |d| d.tokens_restored),
             draft_verified: st.draft.verified,
             draft_accepted: st.draft.accepted,
             draft_replayed: st.draft.replayed,
@@ -3796,6 +3818,9 @@ impl EngineQueue {
                 EngineMsg::EncodeImages { ack, .. } => {
                     let _ = ack.send(Err("inference engine stopped".to_owned()));
                 }
+                EngineMsg::ClearCache { ack } => {
+                    let _ = ack.send((0, 0, 0));
+                }
                 EngineMsg::Cancel { .. } | EngineMsg::Shutdown => {}
             }
         }
@@ -3811,6 +3836,9 @@ impl EngineQueue {
                 }
                 EngineMsg::EncodeImages { ack, .. } => {
                     let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
+                EngineMsg::ClearCache { ack } => {
+                    let _ = ack.send((0, 0, 0));
                 }
                 EngineMsg::Cancel { .. } | EngineMsg::Shutdown => {}
             }
@@ -3854,6 +3882,8 @@ struct SharedState {
     spec_format: Option<String>,
     max_model_len: usize,
     vision_config: Option<VisionConfig>,
+    /// Resolved SSD prefix-cache root when the disk tier is enabled.
+    disk_dir: Option<PathBuf>,
 }
 
 impl SharedState {
@@ -3918,9 +3948,19 @@ impl SharedState {
         self.queue.push(EngineMsg::Cancel { id });
     }
 
+    fn clear_cache(&self) -> Result<(usize, usize, u64), String> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.queue.push(EngineMsg::ClearCache { ack: ack_tx });
+        ack_rx
+            .recv()
+            .map_err(|_| "inference engine stopped".to_owned())
+    }
+
     fn finish_request(&self, id: &str, r: RequestLog<'_>) {
         let tok_s = ui::compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
+        let mut disk_tokens = 0usize;
         if let Ok(mut st) = self.stats.lock() {
+            disk_tokens = st.in_flight.iter().find(|f| f.id == id).map_or(0, |f| f.disk_tokens);
             st.in_flight.retain(|f| f.id != id);
             if st.recent.len() >= 32 {
                 st.recent.pop_front();
@@ -3933,6 +3973,7 @@ impl SharedState {
                 stream: r.stream,
                 prompt_tokens: r.prompt_tokens,
                 cached_tokens: r.cached_tokens,
+                disk_tokens,
                 miss_lcp: r.miss_lcp,
                 miss_cached_len: r.miss_cached_len,
                 output_tokens: r.output_tokens,
@@ -3944,7 +3985,7 @@ impl SharedState {
             });
         }
         if self.config.log_requests {
-            log_server_request(&r);
+            log_server_request_with_disk(&r, disk_tokens);
         }
     }
 }
@@ -3983,7 +4024,7 @@ impl Server {
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
         let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>, usize), String>>(1);
+            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>, usize, Option<PathBuf>), String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
@@ -4153,6 +4194,32 @@ impl Server {
                 let mut sched = match sched_res {
                     Ok(mut s) => {
                         s.add_stop_ids(&chat_tok.extra_eos_ids());
+                        let mut resolved_disk_dir: Option<PathBuf> = None;
+                        if cfg_for_thread.prefix_cache_disk_bytes > 0 {
+                            let explicit_dir = cfg_for_thread.prefix_cache_dir.is_some();
+                            let dir = cfg_for_thread
+                                .prefix_cache_dir
+                                .clone()
+                                .unwrap_or_else(crate::kv_store::default_cache_dir);
+                            let mut kv_cfg = crate::kv_store::KvStoreConfig::new(
+                                dir.clone(),
+                                cfg_for_thread.prefix_cache_disk_bytes,
+                            );
+                            kv_cfg.label = cfg_for_thread.model_name.clone();
+                            s.set_disk_min_tokens(cfg_for_thread.prefix_cache_min_tokens);
+                            match s.open_disk_cache(kv_cfg) {
+                                Ok(_) => {
+                                    resolved_disk_dir = Some(dir);
+                                }
+                                Err(err) if explicit_dir => {
+                                    let _ = init_tx.send(Err(format!("failed to open SSD prefix cache: {err}")));
+                                    return;
+                                }
+                                Err(err) => {
+                                    eprintln!("warning: disabling SSD prefix cache ({err})");
+                                }
+                            }
+                        }
                         let has_draft = draft.is_some() || builtin_mtp_depth > 0;
                         let spec_format = if draft.is_some() {
                             Some(cfg_for_thread.draft_format.name().to_owned())
@@ -4174,7 +4241,7 @@ impl Server {
                             st.shared_cache_bytes = model.shared_cache_bytes();
                             st.memory = model.memory_stats();
                         }
-                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public, cfg_for_thread.expert_cache_bytes)));
+                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public, cfg_for_thread.expert_cache_bytes, resolved_disk_dir)));
                         s
                     }
                     Err(e) => {
@@ -4230,6 +4297,7 @@ impl Server {
                                             stream: pa.stream,
                                             prompt_tokens: pa.prompt_tokens,
                                             cached_tokens: lookup.cached_tokens,
+                                            disk_tokens: lookup.disk_tokens,
                                             output_tokens: 0,
                                             started: pa.started,
                                             first_token_at: None,
@@ -4298,6 +4366,7 @@ impl Server {
                                                     stream,
                                                     prompt_tokens,
                                                     cached_tokens: lookup.cached_tokens,
+                                                    disk_tokens: lookup.disk_tokens,
                                                     output_tokens: 0,
                                                     started: Instant::now(),
                                                     first_token_at: None,
@@ -4332,9 +4401,18 @@ impl Server {
                                 flush_deferred_acks(&mut sched, &mut clients, &mut pending_acks, &mut total_requests);
                                 stats_dirty = true;
                             }
+                            EngineMsg::ClearCache { ack } => {
+                                let ram = sched.prefix_cache_stats().entries;
+                                sched.clear_prefix_cache();
+                                let (files, bytes) = sched.clear_disk_cache();
+                                let _ = ack.send((ram, files, bytes));
+                                stats_dirty = true;
+                            }
                         }
                     }
                     if stop {
+                        // Graceful drain: finish queued SSD snapshot writes before exit.
+                        sched.flush_disk_cache();
                         for (_, pa) in pending_acks.drain() {
                             let _ = pa.ack.send(Err("inference engine stopped".into()));
                         }
@@ -4440,7 +4518,7 @@ impl Server {
             })
             .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
-        let (tokenizer, draft_active, spec_format, max_model_len, vision_config, resolved_expert_budget) = init_rx
+        let (tokenizer, draft_active, spec_format, max_model_len, vision_config, resolved_expert_budget, disk_dir) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
 
@@ -4465,6 +4543,7 @@ impl Server {
             spec_format,
             max_model_len,
             vision_config,
+            disk_dir,
         });
 
         Ok(Self {
@@ -4502,6 +4581,10 @@ impl Server {
 
     pub fn expert_cache_bytes(&self) -> usize {
         self.shared.config.expert_cache_bytes
+    }
+
+    pub fn disk_cache_dir(&self) -> Option<&Path> {
+        self.shared.disk_dir.as_deref()
     }
 
     /// Cloneable live telemetry handle for polling charts/HUD while `run()` blocks.
@@ -5157,9 +5240,25 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     "prefix_cache": {
                         "capacity": st.prefix.capacity,
                         "entries": st.prefix.entries,
+                        "ram_entries": st.prefix.entries,
                         "hits": st.prefix.hits,
                         "misses": st.prefix.misses,
                         "cached_tokens_read": st.prefix.cached_tokens_read,
+                        "disk_enabled": st.prefix.disk.is_some(),
+                        "disk_dir": state.disk_dir.as_ref().map(|d| d.display().to_string()),
+                        "disk_entries": st.prefix.disk.map_or(0, |d| d.entries),
+                        "disk_bytes": st.prefix.disk.map_or(0, |d| d.bytes),
+                        "disk_cap_bytes": st.prefix.disk.map_or(0, |d| d.cap_bytes),
+                        "disk_hits": st.prefix.disk.map_or(0, |d| d.hits),
+                        "disk_misses": st.prefix.disk.map_or(0, |d| d.misses),
+                        "disk_tokens_restored": st.prefix.disk.map_or(0, |d| d.tokens_restored),
+                        "disk_bytes_read": st.prefix.disk.map_or(0, |d| d.bytes_read),
+                        "disk_bytes_written": st.prefix.disk.map_or(0, |d| d.bytes_written),
+                        "disk_writes": st.prefix.disk.map_or(0, |d| d.writes),
+                        "disk_write_skips": st.prefix.disk.map_or(0, |d| d.write_skips),
+                        "disk_evictions": st.prefix.disk.map_or(0, |d| d.evictions),
+                        "disk_corrupt": st.prefix.disk.map_or(0, |d| d.corrupt),
+                        "disk_pending_writes": st.prefix.disk.map_or(0, |d| d.pending_writes),
                     },
                     "expert_cache": {
                         "resident_bytes": st.expert_resident_bytes,
@@ -5234,6 +5333,37 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
         }
         ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {
             handle_anthropic_count_tokens(&mut stream, &req.body, &state);
+        }
+        ("POST", "/v1/cache/clear") => {
+            let is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+            if !is_loopback {
+                openai_error(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "permission_error",
+                    "cache management is only permitted from loopback clients",
+                );
+                return;
+            }
+            match state.clear_cache() {
+                Ok((ram, files, bytes)) => {
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "cleared": true,
+                            "ram_entries_cleared": ram,
+                            "disk_files_cleared": files,
+                            "disk_bytes_freed": bytes,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    openai_error(&mut stream, 500, "Internal Server Error", "server_error", &e);
+                }
+            }
         }
         _ => {
             let meta = HarnessServerMeta {
@@ -8236,7 +8366,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
     let opts = anthropic_render_options(val.get("tool_choice"), &val);
     let has_cache_control = anthropic_has_cache_control(&val);
-    let cache_enabled = state.config.prefix_cache_entries > 0;
+    let cache_enabled = state.config.prefix_cache_entries > 0 || state.disk_dir.is_some();
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
         .tokenizer
         .render_chat_multimodal(
