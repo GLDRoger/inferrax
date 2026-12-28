@@ -879,6 +879,7 @@ static id<MTLBuffer> quant_ensure_scratch(EmlxLinear *linear, size_t bytes) {
             if (linear->priv_pool) {
                 @synchronized(linear->priv_pool) {
                     [linear->priv_pool->bufs addObject:old];
+                    linear->priv_pool->bytes += old.length;
                 }
             } else {
                 mtl4_untrack_buffer(old);

@@ -1834,7 +1834,9 @@ static id<MTLBuffer> pool_take(EmlxLinear *linear, size_t bytes) {
                 if (b.length == bytes) {
                     recycled = b;
                     [arr removeObjectAtIndex:i - 1];
-                    linear->priv_pool->bytes -= b.length;
+                    linear->priv_pool->bytes = (linear->priv_pool->bytes >= b.length)
+                        ? (linear->priv_pool->bytes - b.length)
+                        : 0;
                     break;
                 }
             }

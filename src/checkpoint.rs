@@ -1088,6 +1088,9 @@ impl Checkpoint {
             fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
         }
         for mmap in &self.shards {
+            if mmap.is_empty() {
+                continue;
+            }
             #[cfg(target_os = "macos")]
             unsafe {
                 msync(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), 0x0002);
