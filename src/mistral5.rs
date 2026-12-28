@@ -2756,6 +2756,8 @@ impl GpuMistral5 {
                 greedy_last_only: 0,
                 record_gdp_snaps: u32::from(record_gdp_snaps),
                 restore_gdp_snap_idx: 0,
+                decay_lower_bound: cfg.decay_lower_bound.unwrap_or(f32::NEG_INFINITY),
+                router_bias_logit: u32::from(cfg.router_bias_logit),
             };
 
             let mut error = [0u8; 4096];
@@ -3581,7 +3583,7 @@ impl GpuMistral5 {
                     embed_b_buf: embed_ptrs[2].0,
                     embed_b_off: embed_ptrs[2].1,
                     embed_vocab: embed_vocab as u32,
-                    embed_pad: 0,
+                    router_bias_logit: u32::from(cfg.router_bias_logit),
                 };
                 (slabs, desc)
             };
