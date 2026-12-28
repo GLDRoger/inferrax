@@ -20,6 +20,18 @@ const M5_PREFILL_OUTER_MAX: usize = 4608;
 const M5_PREFILL_MAX_SLOTS: usize = 8192;
 const M5_DEFAULT_PREFILL_MIN: usize = 32;
 
+// A miss stops GPU work, but the host already encoded the whole pass. After
+// two nearby misses, limit the next retry to five layers. Keep the full
+// suffix for isolated misses and avoid splitting off a single trailing layer.
+fn retry_end(previous: Option<usize>, miss: usize, layers: usize) -> usize {
+    const WINDOW: usize = 5;
+    if previous.is_some_and(|prev| miss - prev < WINDOW) && layers - miss > WINDOW + 1 {
+        miss + WINDOW
+    } else {
+        layers
+    }
+}
+
 fn m5_prefill_min_tokens() -> usize {
     static MIN_TOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MIN_TOK.get_or_init(|| {
@@ -2027,12 +2039,19 @@ impl GpuMistral5 {
         let gpu = c.gpu()?;
         let mut greedy_out = [0u32; M5_BATCH_TOKENS];
         let mut start_layer = 0usize;
+        let mut last_miss = None;
+        // Always submit the full first pass. This preserves the one-wait hit
+        // path and restores deferred GDP snapshots for all layers exactly once.
+        let mut end_layer = n_layers;
         let mut restore_slot = self.pending_gdp_restore.take();
+        let mut descs = Vec::with_capacity(n_layers);
 
         while start_layer < n_layers {
             let slabs = self.sync_expert_tables(c, start_layer)?;
-            let mut descs = Vec::with_capacity(n_layers);
-            for l in 0..n_layers {
+            let readout = do_readout && end_layer == n_layers;
+            // The bridge indexes descriptors by absolute layer number.
+            descs.clear();
+            for l in 0..end_layer {
                 let layer = &mut self.layers[l];
                 let attn_in = NativeProjection::matrix(&c.projection_matrix_by_id(layer.attn_in_id.0, &layer.attn_in_id.1)?)?;
                 let attn_beta = match &layer.attn_beta_id {
@@ -2147,8 +2166,8 @@ impl GpuMistral5 {
                 readout_logit_off: self.readout_logit_off,
                 readout_norm_off: self.readout_norm_off,
                 lm_head: lm_head_proj.unwrap_or_else(NativeProjection::zeroed),
-                do_readout: u32::from(do_readout),
-                do_greedy: u32::from(lm_head_proj.is_some()),
+                do_readout: u32::from(readout),
+                do_greedy: u32::from(readout && lm_head_proj.is_some()),
                 greedy_last_only: u32::from(greedy_last_only),
                 record_gdp_snaps: u32::from(record_gdp_snaps),
                 restore_gdp_snap_idx: if start_layer == 0 {
@@ -2165,14 +2184,14 @@ impl GpuMistral5 {
                     &run_cfg,
                     descs.as_ptr(),
                     start_layer,
-                    n_layers,
+                    end_layer,
                     self.streams_buf.as_mut_ptr(),
                     count,
                     slabs.as_ptr(),
                     slabs.len(),
                     self.status_buf.as_mut_ptr(),
                     self.ids_buf.as_mut_ptr(),
-                    if do_readout { self.final_buf.as_mut_ptr() } else { ptr::null_mut() },
+                    if readout { self.final_buf.as_mut_ptr() } else { ptr::null_mut() },
                     greedy_out.as_mut_ptr(),
                     error.as_mut_ptr().cast(),
                     error.len(),
@@ -2185,7 +2204,7 @@ impl GpuMistral5 {
             // Inspect layer statuses: touch LRU for completed MoE layers, and on first
             // cold miss at layer `miss_layer`, bulk-load its missing experts and resume.
             let mut miss_layer: Option<usize> = None;
-            for l in start_layer..n_layers {
+            for l in start_layer..end_layer {
                 let st = self.status_buf[l];
                 if (st & 4) != 0 {
                     return Err(format!("non-finite MoE router logits at Mistral 5 layer {l}"));
@@ -2227,10 +2246,15 @@ impl GpuMistral5 {
                         unique.len()
                     ));
                 }
+                end_layer = retry_end(last_miss, ml, n_layers);
+                last_miss = Some(ml);
                 start_layer = ml;
-                continue;
+            } else {
+                // A completed short pass leaves the live streams at its end.
+                // Try the entire remaining suffix until we see another miss.
+                start_layer = end_layer;
+                end_layer = n_layers;
             }
-            break;
         }
 
         Ok((greedy_out, lm_head_proj.is_some()))
@@ -3257,6 +3281,17 @@ fn delta_product(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_window_tracks_miss_distance_and_keeps_short_tails() {
+        assert_eq!(retry_end(None, 0, 40), 40);
+        assert_eq!(retry_end(Some(0), 1, 40), 6);
+        assert_eq!(retry_end(Some(3), 7, 40), 12);
+        assert_eq!(retry_end(Some(3), 8, 40), 40);
+        assert_eq!(retry_end(Some(31), 33, 40), 38);
+        assert_eq!(retry_end(Some(31), 34, 40), 40);
+        assert_eq!(retry_end(None, 0, 1), 1);
+    }
 
     fn close(actual: &[f32], expected: &[f32]) {
         assert_eq!(actual.len(), expected.len());
