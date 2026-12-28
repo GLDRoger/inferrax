@@ -546,6 +546,13 @@ static inline void mtl4_drain_repair(EmlxMtl4State *m4) {
     }
 }
 
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_drain_all(EmlxMtl4State *m4) {
+    if (m4 && m4->ev_val > 0 && m4->ev.signaledValue < m4->ev_val) {
+        [m4->ev waitUntilSignaledValue:m4->ev_val timeoutMS:60000];
+    }
+}
+
 #endif // __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 
 static inline void mtl4_untrack_buffer(id<MTLBuffer> buf) {

@@ -1746,7 +1746,12 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             break;
         case OpsOpLmHeadGreedy:
             HZ_IN(0); HZ_OUT(1); HZ_OUT(2); HZ_OUT(3);
-            if ((c->flags & 1u) != 0u) { HZ_IN(4); HZ_IN(5); }
+            if (c->b[4].buf) { HZ_IN(4); HZ_OUT(4); }
+            if (c->b[5].buf) { HZ_IN(5); HZ_OUT(5); }
+            if (ops_proj_uses_quant_scratch(&c->proj, 1u)) {
+                HZ_IN_PTR(&kOpsQuantScratchSentinel);
+                HZ_OUT_PTR(&kOpsQuantScratchSentinel);
+            }
             break;
         case OpsOpMixRmsNorm:
             HZ_IN(0); HZ_IN(1); HZ_OUT(2);
@@ -1771,9 +1776,18 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             break;
         case OpsOpLmHeadBatch:
             HZ_IN(0);
-            if ((c->flags & 1u) != 0u) { HZ_IN(1); HZ_IN(2); }
-            else { HZ_OUT(1); HZ_OUT(2); }
+            if (c->b[1].buf) { HZ_IN(1); HZ_OUT(1); }
+            if (c->b[2].buf) { HZ_IN(2); HZ_OUT(2); }
             HZ_OUT(3); HZ_OUT(4); HZ_OUT(5); HZ_OUT(6);
+            if (ops_proj_uses_quant_scratch(&c->proj, c->p.batch_head.count)) {
+                HZ_IN_PTR(&kOpsQuantScratchSentinel);
+                HZ_OUT_PTR(&kOpsQuantScratchSentinel);
+            }
+            if (c->proj.layout.quant_fmt != 0u) {
+                uint32_t qfmt = c->proj.layout.quant_fmt - 1u;
+                uint32_t min_m = (qfmt == QuantFmtMxFp8 || qfmt == QuantFmtNvFp8) ? 2u : 8u;
+                if (c->p.batch_head.count >= min_m) force = true;
+            }
             break;
         case OpsOpDsparkStep:
             // Sequential RNN + fold_argmax + reduce_to_tok: touches state_in/out, tok_seq, latent, wins
@@ -1827,8 +1841,9 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             break;
         case OpsOpAffine4Swiglu: {
             HZ_IN(0); HZ_IN(1); HZ_IN(2);
-            // May write b[1]/b[2] when !in_xh_prepped (ops_f32_to_half_sum) or in fallback ops_encode_proj.
-            if (c->b[1].buf && c->b[2].buf) { HZ_OUT(1); HZ_OUT(2); }
+            // May write b[1]/b[2] when !in_xh_prepped (f32_to_f16 / ops_f32_to_half_sum) or in fallback ops_encode_proj.
+            if (c->b[1].buf) HZ_OUT(1);
+            if (c->b[2].buf) HZ_OUT(2);
             HZ_OUT(3);
             if ((c->flags & 4u) != 0u) HZ_OUT(4);
             HZ_OUT(5); HZ_OUT(6); HZ_OUT(7);
@@ -2492,9 +2507,27 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                 w4a8_buf = ops_encode_w4a8_smooth_prep(linear, st, enc, xh, c->b[1].off, c->count, pf_cols, &w4a8_wo);
                                 if (!w4a8_buf) {
                                     is_w4a8_m = false;
-                                    multi_pso = (c->count >= 96u && st->prefill_u4_nax_multi_128x64_hacc)
-                                        ? st->prefill_u4_nax_multi_128x64_hacc : st->prefill_u4_nax_multi_64x64_hacc;
-                                    big_tile = (multi_pso == st->prefill_u4_nax_multi_128x64_hacc);
+                                    if (pf_multi_fp32_acc == 0 && c->count >= 64u &&
+                                        (st->prefill_u4_nax_multi_128x64_hacc || st->prefill_u4_nax_multi_64x64_hacc)) {
+                                        multi_pso = (c->count >= 96u && st->prefill_u4_nax_multi_128x64_hacc)
+                                            ? st->prefill_u4_nax_multi_128x64_hacc : st->prefill_u4_nax_multi_64x64_hacc;
+                                    } else if (pf_fmt0 == 1u) {
+                                        multi_pso = (c->count >= 96u && st->prefill_u4_nax_multi_128x64_f16)
+                                            ? st->prefill_u4_nax_multi_128x64_f16 : st->prefill_u4_nax_multi_64x64_f16;
+                                    } else {
+                                        multi_pso = (c->count >= 96u && st->prefill_u4_nax_multi_128x64)
+                                            ? st->prefill_u4_nax_multi_128x64 : st->prefill_u4_nax_multi_64x64;
+                                    }
+                                    if (!multi_pso) {
+                                        OPS_FAIL(@"OpsProjectMulti W4A8 fallback pipeline unavailable");
+                                    }
+                                    big_tile = (multi_pso == st->prefill_u4_nax_multi_128x64 ||
+                                                multi_pso == st->prefill_u4_nax_multi_128x64_f16 ||
+                                                multi_pso == st->prefill_u4_nax_multi_128x64_hacc);
+                                    m_major = (multi_pso == st->prefill_u4_nax_multi_128x64_hacc ||
+                                               multi_pso == st->prefill_u4_nax_multi_64x64_hacc ||
+                                               multi_pso == st->prefill_u4_nax_multi_128x64_f16 ||
+                                               multi_pso == st->prefill_u4_nax_multi_64x64_f16);
                                     bm = big_tile ? 128u : 64u;
                                     tg_t = big_tile ? 256u : 128u;
                                 }
@@ -2560,20 +2593,31 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                         }
                         bool prev_quant_scratch = false;
                         bool prev_wrote_xh = false;
+                        bool prev_used_xh = false;
                         for (uint32_t k = 0u; k < np; ++k) {
                             const Projection *pj = &extra_projs[start_idx + k];
-                            bool uses_qscratch = false;
-                            if (pj->layout.quant_fmt != 0u) {
-                                uint32_t qfmt = pj->layout.quant_fmt - 1u;
-                                uint32_t min_m = (qfmt == QuantFmtMxFp8 || qfmt == QuantFmtNvFp8) ? 2u : 8u;
-                                uses_qscratch = (c->count >= min_m);
-                            }
-                            bool writes_xh = (!use_nax && c->count <= 16u && pj->layout.quant_fmt == 0u &&
-                                              pj->layout.bits == 4u && pj->layout.group == 64u &&
-                                              (pj->layout.format == 1u || pj->layout.format == 2u) &&
+                            bool uses_qscratch = ops_proj_uses_quant_scratch(pj, c->count);
+                            bool is_u4_g64 = (pj->layout.quant_fmt == 0u && pj->layout.bits == 4u &&
+                                              pj->layout.group == 64u &&
+                                              (pj->layout.format == 1u || pj->layout.format == 2u));
+                            bool hyb_m32 = (c->count >= 17u && c->count <= 32u && is_u4_g64 &&
+                                            st->affine4_multi_hyb_32x64 != nil);
+                            bool uses_xh = (xh != nil &&
+                                            ((pj->layout.quant_fmt != 0u && use_nax) ||
+                                             (((!use_nax && c->count <= 16u) || hyb_m32) && is_u4_g64) ||
+                                             (use_nax && xs != nil &&
+                                              (is_u4_g64 || (pj->layout.quant_fmt == 0u && pj->layout.bits == 8u &&
+                                                             pj->layout.group == 64u && pj->layout.format == 2u)))));
+                            bool writes_xh = (((!use_nax && c->count <= 16u) || hyb_m32) && is_u4_g64 &&
+                                              xh != nil && xs != nil &&
                                               !(!has_eb && pm_xh_prepped && pm_xs_prepped));
-                            if (is_conc && ((uses_qscratch && prev_quant_scratch) || (writes_xh && prev_wrote_xh))) {
+                            if (is_conc && ((uses_qscratch && prev_quant_scratch) ||
+                                            (writes_xh && (prev_wrote_xh || prev_used_xh)) ||
+                                            (uses_xh && prev_wrote_xh))) {
                                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                prev_quant_scratch = false;
+                                prev_wrote_xh = false;
+                                prev_used_xh = false;
                             }
                             OpsBuf xb_s = has_eb ? extra_bufs[bstart + k * 4u + 0u] : c->b[0];
                             OpsBuf yb_s = has_eb ? extra_bufs[bstart + k * 4u + 3u] : c->b[3u + k];
@@ -2587,6 +2631,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             }
                             if (uses_qscratch) prev_quant_scratch = true;
                             if (writes_xh) prev_wrote_xh = true;
+                            if (uses_xh) prev_used_xh = true;
                         }
                     }
                     break;
@@ -4378,15 +4423,28 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                         (can_hyb_m32 || st->prefill_u4_nax_swiglu_128x64 != nil || st->prefill_u4_nax_swiglu_64x64 != nil));
                     if (can_nax_dec || can_nax_pf) {
                         if (!in_xh_prepped && xf != nil) {
-                            uint32_t G = pj_g->layout.cols / 64u;
-                            uint32_t dims[2] = {c->count, pj_g->layout.cols};
-                            [enc setComputePipelineState:st->ops_f32_to_half_sum];
-                            [enc setBuffer:xf offset:c->b[0].off atIndex:0];
-                            [enc setBuffer:xh offset:c->b[1].off atIndex:1];
-                            [enc setBuffer:(xs ?: xh) offset:(xs ? c->b[2].off : 0) atIndex:2];
-                            [enc setBytes:dims length:sizeof(dims) atIndex:3];
-                            [enc dispatchThreadgroups:MTLSizeMake(G, c->count, 1)
-                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                            if (xs != nil) {
+                                uint32_t G = pj_g->layout.cols / 64u;
+                                uint32_t dims[2] = {c->count, pj_g->layout.cols};
+                                [enc setComputePipelineState:st->ops_f32_to_half_sum];
+                                [enc setBuffer:xf offset:c->b[0].off atIndex:0];
+                                [enc setBuffer:xh offset:c->b[1].off atIndex:1];
+                                [enc setBuffer:xs offset:c->b[2].off atIndex:2];
+                                [enc setBytes:dims length:sizeof(dims) atIndex:3];
+                                [enc dispatchThreadgroups:MTLSizeMake(G, c->count, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                            } else {
+                                if (!st->f32_to_f16) {
+                                    OPS_FAIL(@"OpsAffine4Swiglu missing f32_to_f16 pipeline");
+                                }
+                                uint32_t nel = c->count * pj_g->layout.cols;
+                                [enc setComputePipelineState:st->f32_to_f16];
+                                [enc setBuffer:xf offset:c->b[0].off atIndex:0];
+                                [enc setBuffer:xh offset:c->b[1].off atIndex:1];
+                                [enc setBytes:&nel length:sizeof(nel) atIndex:2];
+                                [enc dispatchThreads:MTLSizeMake(nel, 1, 1)
+                               threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, (size_t)nel), 1, 1)];
+                            }
                             if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         }
                         OpsAff4SwigluParams sp = {0};
@@ -4508,13 +4566,33 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                              gtmp, c->b[5].off, c->count, use_nax_fb, in_xh_prepped, in_xs_prepped)) {
                             OPS_FAIL(@"OpsAffine4Swiglu fallback gate failed");
                         }
-                        bool uses_qs = ops_proj_uses_quant_scratch(pj_g, c->count);
-                        bool wrote_xh_fb = (!use_nax_fb && c->count <= 32u && both_u4 && !(in_xh_prepped && in_xs_prepped));
-                        if (is_conc && (uses_qs || wrote_xh_fb)) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        bool pj_g_u4 = (pj_g->layout.quant_fmt == 0u && pj_g->layout.bits == 4u &&
+                                        pj_g->layout.group == 64u &&
+                                        (pj_g->layout.format == 1u || pj_g->layout.format == 2u));
+                        bool pj_u_u4 = (pj_u->layout.quant_fmt == 0u && pj_u->layout.bits == 4u &&
+                                        pj_u->layout.group == 64u &&
+                                        (pj_u->layout.format == 1u || pj_u->layout.format == 2u));
+                        bool hyb_m32_fb = (c->count >= 17u && c->count <= 32u && st->affine4_multi_hyb_32x64 != nil);
+                        bool uses_qs = ops_proj_uses_quant_scratch(pj_g, c->count) &&
+                                       ops_proj_uses_quant_scratch(pj_u, c->count);
+                        bool wrote_xh_fb = (((!use_nax_fb && c->count <= 16u) || hyb_m32_fb) &&
+                                            pj_g_u4 && xh != nil && xs != nil && !(in_xh_prepped && in_xs_prepped));
+                        bool u_touches_xh = (xh != nil &&
+                                             ((pj_u->layout.quant_fmt != 0u && use_nax_fb) ||
+                                              (((!use_nax_fb && c->count <= 16u) || hyb_m32_fb) && pj_u_u4) ||
+                                              (use_nax_fb && xs != nil &&
+                                               (pj_u_u4 || (pj_u->layout.quant_fmt == 0u && pj_u->layout.bits == 8u &&
+                                                            pj_u->layout.group == 64u && pj_u->layout.format == 2u)))));
+                        if (is_conc && (uses_qs || (wrote_xh_fb && u_touches_xh))) {
+                            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        }
+                        bool full_xh_written = (wrote_xh_fb && pj_g->layout.cols == pj_u->layout.cols &&
+                                                (c->count <= 8u || c->count >= 17u ||
+                                                 st->affine4_multi_batch_n16 != nil || st->affine4_multi_hyb_16x64 != nil));
                         if (!ops_encode_proj(linear, st, enc, pj_u,
                                              xf, c->b[0].off, xh, c->b[1].off, xs, c->b[2].off,
                                              utmp, c->b[6].off, c->count, use_nax_fb,
-                                             in_xh_prepped || wrote_xh_fb, in_xs_prepped || wrote_xh_fb)) {
+                                             in_xh_prepped || full_xh_written, in_xs_prepped || full_xh_written)) {
                             OPS_FAIL(@"OpsAffine4Swiglu fallback up failed");
                         }
                         if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

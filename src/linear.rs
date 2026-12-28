@@ -558,7 +558,10 @@ impl SharedBuffers {
             let mut p = ptr::null_mut();
             let mut len = 0usize;
             // SAFETY: valid snapshot handle and index; outputs are writable locals.
-            if !unsafe { emlx_snapshot_contents(handle, i, &mut p, &mut len) } {
+            if !unsafe { emlx_snapshot_contents(handle, i, &mut p, &mut len) }
+                || p.is_null()
+                || len > isize::MAX as usize
+            {
                 unsafe { emlx_drop_snapshot(handle) };
                 return None;
             }
@@ -1961,5 +1964,125 @@ mod tests {
         assert_eq!(y[0][0], 6.0);
         assert!((y[1][0] - 4.0).abs() < 0.1, "quant job after nonzero cursor got corrupted: {}", y[1][0]);
         assert!((y[1][q_rows - 1] - 4.0).abs() < 0.1, "quant job tail corrupted: {}", y[1][q_rows - 1]);
+    }
+
+    #[test]
+    fn ssd_snapshot_shared_roundtrip_aligned_unaligned_and_send() {
+        use crate::kv_store::{PayloadSink, PayloadSource};
+        unsafe extern "C" {
+            fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
+            fn emlx_pool_recycle(pool: *mut c_void, memory: *mut c_void);
+            fn emlx_pool_release(pool: *mut c_void);
+        }
+        let gpu = Linear::new().unwrap();
+        let pool = unsafe { emlx_pool_retain(gpu.handle.as_ptr()) };
+        assert!(!pool.is_null());
+
+        // Exercise both unaligned (1, 2, 3, 5, 7, 17, 255, 4097) and aligned (64, 8192) byte sizes.
+        let sizes = [1usize, 2, 3, 5, 7, 17, 64, 255, 4097, 8192];
+        let mut staged = gpu.alloc_shared(&sizes).expect("alloc_shared");
+        assert_eq!(staged.len(), sizes.len());
+        let expected: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(idx, &n)| (0..n).map(|i| ((i.wrapping_mul(37).wrapping_add(idx * 19 + 11)) & 0xFF) as u8).collect())
+            .collect();
+        for (i, pat) in expected.iter().enumerate() {
+            assert_eq!(staged.buf_len(i), Some(pat.len()));
+            staged.bytes_mut(i).copy_from_slice(pat);
+        }
+
+        let priv_ptrs: Vec<*mut c_void> = sizes
+            .iter()
+            .map(|&n| {
+                // Allocate slightly larger destination buffers for prefix-copy coverage.
+                let b = gpu.alloc_private(n + 16);
+                assert!(!b.is_null());
+                b
+            })
+            .collect();
+        assert!(gpu.restore_shared(&staged, &priv_ptrs));
+
+        // 1) Exact prefix lengths -> SharedBuffers -> Send to background writer thread & verify.
+        let exported = gpu.snapshot_shared(&priv_ptrs, &sizes).expect("snapshot_shared prefix");
+        assert_eq!(exported.total_bytes(), sizes.iter().map(|&n| n as u64).sum::<u64>());
+        let exp_clone = expected.clone();
+        let handle = std::thread::spawn(move || {
+            assert_eq!(PayloadSource::count(&exported), exp_clone.len());
+            for (i, pat) in exp_clone.iter().enumerate() {
+                assert_eq!(exported.bytes(i), pat.as_slice(), "mismatch at unaligned/aligned buf {i} len={}", pat.len());
+            }
+            // Drop `exported` on the background thread (just like inferrax-kv-writer).
+            drop(exported);
+        });
+        handle.join().unwrap();
+
+        // 2) `lens[i] == 0` copies the full Private buffer length.
+        let zero_lens = vec![0usize; sizes.len()];
+        let whole = gpu.snapshot_shared(&priv_ptrs, &zero_lens).expect("snapshot_shared whole");
+        for (i, pat) in expected.iter().enumerate() {
+            assert_eq!(whole.buf_len(i), Some(pat.len() + 16));
+            assert_eq!(&whole.bytes(i)[..pat.len()], pat.as_slice());
+        }
+
+        for p in priv_ptrs {
+            unsafe { emlx_pool_recycle(pool, p) };
+        }
+        unsafe { emlx_pool_release(pool) };
+    }
+
+    #[test]
+    fn ssd_snapshot_bridge_rejects_invalid_inputs_cleanly() {
+        unsafe extern "C" {
+            fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
+            fn emlx_pool_recycle(pool: *mut c_void, memory: *mut c_void);
+            fn emlx_pool_release(pool: *mut c_void);
+        }
+        let gpu = Linear::new().unwrap();
+        let pool = unsafe { emlx_pool_retain(gpu.handle.as_ptr()) };
+
+        assert!(gpu.alloc_shared(&[]).is_none());
+        assert!(gpu.alloc_shared(&[0]).is_none());
+        assert!(gpu.alloc_shared(&[64, 0]).is_none());
+        assert!(gpu.alloc_shared(&[usize::MAX]).is_none());
+        assert!(gpu.alloc_shared(&[usize::MAX - 16, 64]).is_none());
+        assert!(gpu.alloc_shared(&[1usize << 50, 1usize << 50]).is_none());
+        assert!(gpu.alloc_private(0).is_null());
+        assert!(gpu.alloc_private(usize::MAX).is_null());
+
+        let priv_small = gpu.alloc_private(32);
+        let priv_large = gpu.alloc_private(128);
+        assert!(!priv_small.is_null() && !priv_large.is_null());
+
+        // snapshot_shared invalid inputs: empty, mismatched lens, NULL ptr, len > src.length.
+        assert!(gpu.snapshot_shared(&[], &[]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_small], &[16, 16]).is_none());
+        assert!(gpu.snapshot_shared(&[ptr::null_mut()], &[16]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_large, ptr::null_mut()], &[16, 16]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_small], &[33]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_large, priv_small], &[64, 33]).is_none());
+
+        // restore_shared / restore_buffers_ref invalid inputs: empty snap, wrong count, NULL dst, dst too small.
+        let staged = gpu.alloc_shared(&[64]).unwrap();
+        assert!(!gpu.restore_shared(&staged, &[]));
+        assert!(!gpu.restore_shared(&staged, &[priv_large, priv_large]));
+        assert!(!gpu.restore_shared(&staged, &[ptr::null_mut()]));
+        assert!(!gpu.restore_shared(&staged, &[priv_small]));
+        assert!(gpu.restore_shared(&SharedBuffers::empty(), &[]));
+        assert!(!gpu.restore_buffers_ref(&SharedBuffers::empty().as_snapshot(), &[priv_large]));
+
+        // Direct FFI null/overflow checks on C entry points.
+        unsafe {
+            assert!(emlx_snapshot_shared(gpu.handle.as_ptr(), ptr::null(), [16usize].as_ptr(), 1).is_null());
+            assert!(emlx_snapshot_alloc_shared(gpu.handle.as_ptr(), [usize::MAX - 8, 16].as_ptr(), 2).is_null());
+            assert!(!emlx_restore_buffers(gpu.handle.as_ptr(), staged.handle, [priv_small].as_ptr(), 1));
+            assert!(emlx_clone_buffers(gpu.handle.as_ptr(), [priv_large, ptr::null_mut()].as_ptr(), 2).is_null());
+        }
+
+        unsafe {
+            emlx_pool_recycle(pool, priv_small);
+            emlx_pool_recycle(pool, priv_large);
+            emlx_pool_release(pool);
+        }
     }
 }

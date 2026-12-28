@@ -790,9 +790,15 @@ impl State {
     }
 
     /// Upper bound for a growable pos-major buffer (KV / QSA) with `row` bytes per token:
-    /// prefill rounds `max_pos + 256` up to a power of two and doubling never exceeds 4x.
-    fn growable_cap(&self, row: usize) -> usize {
-        row.saturating_mul(4).saturating_mul(self.max_pos.saturating_add(256))
+    /// proportional to the live `copy` size (at most 2x live bytes, with a 16-row floor) so
+    /// crafted metadata cannot demand multi-GB allocations for a short prefix.
+    fn growable_cap(copy: usize, row: usize) -> Option<usize> {
+        if row == 0 {
+            return None;
+        }
+        let twice = copy.checked_mul(2)?;
+        let floor = row.checked_mul(16)?;
+        Some(twice.max(floor))
     }
 
     /// Persistent SSD export of this resident state at its current position: geometry, position,
@@ -816,7 +822,11 @@ impl State {
         // Position zero holds no state (fresh buffers are zero-filled / empty on first use).
         let live = pos > 0;
         let has_qsa = s.conv == 0 && self.qsa.block_topk > 0 && self.qsa.compress_ratio > 0;
-        let mut section = |w: &mut crate::kv_store::MetaWriter, p: *mut c_void, copy: Option<usize>| -> Option<()> {
+        let mut section = |w: &mut crate::kv_store::MetaWriter,
+                           p: *mut c_void,
+                           copy: Option<usize>,
+                           grow_row: Option<usize>|
+         -> Option<()> {
             if !live || p.is_null() {
                 w.bool(false);
                 return Some(());
@@ -826,7 +836,16 @@ impl State {
             if total == 0 || copy > total {
                 return None;
             }
-            w.bool(true).usize(total).usize(copy);
+            let export_total = if let Some(row) = grow_row {
+                let cap = Self::growable_cap(copy, row)?;
+                if !total.is_multiple_of(row) {
+                    return None;
+                }
+                total.min(cap)
+            } else {
+                total
+            };
+            w.bool(true).usize(export_total).usize(copy);
             if copy > 0 {
                 ptrs.push(p);
                 lens.push(copy);
@@ -836,14 +855,19 @@ impl State {
         if live && (self.memory.is_null() || (has_qsa && (self.qsa_raw_k.is_null() || self.qsa_block_k.is_null()))) {
             return None;
         }
-        let mem_copy = if s.conv == 0 { Some(pos.checked_mul(self.gqa_token_bytes())?) } else { None };
-        section(w, self.memory, mem_copy)?;
+        let (mem_copy, mem_row) = if s.conv == 0 {
+            let row = self.gqa_token_bytes();
+            (Some(pos.checked_mul(row)?), Some(row))
+        } else {
+            (None, None)
+        };
+        section(w, self.memory, mem_copy, mem_row)?;
         if has_qsa {
-            let qsa_row = self.qsa.head_dim as usize * std::mem::size_of::<u16>();
+            let qsa_row = (self.qsa.head_dim as usize).checked_mul(std::mem::size_of::<u16>())?;
             let raw_copy = pos.checked_mul(qsa_row)?;
             let blk_copy = (pos / self.qsa.compress_ratio as usize).checked_mul(qsa_row)?;
-            section(w, self.qsa_raw_k, Some(raw_copy))?;
-            section(w, self.qsa_block_k, Some(blk_copy))?;
+            section(w, self.qsa_raw_k, Some(raw_copy), Some(qsa_row))?;
+            section(w, self.qsa_block_k, Some(blk_copy), Some(qsa_row))?;
         } else {
             w.bool(false).bool(false);
         }
@@ -895,8 +919,9 @@ impl State {
                 }
             } else {
                 let row = self.gqa_token_bytes();
-                if copy != pos.checked_mul(row)? || total < copy.max(row) || total % row != 0
-                    || total > self.growable_cap(row)
+                let cap = Self::growable_cap(copy, row)?;
+                if copy != pos.checked_mul(row)? || total < copy.max(row) || !total.is_multiple_of(row)
+                    || total > cap
                 {
                     return None;
                 }
@@ -909,13 +934,15 @@ impl State {
             let (Some((rtotal, rcopy)), Some((btotal, bcopy))) = (raw, blk) else {
                 return None;
             };
-            let qsa_row = self.qsa.head_dim as usize * std::mem::size_of::<u16>();
+            let qsa_row = (self.qsa.head_dim as usize).checked_mul(std::mem::size_of::<u16>())?;
             let want_raw = pos.checked_mul(qsa_row)?;
             let want_blk = (pos / self.qsa.compress_ratio as usize).checked_mul(qsa_row)?;
-            if qsa_row == 0 || rcopy != want_raw || rtotal < rcopy.max(qsa_row) || rtotal % qsa_row != 0
-                || rtotal > self.growable_cap(qsa_row)
-                || bcopy != want_blk || btotal < bcopy.max(qsa_row) || btotal % qsa_row != 0
-                || btotal > self.growable_cap(qsa_row)
+            let raw_cap = Self::growable_cap(want_raw, qsa_row)?;
+            let blk_cap = Self::growable_cap(want_blk, qsa_row)?;
+            if rcopy != want_raw || rtotal < rcopy.max(qsa_row) || !rtotal.is_multiple_of(qsa_row)
+                || rtotal > raw_cap
+                || bcopy != want_blk || btotal < bcopy.max(qsa_row) || !btotal.is_multiple_of(qsa_row)
+                || btotal > blk_cap
             {
                 return None;
             }
@@ -932,17 +959,29 @@ impl State {
     /// `qk_slot`, and append blit destinations to `dsts` for every section with `copy > 0`.
     pub(crate) fn apply_ssd(&mut self, gpu: &Linear, plan: &StateImport, dsts: &mut Vec<*mut c_void>) -> bool {
         self.bind_pool(gpu);
-        let slots: [(*mut *mut c_void, Option<(usize, usize)>); 3] = [
-            (ptr::addr_of_mut!(self.memory), plan.mem),
-            (ptr::addr_of_mut!(self.qsa_raw_k), plan.raw),
-            (ptr::addr_of_mut!(self.qsa_block_k), plan.blk),
-        ];
-        for (slot, sec) in slots {
-            let Some((total, copy)) = sec else { continue };
+        let specs = [plan.mem, plan.raw, plan.blk];
+        let mut allocs: [*mut c_void; 3] = [ptr::null_mut(); 3];
+        for (i, sec) in specs.into_iter().enumerate() {
+            let Some((total, _copy)) = sec else { continue };
             let b = gpu.alloc_private(total);
             if b.is_null() {
+                for prev in allocs.into_iter().take(i) {
+                    if !prev.is_null() {
+                        // SAFETY: `prev` was allocated above from `gpu` and not yet stored in `self`.
+                        unsafe { emlx_pool_recycle(self.pool, prev) };
+                    }
+                }
                 return false;
             }
+            allocs[i] = b;
+        }
+        let slots: [(*mut *mut c_void, *mut c_void, Option<(usize, usize)>); 3] = [
+            (ptr::addr_of_mut!(self.memory), allocs[0], plan.mem),
+            (ptr::addr_of_mut!(self.qsa_raw_k), allocs[1], plan.raw),
+            (ptr::addr_of_mut!(self.qsa_block_k), allocs[2], plan.blk),
+        ];
+        for (slot, b, sec) in slots {
+            let Some((_total, copy)) = sec else { continue };
             // SAFETY: `slot` points at one of this state's owned buffer fields.
             unsafe {
                 if !(*slot).is_null() {
@@ -2118,5 +2157,76 @@ mod tests {
             }
             pos16 = end;
         }
+    }
+
+    #[test]
+    fn attention_state_ssd_parse_caps_crafted_total_and_apply_is_atomic() {
+        let gpu = Linear::new().unwrap();
+        let shape = Shape {
+            nk: 2, heads: 4, dk: 64, dv: 64, conv: 0, gate: 2,
+            rotary: 64, pos: 0, eps: 1e-6, theta: 10000.0, offset: 0.0, rope_delta: 0,
+        };
+        let qsa = QsaShape { n_heads: 4, head_dim: 64, compress_ratio: 16, block_topk: 8 };
+        let weights = vec![1.0f32; (2 * shape.dk + 2 * qsa.head_dim) as usize];
+
+        let mut fresh = State::new_with_qsa(shape, qsa, weights.clone()).unwrap();
+        fresh.set_max_pos(1_048_576);
+        let row = fresh.gqa_token_bytes();
+        let qsa_row = qsa.head_dim as usize * std::mem::size_of::<u16>();
+
+        // 1) Crafted metadata requesting multi-GB `total` for `pos = 1` must be rejected by `parse_ssd`.
+        let mut w_bad = crate::kv_store::MetaWriter::default();
+        w_bad.u32(shape.nk).u32(shape.heads).u32(shape.dk).u32(shape.dv).u32(shape.conv).u32(shape.gate);
+        w_bad.u32(1).u32(0).usize(1_048_576);
+        // Oversized GQA KV total: 1024 * row >> max(2 * 1 * row, 16 * row) = 16 * row.
+        w_bad.bool(true).usize(1024 * row).usize(row);
+        w_bad.bool(true).usize(16 * qsa_row).usize(qsa_row);
+        w_bad.bool(true).usize(16 * qsa_row).usize(0);
+        let mut r_bad = crate::kv_store::MetaReader::new(&w_bad.0);
+        let mut want = Vec::new();
+        assert!(fresh.parse_ssd(&mut r_bad, 1, &mut want).is_none(), "oversized crafted total must be rejected");
+
+        // 2) Valid export_ssd clamps oversized pooled capacity so parse_ssd accepts it on restore.
+        let mut src = State::new_with_qsa(shape, qsa, weights.clone()).unwrap();
+        src.set_max_pos(1_048_576);
+        src.bind_pool(&gpu);
+        // Simulate prefill allocating 512 rows for pos=2 (exceeds 16 * row cap).
+        src.memory = gpu.alloc_private(512 * row);
+        src.qsa_raw_k = gpu.alloc_private(256 * qsa_row);
+        src.qsa_block_k = gpu.alloc_private(64 * qsa_row);
+        assert!(!src.memory.is_null() && !src.qsa_raw_k.is_null() && !src.qsa_block_k.is_null());
+        src.shape.pos = 2;
+        let mut w_ok = crate::kv_store::MetaWriter::default();
+        let (mut ptrs, mut lens) = (Vec::new(), Vec::new());
+        src.export_ssd(&mut w_ok, &mut ptrs, &mut lens).expect("export_ssd");
+        assert_eq!(ptrs.len(), 2); // memory (2*row) + qsa_raw_k (2*qsa_row); qsa_block_k has copy=0 at pos=2 < 16.
+        let mut r_ok = crate::kv_store::MetaReader::new(&w_ok.0);
+        let mut want_ok = Vec::new();
+        let plan = fresh.parse_ssd(&mut r_ok, 2, &mut want_ok).expect("parse_ssd must accept clamped export");
+        assert!(r_ok.is_empty());
+        assert_eq!(want_ok, lens);
+        assert_eq!(plan.mem, Some((16 * row, 2 * row)));
+        assert_eq!(plan.raw, Some((16 * qsa_row, 2 * qsa_row)));
+        assert_eq!(plan.blk, Some((16 * qsa_row, 0)));
+
+        // 3) apply_ssd must roll back atomically if any buffer allocation fails (no partial mutation).
+        let failing_plan = StateImport {
+            pos: 2,
+            qk_slot: 0,
+            mem: Some((16 * row, 2 * row)),
+            raw: Some((usize::MAX, 2 * qsa_row)),
+            blk: Some((16 * qsa_row, 0)),
+        };
+        let mut dsts = Vec::new();
+        assert!(!fresh.apply_ssd(&gpu, &failing_plan, &mut dsts));
+        assert!(fresh.memory.is_null() && fresh.qsa_raw_k.is_null() && fresh.qsa_block_k.is_null());
+        assert!(dsts.is_empty());
+        assert_eq!(fresh.shape.pos, 0);
+
+        // 4) Valid apply_ssd succeeds cleanly after failed attempt.
+        assert!(fresh.apply_ssd(&gpu, &plan, &mut dsts));
+        assert!(!fresh.memory.is_null() && !fresh.qsa_raw_k.is_null() && !fresh.qsa_block_k.is_null());
+        assert_eq!(dsts.len(), 2);
+        assert_eq!(fresh.shape.pos, 2);
     }
 }

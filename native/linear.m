@@ -227,6 +227,18 @@ static inline void linear_drain_mtl4_repair(EmlxLinear *linear) {
 #endif
 }
 
+static inline void linear_drain_mtl4_all(EmlxLinear *linear) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (linear && linear->mtl4) {
+        if (@available(macOS 26.0, *)) {
+            mtl4_drain_all((EmlxMtl4State *)linear->mtl4);
+        }
+    }
+#else
+    (void)linear;
+#endif
+}
+
 static inline id<MTLCommandBuffer> sync_command_buffer(id<MTLCommandQueue> queue) {
     return [queue commandBufferWithUnretainedReferences] ?: [queue commandBuffer];
 }
@@ -1870,29 +1882,38 @@ void *emlx_clone_buffers(void *handle, void *const *bufs, size_t count) {
     @autoreleasepool {
         if (!handle || !bufs || count == 0) return NULL;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        linear_drain_mtl4_repair(linear);
         id<MTLDevice> dev = linear->queue.device;
-        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
-        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
-        if (!cmd) return NULL;
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        if (!blit) return NULL;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
         for (size_t i = 0; i < count; ++i) {
-            if (!bufs[i]) {
-                [blit endEncoding];
+            if (!bufs[i]) return NULL;
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            NSUInteger n = src.length;
+            if (n == 0 || n > maxLen) return NULL;
+            if (maxWorkingSet > 0 && ((uint64_t)n > maxWorkingSet || total > maxWorkingSet - (uint64_t)n)) {
                 return NULL;
             }
+            total += (uint64_t)n;
+        }
+        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
             id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
             MTLResourceOptions opts = (src.storageMode == MTLStorageModePrivate)
                 ? MTLResourceStorageModePrivate
                 : MTLResourceStorageModeShared;
             id<MTLBuffer> dst = [dev newBufferWithLength:src.length options:opts];
-            if (!dst) {
-                [blit endEncoding];
-                return NULL;
-            }
-            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
+            if (!dst) return NULL;
             [copies addObject:dst];
+        }
+        linear_drain_mtl4_all(linear);
+        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
+        if (!cmd) return NULL;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) return NULL;
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            [blit copyFromBuffer:src sourceOffset:0 toBuffer:copies[i] destinationOffset:0 size:src.length];
         }
         [blit endEncoding];
         [cmd commit];
@@ -1907,25 +1928,25 @@ bool emlx_restore_buffers(void *handle, void *snapshot, void *const *dst_bufs, s
     @autoreleasepool {
         if (!handle || !snapshot || !dst_bufs || count == 0) return false;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        linear_drain_mtl4_repair(linear);
         NSArray<id<MTLBuffer>> *copies = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
         if (copies.count != count) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!dst_bufs[i]) return false;
+            id<MTLBuffer> src = copies[i];
+            id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dst_bufs[i];
+            if (dst.length < src.length) return false;
+        }
+        linear_drain_mtl4_all(linear);
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
         if (!cmd) return false;
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
         if (!blit) return false;
         for (size_t i = 0; i < count; ++i) {
-            if (!dst_bufs[i]) {
-                [blit endEncoding];
-                return false;
-            }
             id<MTLBuffer> src = copies[i];
             id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dst_bufs[i];
-            if (dst.length < src.length) {
-                [blit endEncoding];
-                return false;
+            if (src.length > 0) {
+                [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
             }
-            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
         }
         [blit endEncoding];
         [cmd commit];
@@ -1948,31 +1969,37 @@ void *emlx_snapshot_shared(void *handle, void *const *bufs, const size_t *lens, 
     @autoreleasepool {
         if (!handle || !bufs || !lens || count == 0) return NULL;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        linear_drain_mtl4_repair(linear);
         id<MTLDevice> dev = linear->queue.device;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!bufs[i]) return NULL;
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            NSUInteger n = lens[i] ? (NSUInteger)lens[i] : src.length;
+            if (n == 0 || n > src.length || n > maxLen) return NULL;
+            if (maxWorkingSet > 0 && ((uint64_t)n > maxWorkingSet || total > maxWorkingSet - (uint64_t)n)) {
+                return NULL;
+            }
+            total += (uint64_t)n;
+        }
         NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            NSUInteger n = lens[i] ? (NSUInteger)lens[i] : src.length;
+            id<MTLBuffer> dst = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if (!dst) return NULL;
+            [copies addObject:dst];
+        }
+        linear_drain_mtl4_all(linear);
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
         if (!cmd) return NULL;
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
         if (!blit) return NULL;
         for (size_t i = 0; i < count; ++i) {
-            if (!bufs[i]) {
-                [blit endEncoding];
-                return NULL;
-            }
             id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
-            NSUInteger n = lens[i] ? (NSUInteger)lens[i] : src.length;
-            if (n > src.length) {
-                [blit endEncoding];
-                return NULL;
-            }
-            id<MTLBuffer> dst = [dev newBufferWithLength:(n ? n : 4) options:MTLResourceStorageModeShared];
-            if (!dst) {
-                [blit endEncoding];
-                return NULL;
-            }
-            if (n) [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:n];
-            [copies addObject:dst];
+            id<MTLBuffer> dst = copies[i];
+            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:dst.length];
         }
         [blit endEncoding];
         [cmd commit];
@@ -2021,7 +2048,10 @@ void *emlx_alloc_private(void *handle, size_t bytes) {
     @autoreleasepool {
         if (!handle || bytes == 0) return NULL;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        if (bytes > linear->queue.device.maxBufferLength) return NULL;
+        id<MTLDevice> dev = linear->queue.device;
+        if (bytes > dev.maxBufferLength) return NULL;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        if (maxWorkingSet > 0 && (uint64_t)bytes > maxWorkingSet) return NULL;
         id<MTLBuffer> b = pool_take(linear, bytes);
         return b ? (__bridge_retained void *)b : NULL;
     }
@@ -2051,29 +2081,38 @@ bool emlx_clone_buffers_raw(void *handle, void *const *src_bufs, void **dst_bufs
     @autoreleasepool {
         if (!handle || !src_bufs || !dst_bufs || count == 0) return false;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        linear_drain_mtl4_repair(linear);
         id<MTLDevice> dev = linear->queue.device;
-        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
-        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
-        if (!cmd) return false;
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        if (!blit) return false;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
         for (size_t i = 0; i < count; ++i) {
-            if (!src_bufs[i]) {
-                [blit endEncoding];
+            if (!src_bufs[i]) return false;
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
+            NSUInteger n = src.length;
+            if (n == 0 || n > maxLen) return false;
+            if (maxWorkingSet > 0 && ((uint64_t)n > maxWorkingSet || total > maxWorkingSet - (uint64_t)n)) {
                 return false;
             }
+            total += (uint64_t)n;
+        }
+        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
             id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
             MTLResourceOptions opts = (src.storageMode == MTLStorageModePrivate)
                 ? MTLResourceStorageModePrivate
                 : MTLResourceStorageModeShared;
             id<MTLBuffer> dst = [dev newBufferWithLength:src.length options:opts];
-            if (!dst) {
-                [blit endEncoding];
-                return false;
-            }
-            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
+            if (!dst) return false;
             [copies addObject:dst];
+        }
+        linear_drain_mtl4_all(linear);
+        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
+        if (!cmd) return false;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) return false;
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
+            [blit copyFromBuffer:src sourceOffset:0 toBuffer:copies[i] destinationOffset:0 size:src.length];
         }
         [blit endEncoding];
         [cmd commit];

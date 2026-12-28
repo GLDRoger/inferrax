@@ -1084,6 +1084,7 @@ bool emlx_ds_v41_drain_overlap(void *handle, char *error, size_t capacity) {
         EmlxDsState *st = (EmlxDsState *)linear->ds;
         if (!st || !st->overlap_inflight) return true;
         st->overlap_inflight = NO;
+        id<MTLCommandBuffer> prev = st->overlap_cmd3;
         st->overlap_cmd3 = nil;
         st->overlap_prefetch_layer = 0xffffffffu;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
@@ -1094,8 +1095,16 @@ bool emlx_ds_v41_drain_overlap(void *handle, char *error, size_t capacity) {
             }
         }
 #endif
+        if (prev) {
+            ++linear->waits;
+            [prev waitUntilCompleted];
+            return prev.status == MTLCommandBufferStatusCompleted;
+        }
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
         if (!cmd) return false;
+        if (st->overlap_event && st->overlap_ev_val > 0ull) {
+            [cmd encodeWaitForEvent:st->overlap_event value:st->overlap_ev_val];
+        }
         [cmd commit];
         ++linear->waits;
         [cmd waitUntilCompleted];
@@ -1184,7 +1193,7 @@ bool emlx_ds_v41_overlap_hits(
             if (!ds_encode_proj(linear, st, enc, &L->hc_ffn_fn,
                                 st->s_streams, 0, st->s_mixes, 0, count,
                                 st->s_async_ctrl, a_stop_off, 0ull)) {
-                m5_abort_encoder(enc, use_mtl4, linear->mtl4);
+                m5_abort_encoder_slot(enc, use_mtl4, linear->mtl4, 1);
                 report(error, capacity, @"overlap hc_ffn_fn projection failed");
                 return false;
             }
@@ -1192,7 +1201,7 @@ bool emlx_ds_v41_overlap_hits(
                 if (!ds_encode_shared_swiglu(linear, st, enc, &L->sh_w1, &L->sh_w3,
                                              st->s_xnorm, 0, st->s_sh_g, 0, count, m->swiglu_limit,
                                              st->s_async_ctrl, a_stop_off, 0ull)) {
-                    m5_abort_encoder(enc, use_mtl4, linear->mtl4);
+                    m5_abort_encoder_slot(enc, use_mtl4, linear->mtl4, 1);
                     report(error, capacity, @"overlap shared w1/w3 failed");
                     return false;
                 }
@@ -1212,7 +1221,7 @@ bool emlx_ds_v41_overlap_hits(
 
             if (L->has_shared_expert) {
                 if (!ds_encode_proj(linear, st, enc, &L->sh_w2, st->s_sh_g, 0, st->s_sh_out, 0, count, st->s_async_ctrl, a_stop_off, 0ull)) {
-                    m5_abort_encoder(enc, use_mtl4, linear->mtl4);
+                    m5_abort_encoder_slot(enc, use_mtl4, linear->mtl4, 1);
                     report(error, capacity, @"overlap shared w2 failed");
                     return false;
                 }
@@ -1321,7 +1330,7 @@ bool emlx_ds_v41_overlap_hits(
             if (@available(macOS 26.0, *)) {
                 EmlxMtl4State *m4 = (EmlxMtl4State *)linear->mtl4;
                 if (m4->overflow) {
-                    m5_mtl4_abort_cb(m4);
+                    m5_mtl4_abort_cb_slot(m4, 1);
                     report(error, capacity, @"Metal 4 uniform overflow in overlap_hits");
                     return false;
                 }
@@ -4230,7 +4239,7 @@ bool emlx_ds_v41_prefill_submit_microbatch(
                 bool need_sep_xu = (layer_desc->jang[0].xrot_by_slot != 0u || layer_desc->jang[1].xrot_by_slot != 0u);
                 if (pf->use_nax_u3) {
                     if (need_sep_xu && !ds_ensure_buf(dev, &pf->mb_x_u_f16[slot], (size_t)pf->max_mb_rows * pf->dim * 2u, false)) {
-                        m5_abort_encoder(enc, use_mtl4, linear->mtl4);
+                        m5_abort_encoder_slot(enc, use_mtl4, linear->mtl4, (int)slot);
                         report(error, capacity, @"Prefill JANGT mb_x_u_f16 alloc failed");
                         return false;
                     }
@@ -4360,7 +4369,7 @@ bool emlx_ds_v41_prefill_submit_microbatch(
                     if (need_sep_xu &&
                         (!ds_ensure_buf(dev, &pf->mb_x_u_f32[slot], (size_t)pf->max_mb_rows * pf->dim * 4u, false) ||
                          !ds_ensure_buf(dev, &pf->mb_xsum_u[slot],  (size_t)pf->max_mb_rows * 8u, false))) {
-                        m5_abort_encoder(enc, use_mtl4, linear->mtl4);
+                        m5_abort_encoder_slot(enc, use_mtl4, linear->mtl4, (int)slot);
                         report(error, capacity, @"Prefill JANGT mb_x_u_f32 alloc failed");
                         return false;
                     }
@@ -4572,7 +4581,7 @@ bool emlx_ds_v41_prefill_submit_microbatch(
                 size_t half_u = (m4->u_cap / 2u) & ~(size_t)15u;
                 size_t limit = (slot == 0u) ? half_u : m4->u_cap;
                 if (m4->overflow || m4->u_cursor > limit) {
-                    m5_mtl4_abort_cb(m4);
+                    m5_mtl4_abort_cb_slot(m4, (int)slot);
                     report(error, capacity, @"Prefill microbatch Metal 4 uniform overflow");
                     return false;
                 }

@@ -4148,4 +4148,183 @@ mod tests {
             check_eq("swf", c_swf.as_slice::<f32>(count * rows), r_swf.as_slice::<f32>(count * rows));
         }
     }
+
+    #[test]
+    fn ops_affine4_swiglu_null_xsum_and_fallback_multi_hazards() {
+        use crate::linear::Affine;
+        use safetensors::Dtype;
+        let gpu = Linear::new().expect("Metal device");
+        let (rows, cols) = (128usize, 4096usize);
+        let ng = cols / 64;
+        let make_u4_proj = |seed: u64, fmt_dtype: Dtype| -> (crate::linear::Packed, NativeProjection) {
+            let mut w = vec![0u8; rows * (cols / 2)];
+            let mut s = vec![0u16; rows * ng];
+            let mut b = vec![0u16; rows * ng];
+            let mut st = seed;
+            let mut nxt = || -> u64 {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                st
+            };
+            for r in 0..rows {
+                for g in 0..ng {
+                    let sc = 0.015 + ((nxt() >> 48) as f32 / 65536.0) * 0.025;
+                    let bi = -7.5 * sc + (((nxt() >> 48) as f32 / 65536.0) - 0.5) * 0.01;
+                    let enc = |v: f32| match fmt_dtype {
+                        Dtype::F16 => half::f16::from_f32(v).to_bits(),
+                        Dtype::BF16 => half::bf16::from_f32(v).to_bits(),
+                        _ => unreachable!(),
+                    };
+                    s[r * ng + g] = enc(sc);
+                    b[r * ng + g] = enc(bi);
+                }
+                for byte in &mut w[r * (cols / 2)..(r + 1) * (cols / 2)] {
+                    *byte = (nxt() >> 56) as u8;
+                }
+            }
+            let s_bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let aff = Affine { bits: 4, group: 64, dtype: fmt_dtype, scales: &s_bytes, biases: &b_bytes };
+            let total_b = w.len() + s_bytes.len() + b_bytes.len() + 512;
+            let packed = gpu.pack(cols, &w, Some(aff), total_b).unwrap();
+            let mat = crate::checkpoint::Matrix {
+                dtype: Dtype::U32,
+                rows,
+                width: cols,
+                data: &w,
+                affine: Some(aff),
+                native_quant: None,
+                fractional_q4: None,
+                packed: Some(&packed),
+                quant: None,
+            };
+            let proj = NativeProjection::matrix(&mat).unwrap();
+            (packed, proj)
+        };
+
+        // p_f16 and p_bf16 have distinct affine scale dtypes -> forces OpsProjectMulti fallback loop!
+        let (_pk0, p_g) = make_u4_proj(515, Dtype::F16);
+        let (_pk1, p_u) = make_u4_proj(616, Dtype::F16);
+        let (_pk2, p_bf16) = make_u4_proj(717, Dtype::BF16);
+
+        for count in [1usize, 8usize, 24usize, 36usize] {
+            let x: Vec<f32> = (0..count * cols)
+                .map(|i| ((i as f32 * 0.023).sin() - 0.25 * (i as f32 * 0.013).cos()) * 0.6)
+                .collect();
+            let xf = upload_f32(&gpu, &x);
+            let xh_ref = OpsBuffer::new(&gpu, count * cols * 2, true).unwrap();
+            let xs_ref = OpsBuffer::new(&gpu, count * ng * 4, true).unwrap();
+            let xh_null = OpsBuffer::new(&gpu, count * cols * 2, true).unwrap();
+            let r_swh = OpsBuffer::new(&gpu, count * rows * 2, true).unwrap();
+            let r_swf = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let n_swh = OpsBuffer::new(&gpu, count * rows * 2, true).unwrap();
+            let n_swf = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let gtmp = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let utmp = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+
+            // 1) Reference affine4_swiglu with non-null x_sum vs regression test with OpsBuf::NULL x_sum.
+            {
+                let mut t = OpsTape::default();
+                t.affine4_swiglu(
+                    p_g, p_u, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(),
+                    r_swh.as_buf(), Some(r_swf.as_buf()), Some(gtmp.as_buf()), Some(utmp.as_buf()),
+                    None, count, true,
+                );
+                t.execute(&gpu, &[]).unwrap();
+            }
+            {
+                let mut t = OpsTape::default();
+                t.affine4_swiglu(
+                    p_g, p_u, xf.as_buf(), xh_null.as_buf(), OpsBuf::NULL,
+                    n_swh.as_buf(), Some(n_swf.as_buf()), Some(gtmp.as_buf()), Some(utmp.as_buf()),
+                    None, count, true,
+                );
+                t.execute(&gpu, &[]).unwrap();
+            }
+            let md_sw = r_swf.as_slice::<f32>(count * rows)
+                .iter()
+                .zip(n_swf.as_slice::<f32>(count * rows))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(md_sw <= 1e-4, "count={count} affine4_swiglu with NULL x_sum corrupted x_h: max_diff={md_sw}");
+
+            // 2) Mixed-format OpsProjectMulti fallback loop (p_g F16 + p_bf16 BF16) touching quant_scratch + x_h.
+            let r_y0 = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let r_y1 = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let c_y0 = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            let c_y1 = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+            {
+                let mut t = OpsTape::default();
+                t.prep_half_sum(xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), count, cols);
+                t.project(p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), r_y0.as_buf(), count, true);
+                t.execute(&gpu, &[]).unwrap();
+            }
+            {
+                let mut t = OpsTape::default();
+                t.prep_half_sum(xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), count, cols);
+                t.project(p_bf16, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), r_y1.as_buf(), count, true);
+                t.execute(&gpu, &[]).unwrap();
+            }
+            {
+                xh_ref.zero(&gpu);
+                xs_ref.zero(&gpu);
+                let mut t = OpsTape::default();
+                if count > 16 {
+                    t.prep_half_sum(xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), count, cols);
+                }
+                t.project_multi(
+                    &[(p_g, c_y0.as_buf()), (p_bf16, c_y1.as_buf())],
+                    xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(),
+                    count, true,
+                );
+                t.execute(&gpu, &[]).unwrap();
+            }
+            for (tag, got, exp) in [
+                ("fb_y0", c_y0.as_slice::<f32>(count * rows), r_y0.as_slice::<f32>(count * rows)),
+                ("fb_y1", c_y1.as_slice::<f32>(count * rows), r_y1.as_slice::<f32>(count * rows)),
+            ] {
+                let md = got.iter().zip(exp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(md <= 1e-4, "count={count} {tag} project_multi fallback hazard mismatch: max_diff={md}");
+            }
+
+            // 3) OpsOpLmHeadBatch with xh_prepped=true but NOT actually prepped -> runtime bh_prepped=false
+            //    must still barrier against preceding ops touching xh_ref/xs_ref!
+            if count <= 8 {
+                let n_tiles = (rows + 511) / 512;
+                let r_ids = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+                let r_vals = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+                let c_ids = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+                let c_vals = OpsBuffer::new(&gpu, count * n_tiles * 4, true).unwrap();
+                let fb_lg = OpsBuffer::new(&gpu, count * rows * 4, true).unwrap();
+                {
+                    let mut t = OpsTape::default();
+                    t.lm_head_batch(
+                        p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(),
+                        Some(r_ids.as_buf()), Some(r_vals.as_buf()), None, fb_lg.as_buf(),
+                        count, cols, rows, rows, false, 0.0, n_tiles,
+                    );
+                    t.execute(&gpu, &[]).unwrap();
+                }
+                {
+                    let mut t = OpsTape::default();
+                    // Preceding op reads xh_ref/xs_ref, then lm_head_batch_prepped(..., xh_prepped=true)
+                    // runs with runtime bh_prepped=false and writes xh_ref/xs_ref (WAR hazard if untracked!).
+                    t.prep_half_sum(xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), count, cols);
+                    t.project(p_u, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), c_y0.as_buf(), count, true);
+                    t.lm_head_batch_prepped(
+                        p_g, xf.as_buf(), xh_ref.as_buf(), xs_ref.as_buf(), true,
+                        Some(c_ids.as_buf()), Some(c_vals.as_buf()), None, fb_lg.as_buf(),
+                        count, cols, rows, rows, false, 0.0, n_tiles,
+                    );
+                    t.execute(&gpu, &[]).unwrap();
+                }
+                assert_eq!(c_ids.as_slice::<u32>(count * n_tiles), r_ids.as_slice::<u32>(count * n_tiles));
+                let md_v = c_vals.as_slice::<f32>(count * n_tiles)
+                    .iter()
+                    .zip(r_vals.as_slice::<f32>(count * n_tiles))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(md_v <= 1e-4, "count={count} lm_head_batch WAR mismatch: max_diff={md_v}");
+            }
+        }
+    }
 }

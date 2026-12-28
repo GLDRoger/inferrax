@@ -5061,7 +5061,9 @@ inline void ds_jangt_extract_4(device const uint *row_w, uint m, constant DsJang
     uint bit0 = m * jp.p_sum;
     uint wi = bit0 >> 5;
     uint sh = bit0 & 31u;
-    uint a0 = uint((ulong(row_w[wi]) | (ulong(row_w[wi + 1u]) << 32)) >> sh);
+    uint w0 = (wi < jp.w_words) ? row_w[wi] : 0u;
+    uint w1 = (wi + 1u < jp.w_words) ? row_w[wi + 1u] : 0u;
+    uint a0 = uint((ulong(w0) | (ulong(w1) << 32)) >> sh);
     s0 = a0 & 0xFFFu;
     s1 = (a0 >> jp.d1) & 0xFFFu;
     s2 = (a0 >> jp.d2) & 0xFFFu;
@@ -5071,7 +5073,9 @@ inline void ds_jangt_extract_4(device const uint *row_w, uint m, constant DsJang
         uint bit3 = bit0 + jp.d3;
         uint wi3 = bit3 >> 5;
         uint sh3 = bit3 & 31u;
-        uint a3 = uint((ulong(row_w[wi3]) | (ulong(row_w[wi3 + 1u]) << 32)) >> sh3);
+        uint w3_0 = (wi3 < jp.w_words) ? row_w[wi3] : 0u;
+        uint w3_1 = (wi3 + 1u < jp.w_words) ? row_w[wi3 + 1u] : 0u;
+        uint a3 = uint((ulong(w3_0) | (ulong(w3_1) << 32)) >> sh3);
         s3 = a3 & 0xFFFu;
     }
 }
@@ -5082,13 +5086,13 @@ inline float ds_jangt_dot4(float a0, float a1, float a2, float a3, float b0, flo
 }
 
 inline float ds_jangt_outlier_add(device const uchar *p_bytes, constant DsJangProjParam &jp,
-                                  device const float *x_raw, uint row, float y) {
+                                  device const float *x_raw, uint max_cols, uint row, float y) {
     if (jp.n_out_eff == 0u) return y;
     device const int *oc = reinterpret_cast<device const int *>(p_bytes + jp.off_ocol);
     device const half *wo = reinterpret_cast<device const half *>(p_bytes + jp.off_wout) + ulong(row) * jp.n_out_eff;
     for (uint j = 0u; j < jp.n_out_eff; ++j) {
         int c = oc[j];
-        if (c >= 0) y = fma(x_raw[uint(c)], float(wo[j]), y);
+        if (c >= 0 && uint(c) < max_cols) y = fma(x_raw[uint(c)], float(wo[j]), y);
     }
     return y;
 }
@@ -5191,15 +5195,15 @@ kernel void ds_moe_w13_swiglu_jangt(constant DsMoeShape &s [[buffer(0)]],
 
         float g0 = ((ag0_e - pg.mu0 * sg_sum.x) * pg.isd0 + (ag0_o - pg.mu1 * sg_sum.y) * pg.isd1) * sc_g[row];
         float u0 = ((au0_e - pu.mu0 * su_sum.x) * pu.isd0 + (au0_o - pu.mu1 * su_sum.y) * pu.isd1) * sc_u[row];
-        g0 = ds_jangt_outlier_add(b1, pg, xr_tok, row, g0);
-        u0 = ds_jangt_outlier_add(b3, pu, xr_tok, row, u0);
+        g0 = ds_jangt_outlier_add(b1, pg, xr_tok, s.hidden, row, g0);
+        u0 = ds_jangt_outlier_add(b3, pu, xr_tok, s.hidden, row, u0);
         device float *dst = hidden + ulong(slot) * s.inter + row;
         dst[0] = ds_clamped_swiglu_val(g0, u0, s.swiglu_limit);
         if (has_r1) {
             float g1 = ((ag1_e - pg.mu0 * sg_sum.x) * pg.isd0 + (ag1_o - pg.mu1 * sg_sum.y) * pg.isd1) * sc_g[r1];
             float u1 = ((au1_e - pu.mu0 * su_sum.x) * pu.isd0 + (au1_o - pu.mu1 * su_sum.y) * pu.isd1) * sc_u[r1];
-            g1 = ds_jangt_outlier_add(b1, pg, xr_tok, r1, g1);
-            u1 = ds_jangt_outlier_add(b3, pu, xr_tok, r1, u1);
+            g1 = ds_jangt_outlier_add(b1, pg, xr_tok, s.hidden, r1, g1);
+            u1 = ds_jangt_outlier_add(b3, pu, xr_tok, s.hidden, r1, u1);
             dst[1] = ds_clamped_swiglu_val(g1, u1, s.swiglu_limit);
         }
     }
@@ -5278,8 +5282,8 @@ inline void ds_moe_w13_jangt_grp_run(constant DsMoeShape &s, constant DsJangProj
             device const float *xr_tok = x_raw + ulong(toks[i]) * s.hidden;
             float gv = ((ge - pg.mu0 * sg_sum.x) * pg.isd0 + (go - pg.mu1 * sg_sum.y) * pg.isd1) * sc_g;
             float uv = ((ue - pu.mu0 * su_sum.x) * pu.isd0 + (uo - pu.mu1 * su_sum.y) * pu.isd1) * sc_u;
-            gv = ds_jangt_outlier_add(b1, pg, xr_tok, row, gv);
-            uv = ds_jangt_outlier_add(b3, pu, xr_tok, row, uv);
+            gv = ds_jangt_outlier_add(b1, pg, xr_tok, s.hidden, row, gv);
+            uv = ds_jangt_outlier_add(b3, pu, xr_tok, s.hidden, row, uv);
             hidden[ulong(grp.slots[i]) * s.inter + row] = ds_clamped_swiglu_val(gv, uv, s.swiglu_limit);
         }
     }
@@ -5403,10 +5407,10 @@ kernel void ds_moe_w2_combine_jangt(constant DsMoeShape &s [[buffer(0)]],
             device const uchar *b2 = reinterpret_cast<device const uchar *>(w2);
             device const float *sc = reinterpret_cast<device const float *>(b2 + pd.off_scale);
             device const float *hr = h_raw + ulong(slot) * s.inter;
-            r0 = ds_jangt_outlier_add(b2, pd, hr, row,  ((a0_e - pd.mu0 * hs.x) * pd.isd0 + (a0_o - pd.mu1 * hs.y) * pd.isd1) * sc[row]);
-            r1 = ds_jangt_outlier_add(b2, pd, hr, row1, ((a1_e - pd.mu0 * hs.x) * pd.isd0 + (a1_o - pd.mu1 * hs.y) * pd.isd1) * sc[row1]);
-            r2 = ds_jangt_outlier_add(b2, pd, hr, row2, ((a2_e - pd.mu0 * hs.x) * pd.isd0 + (a2_o - pd.mu1 * hs.y) * pd.isd1) * sc[row2]);
-            r3 = ds_jangt_outlier_add(b2, pd, hr, row3, ((a3_e - pd.mu0 * hs.x) * pd.isd0 + (a3_o - pd.mu1 * hs.y) * pd.isd1) * sc[row3]);
+            r0 = ds_jangt_outlier_add(b2, pd, hr, s.inter, row,  ((a0_e - pd.mu0 * hs.x) * pd.isd0 + (a0_o - pd.mu1 * hs.y) * pd.isd1) * sc[row]);
+            r1 = ds_jangt_outlier_add(b2, pd, hr, s.inter, row1, ((a1_e - pd.mu0 * hs.x) * pd.isd0 + (a1_o - pd.mu1 * hs.y) * pd.isd1) * sc[row1]);
+            r2 = ds_jangt_outlier_add(b2, pd, hr, s.inter, row2, ((a2_e - pd.mu0 * hs.x) * pd.isd0 + (a2_o - pd.mu1 * hs.y) * pd.isd1) * sc[row2]);
+            r3 = ds_jangt_outlier_add(b2, pd, hr, s.inter, row3, ((a3_e - pd.mu0 * hs.x) * pd.isd0 + (a3_o - pd.mu1 * hs.y) * pd.isd1) * sc[row3]);
         }
     }
     if (lane == 0u) {
@@ -5485,10 +5489,10 @@ inline void ds_moe_w2_jangt_grp_run(constant DsMoeShape &s, constant DsJangProjP
             device const float *hr = h_raw + ulong(sl) * s.inter;
             device float *dst = slot_out + ulong(sl) * s.hidden + row;
             float y0 = ((e0 - pd.mu0 * hs.x) * pd.isd0 + (o0 - pd.mu1 * hs.y) * pd.isd1) * sc0;
-            dst[0] = ds_jangt_outlier_add(b2, pd, hr, row, y0);
+            dst[0] = ds_jangt_outlier_add(b2, pd, hr, s.inter, row, y0);
             if (has_r1) {
                 float y1 = ((e1 - pd.mu0 * hs.x) * pd.isd0 + (o1 - pd.mu1 * hs.y) * pd.isd1) * sc1;
-                dst[1] = ds_jangt_outlier_add(b2, pd, hr, r1, y1);
+                dst[1] = ds_jangt_outlier_add(b2, pd, hr, s.inter, r1, y1);
             }
         }
     }
@@ -5920,7 +5924,7 @@ kernel void ds_prefill_jangt_hrot_f16(constant DsGatherShape &s [[buffer(0)]],
     if (tid < n_oc) {
         int c = reinterpret_cast<device const int *>(b2 + pd.off_ocol)[tid];
         tg_oc[tid] = c;
-        mb_hout[ulong(row) * 8ul + tid] = (c >= 0) ? float(h_row[uint(c)]) : 0.0f;
+        mb_hout[ulong(row) * 8ul + tid] = (c >= 0 && uint(c) < s.dim) ? float(h_row[uint(c)]) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -5977,7 +5981,7 @@ kernel void ds_prefill_jangt_hrot_f32(constant DsGatherShape &s [[buffer(0)]],
     if (tid < n_oc) {
         int c = reinterpret_cast<device const int *>(b2 + pd.off_ocol)[tid];
         tg_oc[tid] = c;
-        mb_hout[ulong(row) * 8ul + tid] = (c >= 0) ? h_row[uint(c)] : 0.0f;
+        mb_hout[ulong(row) * 8ul + tid] = (c >= 0 && uint(c) < s.dim) ? h_row[uint(c)] : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -6169,11 +6173,11 @@ inline void ds_prefill_jangt_w13_nax_impl(constant DsPrefillMoeShape &s,
                     device const float *xr = full_xnorm + ulong(tok) * s.hidden;
                     for (uint j = 0u; j < nog; ++j) {
                         int c = tg_oc_g[j];
-                        if (c >= 0) gv = fma(xr[uint(c)], float(wo_g[ulong(col) * nog + j]), gv);
+                        if (c >= 0 && uint(c) < s.hidden) gv = fma(xr[uint(c)], float(wo_g[ulong(col) * pg.n_out_eff + j]), gv);
                     }
                     for (uint j = 0u; j < nou; ++j) {
                         int c = tg_oc_u[j];
-                        if (c >= 0) uv = fma(xr[uint(c)], float(wo_u[ulong(col) * nou + j]), uv);
+                        if (c >= 0 && uint(c) < s.hidden) uv = fma(xr[uint(c)], float(wo_u[ulong(col) * pu.n_out_eff + j]), uv);
                     }
                 }
                 float v = ds_clamped_swiglu_val(gv, uv, s.swiglu_limit);
@@ -6307,7 +6311,7 @@ inline void ds_prefill_jangt_w2_nax_impl(constant DsPrefillMoeShape &s,
                 if (nod > 0u) {
                     device const float *ho = mb_hout + ulong(tile.row_start + r) * 8ul;
                     for (uint j = 0u; j < nod; ++j) {
-                        if (tg_oc_d[j] >= 0) yv = fma(ho[j], float(wo_d[ulong(col) * nod + j]), yv);
+                        if (tg_oc_d[j] >= 0) yv = fma(ho[j], float(wo_d[ulong(col) * pd.n_out_eff + j]), yv);
                     }
                 }
                 y_packed[ulong(tile.row_start + r) * s.hidden + col] = yv;
@@ -6432,8 +6436,8 @@ kernel void ds_prefill_jangt_w13_simt(constant DsPrefillSimtShape &s [[buffer(0)
             device const float *xr_tok = full_xnorm + ulong(row_toks[ri]) * s.hidden;
             float gv = ((ge - pg.mu0 * xsg.x) * pg.isd0 + (go - pg.mu1 * xsg.y) * pg.isd1) * sc_g;
             float uv = ((ue - pu.mu0 * xsu.x) * pu.isd0 + (uo - pu.mu1 * xsu.y) * pu.isd1) * sc_u;
-            gv = ds_jangt_outlier_add(b1, pg, xr_tok, row, gv);
-            uv = ds_jangt_outlier_add(b3, pu, xr_tok, row, uv);
+            gv = ds_jangt_outlier_add(b1, pg, xr_tok, s.hidden, row, gv);
+            uv = ds_jangt_outlier_add(b3, pu, xr_tok, s.hidden, row, uv);
             h_packed_f32[ulong(ri) * s.inter + row] = ds_clamped_swiglu_val(gv, uv, s.swiglu_limit);
         }
     }
@@ -6491,8 +6495,9 @@ kernel void ds_prefill_jangt_w2_simt(constant DsPrefillSimtShape &s [[buffer(0)]
             float2 hs = mb_hsum[ri];
             float yv = ((ev - pd.mu0 * hs.x) * pd.isd0 + (ov - pd.mu1 * hs.y) * pd.isd1) * sc;
             if (pd.n_out_eff > 0u) {
+                uint nod = min(pd.n_out_eff, 8u);
                 device const float *ho = mb_hout + ulong(ri) * 8ul;
-                for (uint j = 0u; j < pd.n_out_eff; ++j) {
+                for (uint j = 0u; j < nod; ++j) {
                     if (oc[j] >= 0) yv = fma(ho[j], float(wo[j]), yv);
                 }
             }
