@@ -95,6 +95,13 @@ impl Checkpoint {
         }
         let vocab = cfg["vocab_size"].as_u64().filter(|n| (1..=4_194_304).contains(n))
             .ok_or("invalid vocab_size")? as usize;
+        if self.lora().is_some()
+            && !matches!(kind, "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text")
+        {
+            return Err(format!(
+                "runtime LoRA is currently supported for OpsTape models (inkling2*); unsupported model_type: {kind}"
+            ));
+        }
         let mut state = match kind {
             "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" => {
                 State::Qwen35(Qwen35::new(self)?)

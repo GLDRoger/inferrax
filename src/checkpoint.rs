@@ -110,6 +110,8 @@ pub struct Checkpoint {
     mtp_path: Option<PathBuf>,
     dspark_format: QuantFormat,
     dspark_model: RefCell<Option<Rc<crate::dspark::DsparkModel>>>,
+    lora: Option<crate::lora::LoraAdapter>,
+    lora_gpu: RefCell<Option<Rc<crate::ops::OpsBuffer>>>,
     prism: Option<Prism>,
     gpu: OnceCell<Linear>,
     is_rax: bool,
@@ -294,6 +296,8 @@ impl Checkpoint {
             mtp_path: auto_mtp,
             dspark_format: QuantFormat::MxFp8,
             dspark_model: RefCell::new(None),
+            lora: None,
+            lora_gpu: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards, sources, prefetched_pages: RefCell::new(Vec::new()), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
@@ -376,6 +380,8 @@ impl Checkpoint {
             mtp_path: auto_mtp,
             dspark_format: QuantFormat::MxFp8,
             dspark_model: RefCell::new(None),
+            lora: None,
+            lora_gpu: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards: parts.shards,
             sources: parts.sources,
@@ -400,6 +406,41 @@ impl Checkpoint {
 
     pub fn is_rax(&self) -> bool {
         self.is_rax
+    }
+
+    /// Attach a validated PEFT LoRA adapter directory (`adapter_config.json` +
+    /// `adapter_model.safetensors`) to this checkpoint for unmerged BF16 execution.
+    ///
+    /// # Safety
+    /// The adapter SafeTensors files in `dir` must remain unchanged while this checkpoint is alive.
+    pub unsafe fn load_lora(&mut self, dir: &Path) -> Result<(), String> {
+        // SAFETY: caller guarantees adapter shards remain immutable while checkpoint is alive.
+        let adapter = unsafe { crate::lora::LoraAdapter::open(dir)? };
+        self.lora = Some(adapter);
+        *self.lora_gpu.borrow_mut() = None;
+        *self.qwen4_template.borrow_mut() = None;
+        Ok(())
+    }
+
+    /// Return the attached PEFT LoRA adapter, if any.
+    pub fn lora(&self) -> Option<&crate::lora::LoraAdapter> {
+        self.lora.as_ref()
+    }
+
+    pub(crate) fn has_cached_lora_gpu(&self) -> bool {
+        self.lora_gpu.borrow().is_some()
+    }
+
+    pub(crate) fn cached_lora_gpu<F>(&self, build: F) -> Result<Rc<crate::ops::OpsBuffer>, String>
+    where
+        F: FnOnce() -> Result<crate::ops::OpsBuffer, String>,
+    {
+        if let Some(buf) = self.lora_gpu.borrow().as_ref() {
+            return Ok(Rc::clone(buf));
+        }
+        let buf = Rc::new(build()?);
+        *self.lora_gpu.borrow_mut() = Some(Rc::clone(&buf));
+        Ok(buf)
     }
 
     /// Configure GQA / attention KV cache precision (`Fp32`, `Fp16`, or `Int8`).

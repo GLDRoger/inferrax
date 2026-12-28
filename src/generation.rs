@@ -165,6 +165,7 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     let mut target_quant: Option<Option<QuantFormat>> = None;
     let mut act_quant: Option<ActQuantMode> = None;
     let mut kv_cache: Option<KvCacheMode> = None;
+    let mut lora_dir: Option<std::path::PathBuf> = None;
     let mut max_model_len: Option<usize> = None;
     let mut revision: Option<String> = None;
     let mut offline = false;
@@ -279,6 +280,12 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
                 }
                 draft_spec = Some(next_val(&mut i)?.to_owned());
             }
+            "--lora" => {
+                if lora_dir.is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+                lora_dir = Some(std::path::PathBuf::from(next_val(&mut i)?));
+            }
             "--draft-format" => {
                 if draft_fmt.is_some() {
                     return Err(format!("duplicate {flag}"));
@@ -340,6 +347,10 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
     }
     model.set_expert_cache_bytes(cache_bytes)?;
     model.set_shared_cache_bytes(shared_bytes);
+    if let Some(ldir) = &lora_dir {
+        // SAFETY: adapter directory remains immutable during generation.
+        unsafe { model.load_lora(ldir) }?;
+    }
     if matches!(cmd, "bench-decode" | "bench-batch") {
         let _ = model.prewarm_experts();
     }
@@ -1158,6 +1169,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     let system_prompt = args.system_prompt;
     let target_quant = args.target_quant;
     let act_quant = args.act_quant;
+    let lora_dir = args.lora;
     let model_name = resolved.display_name;
     let spin_label = match &draft_dir {
         Some(p) if !Checkpoint::is_dflash2_dir(p) && (p.is_file() || p.join("mtp.safetensors").is_file()) => {
@@ -1189,6 +1201,10 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         model.set_shared_cache_bytes(effective_shared);
         model.set_expert_cache_bytes(expert_bytes)?;
         model.set_kv_cache(kv_cache);
+        if let Some(ldir) = &lora_dir {
+            // SAFETY: local immutable adapter directory.
+            unsafe { model.load_lora(ldir) }?;
+        }
         if model_type == "mistral_large5" {
             model.preflight_expert_slab()?;
         }

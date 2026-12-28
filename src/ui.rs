@@ -1900,6 +1900,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("NETWORK, MODEL & HARNESS")));
             s.push_str(&flag("--model <SPEC>", "Local dir, .rax file, or HF repo (org/repo[@rev][:subpath])"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
             s.push_str(&flag("--harness <NAME>", "Server: openai (default), chat  |  Launchers: xerxes, hermes, claude, codex, opencode"));
             s.push_str(&flag("--config-only, --no-launch", "Write harness config & keep server in foreground without spawning CLI"));
             s.push_str(&flag("-- <ARGS...>", "Forward trailing arguments verbatim to the launched harness CLI"));
@@ -1990,6 +1991,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
             s.push_str(&flag("--model, -m <SPEC>", "Local dir, .rax file, or HF repo (positional also accepted)"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
             s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors for 2x+ streaming"));
             s.push_str(&flag("--no-draft", "Disable built-in MTP/DSpark and companion draft auto-detection"));
             s.push_str(&flag("--lookahead <N>", "Max draft window (0..15; 0 disables built-in MTP)"));
@@ -2023,6 +2025,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format (mxfp4, nvfp4, int4, int8, bf16, fp16, native)"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
@@ -2043,6 +2046,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
             s.push_str(&flag("--draft <PATH|REPO>", "DFlash2 draft dir/repo or Inkling-2 mtp.safetensors"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (dense + 3D MoE, unmerged BF16)"));
             s.push_str(&flag("--no-draft", "Disable companion/built-in speculative drafting"));
             s.push_str(&flag("--draft-format <FMT>", "Draft quant: mxfp4, mxfp8, int4, int8, bf16"));
             s.push_str(&flag("--draft-clip <auto|0..1>", "Adaptive throughput depth (auto) or fixed probability clip"));

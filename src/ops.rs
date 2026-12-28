@@ -360,6 +360,61 @@ pub(crate) struct OpsTreeKvParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct OpsLoraParams {
+    pub count: u32,
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub rank: u32,
+    pub scale: f32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsMoeLoraAParams {
+    pub count: u32,
+    pub top_k: u32,
+    pub in_dim: u32,
+    pub rank: u32,
+    pub flags: u32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsMoeLoraW2Params {
+    pub count: u32,
+    pub top_k: u32,
+    pub hidden: u32,
+    pub rank: u32,
+    pub shared_b: u32,
+    pub pad0: u32,
+    pub scale: f32,
+    pub pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsMoeLoraW13Params {
+    pub w1_rank: u32,
+    pub w3_rank: u32,
+    pub flags: u32,
+    pub pad0: u32,
+    pub w1_scale: f32,
+    pub w3_scale: f32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OpsMoeRunLoraParams {
+    pub moe: OpsMoeParams,
+    pub lora: OpsMoeLoraW13Params,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) union OpsParamsUnion {
     pub norm: OpsNormParams,
     pub l2clip: OpsL2ClipParams,
@@ -376,6 +431,10 @@ pub(crate) union OpsParamsUnion {
     pub batch_head: OpsBatchHeadParams,
     pub dspark: OpsDsparkStepParams,
     pub tree_kv: OpsTreeKvParams,
+    pub lora: OpsLoraParams,
+    pub moe_lora_a: OpsMoeLoraAParams,
+    pub moe_lora_w2: OpsMoeLoraW2Params,
+    pub moe_run_lora: OpsMoeRunLoraParams,
 }
 
 #[repr(C)]
@@ -424,6 +483,10 @@ const OP_DSPARK_STEP: u32 = 29;
 const OP_TREE_ACCEPT_KV: u32 = 30;
 const OP_CONV_HIST_RESTORE_BATCH: u32 = 31;
 const OP_TREE_ACCEPT_KV_BATCH: u32 = 32;
+const OP_LORA_ADD: u32 = 33;
+const OP_MOE_LORA_A: u32 = 34;
+const OP_MOE_LORA_W2_ADD: u32 = 35;
+const OP_MOE_RUN_LORA: u32 = 36;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -1947,6 +2010,148 @@ impl OpsTape {
     }
 
     /// Execute the recorded tape inside ONE Metal command buffer (1 GPU wait total).
+    /// In-place dense BF16 LoRA update: `y += scale * ((x @ A^T) @ B^T)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_add(
+        &mut self,
+        x: OpsBuf,
+        a_bf16: OpsBuf,
+        b_bf16: OpsBuf,
+        tmp: OpsBuf,
+        y: OpsBuf,
+        count: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        scale: f32,
+    ) {
+        let mut c = Self::blank(OP_LORA_ADD);
+        c.b[0] = x;
+        c.b[1] = a_bf16;
+        c.b[2] = b_bf16;
+        c.b[3] = tmp;
+        c.b[4] = y;
+        c.p = OpsParamsUnion {
+            lora: OpsLoraParams {
+                count: count as u32,
+                in_dim: in_dim as u32,
+                out_dim: out_dim as u32,
+                rank: rank as u32,
+                scale,
+                pad0: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Stacked-MoE LoRA A projection (supports shared-A or per-expert A, f32 or f16 input).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_lora_a(
+        &mut self,
+        x_in: OpsBuf,
+        top_ids: OpsBuf,
+        a_bf16: OpsBuf,
+        h_out: OpsBuf,
+        count: usize,
+        top_k: usize,
+        in_dim: usize,
+        rank: usize,
+        shared_a: bool,
+        per_slot_in: bool,
+        in_f16: bool,
+    ) {
+        let mut c = Self::blank(OP_MOE_LORA_A);
+        c.b[0] = x_in;
+        c.b[1] = top_ids;
+        c.b[2] = a_bf16;
+        c.b[3] = h_out;
+        let flags = u32::from(shared_a)
+            | (u32::from(per_slot_in) << 1)
+            | (u32::from(in_f16) << 2);
+        c.p = OpsParamsUnion {
+            moe_lora_a: OpsMoeLoraAParams {
+                count: count as u32,
+                top_k: top_k as u32,
+                in_dim: in_dim as u32,
+                rank: rank as u32,
+                flags,
+                pad0: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Stacked-MoE down-projection (W2) LoRA weighted combine add into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_lora_w2_add(
+        &mut self,
+        top_wts: OpsBuf,
+        top_ids: OpsBuf,
+        h2: OpsBuf,
+        w2_b_bf16: OpsBuf,
+        out: OpsBuf,
+        count: usize,
+        top_k: usize,
+        hidden: usize,
+        rank: usize,
+        shared_b: bool,
+        scale: f32,
+    ) {
+        let mut c = Self::blank(OP_MOE_LORA_W2_ADD);
+        c.b[0] = top_wts;
+        c.b[1] = top_ids;
+        c.b[2] = h2;
+        c.b[3] = w2_b_bf16;
+        c.b[4] = out;
+        c.p = OpsParamsUnion {
+            moe_lora_w2: OpsMoeLoraW2Params {
+                count: count as u32,
+                top_k: top_k as u32,
+                hidden: hidden as u32,
+                rank: rank as u32,
+                shared_b: u32::from(shared_b),
+                pad0: 0,
+                scale,
+                pad1: 0,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Routed MoE gate+up+activation with optional fused W1/W3 LoRA deltas + down combine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_run_lora(
+        &mut self,
+        x: OpsBuf,
+        top_ids: OpsBuf,
+        top_wts: OpsBuf,
+        planes: OpsBuf,
+        mid: OpsBuf,
+        out: OpsBuf,
+        h1: Option<OpsBuf>,
+        w1_b: Option<OpsBuf>,
+        h3: Option<OpsBuf>,
+        w3_b: Option<OpsBuf>,
+        moe: OpsMoeParams,
+        lora: OpsMoeLoraW13Params,
+    ) {
+        let mut c = Self::blank(OP_MOE_RUN_LORA);
+        c.b[0] = x;
+        c.b[1] = top_ids;
+        c.b[2] = top_wts;
+        c.b[3] = planes;
+        c.b[4] = mid;
+        c.b[5] = out;
+        c.b[6] = h1.unwrap_or(OpsBuf::NULL);
+        c.b[7] = w1_b.unwrap_or(OpsBuf::NULL);
+        c.b[8] = h3.unwrap_or(OpsBuf::NULL);
+        c.b[9] = w3_b.unwrap_or(OpsBuf::NULL);
+        c.p = OpsParamsUnion {
+            moe_run_lora: OpsMoeRunLoraParams { moe, lora },
+        };
+        self.cmds.push(c);
+    }
+
     pub fn execute(&self, gpu: &Linear, slabs: &[*mut c_void]) -> Result<(), String> {
         if self.cmds.is_empty() {
             return Ok(());
