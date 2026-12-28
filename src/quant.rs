@@ -2140,6 +2140,63 @@ mod tests {
     }
 
     #[test]
+    fn format_names_round_trip_through_parse() {
+        for fmt in QuantFormat::ALL {
+            assert_eq!(QuantFormat::parse(fmt.name()), Ok(fmt), "{fmt:?}");
+        }
+        assert_eq!(QuantFormat::parse(" FP16 "), Ok(QuantFormat::Fp16));
+        assert_eq!(QuantFormat::parse("bfloat16"), Ok(QuantFormat::Bf16));
+        assert_eq!(QuantFormat::parse("q8"), Ok(QuantFormat::Int8Affine));
+        assert_eq!(QuantFormat::parse("int8-row"), Ok(QuantFormat::Int8Row));
+        assert_eq!(QuantFormat::parse("MX-FP4"), Ok(QuantFormat::MxFp4));
+        assert_eq!(QuantFormat::parse("fp8"), Ok(QuantFormat::NvFp8));
+        assert!(QuantFormat::parse("").is_err());
+    }
+
+    #[test]
+    fn format_metadata_tables_are_consistent() {
+        let cases = [
+            (QuantFormat::Fp16, 16.0, 16, 16, 0),
+            (QuantFormat::Bf16, 16.0, 16, 16, 0),
+            (QuantFormat::Int8Affine, 8.5, 8, 64, 64),
+            (QuantFormat::Int8Row, 8.0, 8, 16, 0),
+            (QuantFormat::MxInt8, 8.25, 8, 32, 32),
+            (QuantFormat::Int4Affine, 4.5, 4, 64, 64),
+            (QuantFormat::MxInt4, 4.25, 4, 32, 32),
+            (QuantFormat::MxFp8, 8.25, 8, 32, 32),
+            (QuantFormat::MxFp4, 4.25, 4, 32, 32),
+            (QuantFormat::NvFp8, 8.0, 8, 16, 0),
+            (QuantFormat::NvFp4, 4.5, 4, 32, 16),
+            (QuantFormat::Int4Row, 4.0, 4, 32, 0),
+        ];
+        assert_eq!(cases.len(), QuantFormat::ALL.len());
+        for (fmt, bpw, nominal, align, group) in cases {
+            assert_eq!(fmt.bits_per_weight(), bpw, "{fmt:?} bits_per_weight");
+            assert_eq!(fmt.nominal_bits(), nominal, "{fmt:?} nominal_bits");
+            assert_eq!(fmt.cols_alignment(), align, "{fmt:?} cols_alignment");
+            assert_eq!(fmt.group_size(), group, "{fmt:?} group_size");
+        }
+        for fmt in [QuantFormat::Int8Affine, QuantFormat::Int4Affine, QuantFormat::NvFp4] {
+            assert!(!fmt.has_native_nax(), "{fmt:?} should not claim native NAX");
+        }
+        assert!(QuantFormat::MxFp4.has_native_nax());
+    }
+
+    #[test]
+    fn act_quant_mode_parse_and_names() {
+        for mode in [ActQuantMode::Off, ActQuantMode::Auto, ActQuantMode::Int8, ActQuantMode::Fp8, ActQuantMode::MxFp4] {
+            assert_eq!(ActQuantMode::parse(mode.name()), Ok(mode), "{mode:?}");
+        }
+        assert_eq!(ActQuantMode::parse(" INT8 "), Ok(ActQuantMode::Int8));
+        assert_eq!(ActQuantMode::parse("w4a8"), Ok(ActQuantMode::Int8));
+        assert_eq!(ActQuantMode::parse("mxfp8"), Ok(ActQuantMode::Fp8));
+        assert_eq!(ActQuantMode::parse("a4"), Ok(ActQuantMode::MxFp4));
+        assert_eq!(ActQuantMode::parse("disabled"), Ok(ActQuantMode::Off));
+        assert!(ActQuantMode::parse("bogus").is_err());
+        assert!(ActQuantMode::parse("").is_err());
+    }
+
+    #[test]
     fn rejects_invalid_shapes_and_nonfinite_inputs() {
         let engine = QuantEngine::new().unwrap();
         assert!(QuantFormat::parse("bogus").is_err());
