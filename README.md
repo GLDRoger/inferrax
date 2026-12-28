@@ -22,42 +22,55 @@ Apple Silicon macOS only, inference-only. Benchmarked on Apple M5 Max (Metal 4.1
 
 ## Quick start
 
+Pre-packed `.rax` checkpoints with bundled speculative drafters (DFlash2 / DSpark / MTP) and SHA-256 verification are available on the **[Inferrax Hugging Face Hub](https://huggingface.co/Inferrax)** and auto-attach their drafters out of the box. You are **not** locked to the hub — `--model` and `--draft` accept **any** local MLX SafeTensors directory, local `.rax` archive, or any Hugging Face `org/repo` you want.
+
+| Hub Checkpoint | Bundled Speculation & Format | Disk Size |
+| --- | --- | ---: |
+| [`Inferrax/Qwen4-35B-A3B-rax`](https://huggingface.co/Inferrax/Qwen4-35B-A3B-rax) | 4-bit MoE + auto-attached **DFlash2** + float ViT | `30.7 GiB` |
+| [`Inferrax/Inkling-2-Mini-rax`](https://huggingface.co/Inferrax/Inkling-2-Mini-rax) | NVFP4 + MXFP8 looped MoE + **DFlash2** & **DSpark** (`mtp.safetensors`) | `17.6 GiB` |
+| [`Inferrax/Muse-Glimmer-1.5-30B-rax`](https://huggingface.co/Inferrax/Muse-Glimmer-1.5-30B-rax) | 4-bit dense + auto-attached **DFlash2** (`block_size=16`) | `21.4 GiB` |
+| [`Inferrax/Mistral-Large-5-95B-A7B-mxfp4-rax`](https://huggingface.co/Inferrax/Mistral-Large-5-95B-A7B-mxfp4-rax) | 95B-A7B MoE, pre-packed **MXFP4** shared + built-in **MTP** | `44.9 GiB` |
+| [`Inferrax/DeepSeek-V4.1-Flash-1.4bit-rax`](https://huggingface.co/Inferrax/DeepSeek-V4.1-Flash-1.4bit-rax) | 763B 1.4-bit JANGHT + folded **DSpark** + SSD FP8 **Engram** | `283.7 GiB` |
+
 ```bash
 cargo build --release --locked
 
-# Serve a local checkpoint or Hugging Face repo and attach an agent CLI
-./target/release/inferrax --model org/model --harness opencode --cc 1 --max-model-len 131k
-./target/release/inferrax launch claude   --model org/qwen4 --max-model-len 131k --kv-cache int8
-./target/release/inferrax launch codex    --model org/qwen4 --max-model-len 131k --kv-cache int8
-./target/release/inferrax launch hermes   --model org/inkling2-mini --max-model-len 131k
-./target/release/inferrax launch xerxes   --model org/qwen4 --cc 4 --max-model-len 131k --quant mxfp4
+# Serve a .rax hub repo (or any local path / HF org/repo) and attach an agent CLI
+./target/release/inferrax --model Inferrax/Qwen4-35B-A3B-rax --harness opencode --cc 1 --max-model-len 131k
+./target/release/inferrax launch claude   --model Inferrax/Qwen4-35B-A3B-rax --max-model-len 131k --kv-cache int8
+./target/release/inferrax launch codex    --model Inferrax/Qwen4-35B-A3B-rax --max-model-len 131k --kv-cache int8
+./target/release/inferrax launch hermes   --model Inferrax/Inkling-2-Mini-rax --expert-cap 16g --max-model-len 131k
+./target/release/inferrax launch xerxes   --model Inferrax/Qwen4-35B-A3B-rax --cc 4 --max-model-len 131k --kv-cache int8
 
-# Run 763B DeepSeek-V4.1 (1.4-bit) on a 64 GiB Mac with zero-RAM SSD prefix cache
-./target/release/inferrax serve --model /path/to/DeepSeek-V4.1-Flash-1.4bit \
-  --cc 1 --max-model-len 131k --prefix-cache-entries 0 --prefix-cache-disk-size 32g --port 8080
+# Run 763B DeepSeek-V4.1 (1.4-bit, folded DSpark + SSD Engram) on a 64 GiB Mac
+./target/release/inferrax serve --model Inferrax/DeepSeek-V4.1-Flash-1.4bit-rax \
+  --cc 1 --kv-cache int8 --max-model-len 131k --prefix-cache-entries 0 --prefix-cache-disk-size 32g --port 8080
 
-# Run 95B-A7B Mistral 5 (46.6 GiB on disk) in ~23 GiB RAM on 32-36 GiB Macs
-./target/release/inferrax serve --model /path/to/Mistral-Large-5-95B-A7B \
-  --quant mxfp4 --expert-cap 19g --max-model-len 131k --cc 4 --port 8085
+# Run 95B-A7B Mistral 5 (pre-packed MXFP4 + built-in MTP) in ~23 GiB RAM on 32-36 GiB Macs
+./target/release/inferrax serve --model Inferrax/Mistral-Large-5-95B-A7B-mxfp4-rax \
+  --expert-cap 19g --kv-cache int8 --max-model-len 131k --cc 4 --port 8085
 
-# Serve Qwen4-35B-A3B with DFlash2 speculative decoding
-./target/release/inferrax serve --model /path/to/Qwen4-35B-A3B \
-  --draft /path/to/Qwen4-35B-A3B-Dflash2 --draft-format mxfp4 --kv-cache int8 --cc 4 --port 8080
+# Serve Qwen4-35B-A3B (auto-attaches bundled DFlash2; or pass any custom --model / --draft)
+./target/release/inferrax serve --model Inferrax/Qwen4-35B-A3B-rax \
+  --draft-format mxfp4 --kv-cache int8 --cc 4 --max-model-len 131k --port 8080
 
-# Serve Muse Glimmer 1.5 30B with DFlash2 (17.3 GiB @ 131K with --kv-cache int8)
-./target/release/inferrax serve --model /path/to/Muse-Glimmer-1.5-30B \
-  --draft /path/to/Muse-Glimmer-1.5-30B-assistant --kv-cache int8 --max-model-len 131k --port 8080
+# Serve Muse Glimmer 1.5 30B (auto-attaches bundled DFlash2; 17.3 GiB @ 131K with --kv-cache int8)
+./target/release/inferrax serve --model Inferrax/Muse-Glimmer-1.5-30B-rax \
+  --kv-cache int8 --max-model-len 131k --port 8080
 
-# Serve Inkling-2-Mini with DFlash2 tree speculation or native DSpark/MTP
-./target/release/inferrax serve --model /path/to/Inkling-2-Mini \
-  --draft /path/to/Inkling-2-Mini-DFlash2 --draft-format mxfp8 --expert-cap 16g --port 8080
+# Serve Inkling-2-Mini (auto-attaches DFlash2; or select bundled DSpark via :mtp.safetensors)
+./target/release/inferrax serve --model Inferrax/Inkling-2-Mini-rax \
+  --draft-format mxfp8 --expert-cap 16g --max-model-len 131k --port 8080
+
+# Or point directly at any local SafeTensors checkpoint or third-party Hugging Face repo
+./target/release/inferrax serve --model /path/to/any-mlx-model --draft /path/to/optional-draft --port 8080
 
 # Interactive terminal chat or persistent SSD cache inspection
-./target/release/inferrax chat  --model /path/to/model --thinking high
+./target/release/inferrax chat  --model Inferrax/Qwen4-35B-A3B-rax --thinking high
 ./target/release/inferrax cache status
 ./target/release/inferrax cache clear
 
-# Pack a checkpoint into pre-quantized .rax format and push to HF Hub
+# Pack any checkpoint into pre-quantized .rax format and push to HF Hub
 ./target/release/inferrax pack    /path/to/model --out ./model-mxfp4.rax --quant mxfp4
 ./target/release/inferrax inspect ./model-mxfp4.rax --verify
 ./target/release/inferrax push    ./model-mxfp4.rax your-org/model-rax --private
@@ -235,8 +248,8 @@ On `Qwen3.5-9B-BF16`, on-load `--quant nvfp4` reaches **`71.1 tok/s`** in **`5.9
 
 ```bash
 cargo test --release --locked -p surgecore                  # Scheduler core (52 tests)
-cargo test --release --locked --workspace                   # Metal 4.1 suite (405 tests)
-EMLX_METAL_VERSION=3 cargo test --release --locked --workspace  # Metal 3.2 suite (405 tests)
+cargo test --release --locked --workspace                   # Metal 4.1 suite (410 tests)
+EMLX_METAL_VERSION=3 cargo test --release --locked --workspace  # Metal 3.2 suite (410 tests)
 ```
 
 ## License
