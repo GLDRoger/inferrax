@@ -241,6 +241,9 @@ impl GpuQwen35 {
         let Ok(nq) = dim(cfg, "num_attention_heads") else { return Ok(None) };
         let Ok(nk) = dim(cfg, "num_key_value_heads") else { return Ok(None) };
         let head_dim = if cfg["head_dim"].is_null() {
+            if !hidden.is_multiple_of(nq) {
+                return Ok(None);
+            }
             hidden / nq
         } else {
             let Ok(v) = dim(cfg, "head_dim") else { return Ok(None) };
@@ -254,12 +257,15 @@ impl GpuQwen35 {
         let attn_width = nq * head_dim;
         let dim_align = if c.prism().is_some() { 1024 } else { 64 };
         if attn_width != linear_nv * linear_dv
+            || !nq.is_multiple_of(nk)
+            || !linear_nv.is_multiple_of(linear_nk)
             || !hidden.is_multiple_of(dim_align)
             || !inter.is_multiple_of(dim_align)
             || !attn_width.is_multiple_of(dim_align)
             || conv_kernel != 4
             || linear_dk != 128
             || linear_dv != 128
+            || head_dim == 0
             || head_dim > 256
             || nq > 64
             || linear_nv > 64
@@ -283,7 +289,15 @@ impl GpuQwen35 {
                 .unwrap_or(default)
         };
         let rope_theta = rope_param("rope_theta", 100_000.0) as f32;
-        let rotary = (rope_param("partial_rotary_factor", 0.25) * head_dim as f64) as usize;
+        let prf = rope_param("partial_rotary_factor", 0.25);
+        let rotary = (prf * head_dim as f64) as usize;
+        if !rope_theta.is_finite() || rope_theta <= 0.0
+            || !(0.0..=1.0).contains(&prf)
+            || rotary > head_dim
+            || !rotary.is_multiple_of(2)
+        {
+            return Ok(None);
+        }
 
         let embed_base = format!("{model}.embed_tokens");
         let Some(embed_id) = c.entry_id(&format!("{embed_base}.weight")) else { return Ok(None) };
@@ -480,7 +494,7 @@ impl GpuQwen35 {
                 }
             }
             let slab_mrope = mm.and_then(|m| {
-                m.chunk_needs_mrope(slab_start, take)
+                m.chunk_needs_mrope(slab_start, take, self.rope_delta)
                     .then(|| (m.chunk_mrope_flat(slab_start, take), m.axis_bits))
             });
 
@@ -694,7 +708,10 @@ impl Qwen35 {
         for (i, &tok) in tokens.iter().enumerate() {
             let pos = start_pos + i;
             let x_override = mm.and_then(|m| m.embed_at(pos));
-            hidden = self.forward_with_embed(c, tok, pos, x_override)
+            let mrope = mm.and_then(|m| {
+                (!m.is_empty()).then(|| (m.mrope_at(pos), m.axis_bits))
+            });
+            hidden = self.forward_with_embed(c, tok, pos, x_override, mrope)
                 .map_err(|e| format!("position {pos}: {e}"))?;
         }
         if let Some(m) = mm {
@@ -706,20 +723,281 @@ impl Qwen35 {
         Ok((hidden, None))
     }
 
-    fn forward_with_embed(&mut self, c: &Checkpoint, token: u32, pos: usize, x_override: Option<&[f32]>) -> Result<Vec<f32>, String> {
+    fn forward_with_embed(
+        &mut self,
+        c: &Checkpoint,
+        token: u32,
+        pos: usize,
+        x_override: Option<&[f32]>,
+        mrope: Option<([u32; 3], [u64; 2])>,
+    ) -> Result<Vec<f32>, String> {
         let mut x = match x_override {
             Some(v) => v.to_vec(),
             None => c.row(&format!("{}.embed_tokens", self.model), token as usize)?,
         };
         width("embedding", &x, self.width)?;
+        let rope_delta = self.rope_delta;
         for layer in &mut self.layers {
             let h = norm(c, &format!("{}.input_layernorm", layer.base), &x, self.eps, self.offset)?;
-            let attn = layer.attend(c, &h, pos, self.offset)?;
+            let attn = layer.attend_with_rope(c, &h, pos, self.offset, rope_delta, mrope)?;
             for (v, a) in x.iter_mut().zip(attn) { *v += a; }
             let h = norm(c, &format!("{}.post_attention_layernorm", layer.base), &x, self.eps, self.offset)?;
             let ff = layer.mlp.forward(c, &h)?;
             for (v, f) in x.iter_mut().zip(ff) { *v += f; }
         }
         norm(c, &format!("{}.norm", self.model), &x, self.eps, self.offset)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (`IRXKV001`) state export / import.
+// ---------------------------------------------------------------------------
+
+const Q35_META_GPU: u8 = 1;
+const Q35_META_CPU: u8 = 2;
+/// CPU-engine states are stored inline in metadata; larger ones are not persisted.
+const Q35_CPU_META_LIMIT: usize = 48 << 20;
+
+fn put_cpu_snap(w: &mut crate::kv_store::MetaWriter, s: &CpuAttentionSnap) {
+    match s {
+        CpuAttentionSnap::Linear { history, memory } => {
+            w.u8(0).f32s(history).f32s(memory);
+        }
+        CpuAttentionSnap::Full { keys, values, qsa_raw_k, qsa_raw_mrope, qsa_block_k } => {
+            w.u8(1).f32s(keys).f32s(values).f32s(qsa_raw_k);
+            w.usize(qsa_raw_mrope.len());
+            for m in qsa_raw_mrope {
+                match m {
+                    None => { w.u8(0); }
+                    Some((p, axis)) => {
+                        w.u8(1).u32(p[0]).u32(p[1]).u32(p[2]).u64(axis[0]).u64(axis[1]);
+                    }
+                }
+            }
+            w.f32s(qsa_block_k);
+        }
+    }
+}
+
+fn get_cpu_snap(r: &mut crate::kv_store::MetaReader<'_>) -> Option<CpuAttentionSnap> {
+    match r.u8()? {
+        0 => Some(CpuAttentionSnap::Linear { history: r.f32s()?, memory: r.f32s()? }),
+        1 => {
+            let keys = r.f32s()?;
+            let values = r.f32s()?;
+            let qsa_raw_k = r.f32s()?;
+            let n = r.usize()?;
+            if n > r.remaining() {
+                return None;
+            }
+            let mut qsa_raw_mrope = Vec::with_capacity(n);
+            for _ in 0..n {
+                qsa_raw_mrope.push(match r.u8()? {
+                    0 => None,
+                    1 => Some(([r.u32()?, r.u32()?, r.u32()?], [r.u64()?, r.u64()?])),
+                    _ => return None,
+                });
+            }
+            let qsa_block_k = r.f32s()?;
+            Some(CpuAttentionSnap::Full { keys, values, qsa_raw_k, qsa_raw_mrope, qsa_block_k })
+        }
+        _ => None,
+    }
+}
+
+impl GpuQwen35 {
+    /// Exact byte size of a Gated-DeltaNet layer state buffer (matching
+    /// `attention_memory_batched` / `attention_memory_mtl4` in `native/attention.inc`).
+    fn linear_state_bytes(&self) -> Option<usize> {
+        let width = self.linear_nk.checked_mul(self.linear_dk)?;
+        let values = self.linear_nv.checked_mul(self.linear_dv)?;
+        let qk_extra = if self.conv_kernel > 1 {
+            self.conv_kernel.checked_sub(1)?.checked_mul(width.checked_mul(2)?)?
+        } else {
+            0
+        };
+        let conv_hist = self
+            .conv_kernel
+            .checked_sub(1)?
+            .checked_mul(width.checked_mul(2)?.checked_add(values)?)?;
+        values
+            .checked_mul(self.linear_dk)?
+            .checked_add(conv_hist)?
+            .checked_add(qk_extra)?
+            .checked_mul(4)
+    }
+
+    /// Bytes per token row in a full-attention GQA KV buffer.
+    fn gqa_token_bytes(&self, c: &Checkpoint) -> Option<usize> {
+        let elem = if c.kv_fp16() { 2 } else { 4 };
+        2usize.checked_mul(self.nk)?.checked_mul(self.head_dim)?.checked_mul(elem)
+    }
+}
+
+impl Qwen35 {
+    /// Export the complete state at `pos`: every layer's private state buffer
+    /// (Gated-DeltaNet recurrent+conv state, and GQA KV trimmed to the first
+    /// `pos` interleaved token rows) plus `qk_slot`s and `rope_delta`. The CPU
+    /// engine stores its exact layer states inline in the metadata.
+    pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
+        if pos == 0 {
+            return None;
+        }
+        let mut w = crate::kv_store::MetaWriter::default();
+        let Some(gpu) = self.gpu.as_ref() else {
+            let snaps: Option<Vec<_>> = self.layers.iter().map(Layer::snapshot_cpu_state).collect();
+            let snaps = snaps?;
+            if !self.layers.iter().zip(&snaps).all(|(l, s)| l.validate_cpu_state(c, s, pos)) {
+                return None;
+            }
+            w.u8(Q35_META_CPU).i32(self.rope_delta).usize(snaps.len());
+            for s in &snaps {
+                put_cpu_snap(&mut w, s);
+                if w.0.len() > Q35_CPU_META_LIMIT {
+                    return None;
+                }
+            }
+            return Some((w.0, crate::linear::SharedBuffers::empty()));
+        };
+        let linear_bytes = gpu.linear_state_bytes()?;
+        let token_bytes = gpu.gqa_token_bytes(c)?;
+        let gqa_copy = pos.checked_mul(token_bytes)?;
+        let max_gqa_total = gqa_copy.checked_mul(2)?.max(token_bytes.checked_mul(16)?);
+        let max_qk_slot = u32::from(gpu.conv_kernel > 1);
+        w.u8(Q35_META_GPU).i32(gpu.rope_delta).usize(gpu.layers.len());
+        let mut ptrs = Vec::with_capacity(gpu.layers.len());
+        let mut lens = Vec::with_capacity(gpu.layers.len());
+        for l in &gpu.layers {
+            let total = crate::linear::Linear::buffer_len(l.state_buf);
+            if total == 0 {
+                return None;
+            }
+            let (export_total, copy) = if l.is_linear {
+                if total != linear_bytes || l.qk_slot > max_qk_slot {
+                    return None;
+                }
+                (linear_bytes, linear_bytes)
+            } else {
+                if l.qk_slot != 0 || total < gqa_copy || !total.is_multiple_of(token_bytes) {
+                    return None;
+                }
+                (total.min(max_gqa_total), gqa_copy)
+            };
+            w.bool(l.is_linear).u32(l.qk_slot).usize(export_total).usize(copy);
+            ptrs.push(l.state_buf);
+            lens.push(copy);
+        }
+        if ptrs.is_empty() {
+            return None;
+        }
+        let bufs = c.gpu().ok()?.snapshot_shared(&ptrs, &lens)?;
+        Some((w.0, bufs))
+    }
+
+    /// Rebuild a fresh decoder from [`export_state`](Self::export_state) output.
+    pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
+        if pos == 0 {
+            return false;
+        }
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        let Some(tag) = r.u8() else { return false };
+        let Some(rope_delta) = r.i32() else { return false };
+        if rope_delta > 0 || (pos as i64).checked_add(i64::from(rope_delta)).is_none_or(|p| p < 0) {
+            return false;
+        }
+        let Some(n) = r.usize() else { return false };
+        match (&mut self.gpu, tag) {
+            (None, Q35_META_CPU) => {
+                if n != self.layers.len() || bufs.len() != 0 {
+                    return false;
+                }
+                let mut snaps = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let Some(s) = get_cpu_snap(&mut r) else { return false };
+                    snaps.push(s);
+                }
+                if !r.is_empty() {
+                    return false;
+                }
+                if !self.layers.iter().zip(&snaps).all(|(l, s)| l.validate_cpu_state(c, s, pos)) {
+                    return false;
+                }
+                self.rope_delta = rope_delta;
+                self.layers.iter_mut().zip(&snaps).all(|(l, s)| l.restore_cpu_state(s))
+            }
+            (Some(gpu), Q35_META_GPU) => {
+                if n != gpu.layers.len() || gpu.layers.iter().any(|l| !l.state_buf.is_null() || l.qk_slot != 0) {
+                    return false;
+                }
+                let Some(linear_bytes) = gpu.linear_state_bytes() else { return false };
+                let Some(token_bytes) = gpu.gqa_token_bytes(c) else { return false };
+                let Some(gqa_copy) = pos.checked_mul(token_bytes) else { return false };
+                let Some(max_gqa_total) = gqa_copy
+                    .checked_mul(2)
+                    .and_then(|v| token_bytes.checked_mul(16).map(|m| v.max(m)))
+                else {
+                    return false;
+                };
+                let max_qk_slot = u32::from(gpu.conv_kernel > 1);
+                let mut plan = Vec::with_capacity(n);
+                for l in &gpu.layers {
+                    let (Some(is_linear), Some(qk), Some(total), Some(copy)) = (r.bool(), r.u32(), r.usize(), r.usize()) else {
+                        return false;
+                    };
+                    if is_linear != l.is_linear {
+                        return false;
+                    }
+                    if is_linear {
+                        if qk > max_qk_slot || total != linear_bytes || copy != linear_bytes {
+                            return false;
+                        }
+                    } else if qk != 0
+                        || copy != gqa_copy
+                        || total < gqa_copy
+                        || total > max_gqa_total
+                        || !total.is_multiple_of(token_bytes)
+                    {
+                        return false;
+                    }
+                    plan.push((qk, total, copy));
+                }
+                if !r.is_empty() || plan.len() != bufs.len() {
+                    return false;
+                }
+                for (i, &(_, _, copy)) in plan.iter().enumerate() {
+                    if bufs.buf_len(i) != Some(copy) {
+                        return false;
+                    }
+                }
+                let Ok(lin) = c.gpu() else { return false };
+                let mut dsts = Vec::with_capacity(n);
+                for &(_, total, _) in &plan {
+                    let b = lin.alloc_private(total);
+                    if b.is_null() {
+                        for p in dsts {
+                            // SAFETY: `p` was allocated from `lin`'s pool (retained in `gpu.pool`).
+                            unsafe { emlx_pool_recycle(gpu.pool, p) };
+                        }
+                        return false;
+                    }
+                    dsts.push(b);
+                }
+                if !lin.restore_shared(bufs, &dsts) {
+                    for p in dsts {
+                        // SAFETY: `p` was allocated from `lin`'s pool (retained in `gpu.pool`).
+                        unsafe { emlx_pool_recycle(gpu.pool, p) };
+                    }
+                    return false;
+                }
+                for ((l, &(qk, _, _)), b) in gpu.layers.iter_mut().zip(&plan).zip(dsts) {
+                    l.state_buf = b;
+                    l.qk_slot = qk;
+                }
+                gpu.rope_delta = rope_delta;
+                self.rope_delta = rope_delta;
+                true
+            }
+            _ => false,
+        }
     }
 }

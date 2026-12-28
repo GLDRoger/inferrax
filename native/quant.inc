@@ -1071,7 +1071,12 @@ bool emlx_quant_swiglu(void *linear_handle, uint32_t fmt, uint32_t rows, uint32_
         }
         if (io_f16) {
             _Float16 *dst = (_Float16 *)x_buf.contents;
-            for (size_t i = 0; i < x_elems; ++i) dst[i] = (_Float16)x_f32[i];
+            for (size_t i = 0; i < x_elems; ++i) {
+                float v = x_f32[i];
+                if (v > 65504.0f) v = 65504.0f;
+                else if (v < -65504.0f) v = -65504.0f;
+                dst[i] = (_Float16)v;
+            }
         } else {
             memcpy(x_buf.contents, x_f32, x_elems * sizeof(float));
         }

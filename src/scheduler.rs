@@ -10,7 +10,7 @@
 
 mod lookahead;
 
-use crate::{Checkpoint, DFlash2, Decoder, dflash2, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
+use crate::{Checkpoint, DFlash2, Decoder, dflash2, kv_store::{KvStore, KvStoreConfig, KvStoreStats}, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use surgecore::{
@@ -44,8 +44,12 @@ struct Sequence<'a> {
     fed_tokens: Vec<u32>,
     image_keys: Vec<ImageSpanKey>,
     multimodal: Option<Arc<PromptMultimodal>>,
-    snapshots: Vec<crate::decoder::PromptSnapshot>,
+    snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
     pending_checkpoints: Vec<usize>,
+    /// Semantic template checkpoints (e.g. end of system+tools) eligible for SSD persistence.
+    disk_checkpoints: Vec<usize>,
+    /// Last prompt position queued to the SSD prefix cache.
+    disk_last: usize,
     resume_drafting: usize,
     mtp_acc_ewma: f32,
 }
@@ -64,7 +68,7 @@ struct PrefixEntry<'a> {
     image_keys: Vec<ImageSpanKey>,
     decoder: Decoder<'a>,
     dflash: Option<dflash2::Session>,
-    snapshots: Vec<crate::decoder::PromptSnapshot>,
+    snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
 }
 
 fn multimodal_lcp(
@@ -114,6 +118,8 @@ pub struct CacheLookup {
     pub miss_lcp: usize,
     /// On a miss with non-empty cache, the length of the cached entry achieving `miss_lcp`.
     pub miss_cached_len: usize,
+    /// Of `cached_tokens`, how many were lazily restored from the persistent SSD prefix cache.
+    pub disk_tokens: usize,
 }
 
 /// Statistics for optional warm-decoder prefix reuse across requests.
@@ -124,7 +130,16 @@ pub struct PrefixCacheStats {
     pub hits: usize,
     pub misses: usize,
     pub cached_tokens_read: usize,
+    /// Persistent SSD tier (`None` when the disk cache is disabled).
+    pub disk: Option<KvStoreStats>,
 }
+
+/// Defaults for persisting prompt states to the SSD prefix cache.
+pub const DEFAULT_DISK_MIN_TOKENS: usize = 64;
+/// Long prompts are also checkpointed to SSD every this many prefill tokens.
+pub const DEFAULT_DISK_INTERVAL: usize = 4096;
+/// An SSD prefix must beat the best RAM prefix by this many tokens to be preferred.
+pub const DEFAULT_DISK_MIN_GAIN: usize = 256;
 
 /// Work done by optional target-verified generation, summed across requests.
 #[derive(Debug, Default, Clone, Copy)]
@@ -153,12 +168,14 @@ pub struct Scheduler<'a> {
     sequences: HashMap<Handle, Sequence<'a>>,
     ids: HashMap<String, Handle>,
     deferred: VecDeque<DeferredSubmit>,
+    deferred_results: Vec<(String, Result<CacheLookup, String>)>,
     pending: Vec<Event>,
     stop_ids: Vec<i32>,
     vocab: u32,
     max_sequences: usize,
     max_model_len_override: Option<usize>,
     context_limit: usize,
+    supports_clone_live: bool,
     digits: Option<[i32; 10]>,
     dflash: Option<&'a DFlash2>,
     builtin_mtp: bool,
@@ -168,6 +185,11 @@ pub struct Scheduler<'a> {
     prefix_hits: usize,
     prefix_misses: usize,
     prefix_tokens_read: usize,
+    kv_store: Option<Arc<KvStore>>,
+    disk_min_tokens: usize,
+    disk_interval: usize,
+    disk_min_gain: usize,
+    disk_last_export: u64,
     // All decoders use this checkpoint, hence the same vocabulary head.
     head: String,
     // A core/integration failure may leave a scheduled plan partially applied.
@@ -237,17 +259,28 @@ impl<'a> Scheduler<'a> {
         // when the core admits a request, never for the whole waiting queue.
         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
         if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
-            return Err("lookahead requires resident Qwen4, Mistral5, or Inkling2 attention and at most fifteen drafts".into());
+            return Err("lookahead requires resident Qwen4, Mistral5, Inkling2, or MuseGlimmer attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
+        let model_type = checkpoint
+            .text()
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let supports_clone_live = matches!(
+            model_type,
+            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" | "muse_glimmer" | "muse_glimmer_text"
+        ) || (model_type == "qwen4_moe_text" && decoder.can_verify());
         let vocab = decoder.vocab_size() as u32;
         let head = decoder.head().to_owned();
-        let context_limit = decoder.context_limit();
-        let limit = context_limit as u64;
+        let limit = (decoder.context_limit() as u64).min((i32::MAX - 1) as u64);
+        let context_limit = limit as usize;
         drop(decoder);
         // Upstream plans store token positions in i32. A larger declared model
-        // context remains usable up to that representable limit.
-        let model_len = limit.min((i32::MAX - 1) as u64) as i64 + 1;
+        // context remains usable up to that representable limit. `model_len` is
+        // `context_limit + 1` because the final processed position may emit one
+        // additional token without feeding it back into the model.
+        let model_len = limit as i64 + 1;
         let core = EngineCore::new(&EngineConfig {
             max_rows: max_sequences,
             max_model_len: model_len,
@@ -277,12 +310,40 @@ impl<'a> Scheduler<'a> {
         Ok(Self {
             checkpoint, core, sequences: HashMap::new(), ids: HashMap::new(),
             deferred: VecDeque::new(),
+            deferred_results: Vec::new(),
             pending: Vec::new(), stop_ids, vocab, max_sequences,
-            max_model_len_override: max_model_len, context_limit, digits: None, dflash, builtin_mtp, head,
+            max_model_len_override: max_model_len, context_limit, supports_clone_live,
+            digits: None, dflash, builtin_mtp, head,
             failure: None, draft_stats: DraftStats::default(),
             prefix_cache_cap, prefix_cache: VecDeque::new(),
             prefix_hits: 0, prefix_misses: 0, prefix_tokens_read: 0,
+            kv_store: None, disk_min_tokens: DEFAULT_DISK_MIN_TOKENS, disk_interval: DEFAULT_DISK_INTERVAL,
+            disk_min_gain: DEFAULT_DISK_MIN_GAIN, disk_last_export: 0,
         })
+    }
+
+    /// Register additional EOS/stop token IDs (e.g. template control tokens such as
+    /// `<|im_start|>`, `<|im_end|>`, or `<|content_model_end_sampling|>`) so generation
+    /// and speculative drafting halt immediately on them.
+    pub fn add_stop_ids(&mut self, ids: &[u32]) {
+        for &token in ids {
+            if token < self.vocab {
+                let id = token as i32;
+                if !self.stop_ids.contains(&id) {
+                    self.stop_ids.push(id);
+                }
+            }
+        }
+    }
+
+    /// Whether `id` is currently waiting in the cold-burst coalescing queue.
+    pub fn is_deferred(&self, id: &str) -> bool {
+        self.deferred.iter().any(|d| d.id == id)
+    }
+
+    /// Drain admission outcomes for previously deferred coalesced requests.
+    pub fn take_deferred_results(&mut self) -> Vec<(String, Result<CacheLookup, String>)> {
+        std::mem::take(&mut self.deferred_results)
     }
 
     pub fn draft_stats(&self) -> DraftStats { self.draft_stats }
@@ -299,13 +360,60 @@ impl<'a> Scheduler<'a> {
     pub fn set_prefix_cache_capacity(&mut self, max_entries: usize) {
         self.prefix_cache_cap = max_entries;
         while self.prefix_cache.len() > self.prefix_cache_cap {
-            self.prefix_cache.pop_front();
+            self.evict_ram_front();
         }
     }
 
-    /// Drop all cached warm prefix decoders immediately.
+    /// Drop all cached warm prefix decoders immediately (the SSD tier is kept).
     pub fn clear_prefix_cache(&mut self) {
         self.prefix_cache.clear();
+    }
+
+    /// Delete every persisted SSD prefix state of this model. Returns `(files, bytes)`.
+    pub fn clear_disk_cache(&mut self) -> (usize, u64) {
+        self.disk_last_export = 0;
+        self.kv_store.as_ref().map_or((0, 0), |s| s.clear())
+    }
+
+    /// Runtime flags that change exported decoder state (part of the SSD fingerprint).
+    pub fn disk_fingerprint_flags(&self) -> String {
+        format!("mtp={}", self.builtin_mtp)
+    }
+
+    /// Open (or create) the persistent SSD prefix cache for this checkpoint and
+    /// runtime configuration and attach it. Returns the shared store handle.
+    pub fn open_disk_cache(&mut self, mut cfg: KvStoreConfig) -> Result<Arc<KvStore>, String> {
+        let fp = self.checkpoint.kv_fingerprint(self.context_limit, &self.disk_fingerprint_flags());
+        if cfg.label.is_empty() {
+            let mt = self.checkpoint.text()["model_type"].as_str().unwrap_or("model").to_owned();
+            cfg.label = format!("{mt} kv={:?} ctx={}", self.checkpoint.kv_cache(), self.context_limit);
+        }
+        let store = Arc::new(KvStore::open(cfg, fp)?);
+        self.kv_store = Some(Arc::clone(&store));
+        Ok(store)
+    }
+
+    /// Attach (or detach) an already-open persistent SSD prefix cache.
+    pub fn set_kv_store(&mut self, store: Option<Arc<KvStore>>) {
+        self.kv_store = store;
+    }
+
+    pub fn kv_store(&self) -> Option<&Arc<KvStore>> { self.kv_store.as_ref() }
+
+    /// Minimum prompt positions before a state is persisted to SSD (default 64).
+    pub fn set_disk_min_tokens(&mut self, n: usize) { self.disk_min_tokens = n.max(1); }
+
+    /// Long-prompt SSD checkpoint interval in prefill tokens (default 4096).
+    pub fn set_disk_interval(&mut self, n: usize) { self.disk_interval = n.max(1); }
+
+    /// Tokens an SSD prefix must beat the best RAM prefix by to be preferred (default 256).
+    pub fn set_disk_min_gain(&mut self, n: usize) { self.disk_min_gain = n; }
+
+    /// Block until every queued SSD snapshot has been written.
+    pub fn flush_disk_cache(&self) {
+        if let Some(s) = &self.kv_store {
+            s.flush();
+        }
     }
 
     pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
@@ -315,6 +423,88 @@ impl<'a> Scheduler<'a> {
             hits: self.prefix_hits,
             misses: self.prefix_misses,
             cached_tokens_read: self.prefix_tokens_read,
+            disk: self.kv_store.as_ref().map(|s| s.stats()),
+        }
+    }
+
+    /// Persist `decoder`'s complete state for `tokens` to the SSD tier (async,
+    /// never blocks on I/O). Returns `true` if the snapshot was queued.
+    fn persist_to_disk(&mut self, decoder: &mut Decoder<'a>, tokens: &[u32], image_keys: &[ImageSpanKey], ephemeral: bool) -> bool {
+        let Some(store) = self.kv_store.clone() else { return false };
+        if tokens.len() < self.disk_min_tokens || decoder.position() != Some(tokens.len()) {
+            return false;
+        }
+        let keys: Vec<ImageSpanKey> = image_keys.iter().copied().filter(|k| k.start + k.n_tokens <= tokens.len()).collect();
+        if image_keys.iter().any(|k| k.start < tokens.len() && k.start + k.n_tokens > tokens.len()) {
+            return false; // never persist a state that splits an image span
+        }
+        if store.contains(tokens, &keys) {
+            return true;
+        }
+        // Skip the GPU copy entirely when the writer backlog could not take it.
+        if !store.has_room(self.disk_last_export) {
+            store.submit_skipped();
+            return false;
+        }
+        let Some(exp) = decoder.export_state() else { return false };
+        debug_assert_eq!(exp.pos, tokens.len());
+        let export_bytes = exp.bufs.total_bytes() + exp.meta.len() as u64;
+        let accepted = store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral);
+        if accepted {
+            self.disk_last_export = export_bytes;
+        }
+        accepted
+    }
+
+    /// Mid-chunk checkpoint positions worth persisting to SSD: semantic template
+    /// boundaries, plus periodic progress points on very long prompts.
+    fn disk_points(&self, seq: &Sequence<'a>, cps: &[usize]) -> Vec<usize> {
+        if self.kv_store.is_none() {
+            return Vec::new();
+        }
+        let mut last = seq.disk_last;
+        let mut out = Vec::new();
+        for &cp in cps {
+            if cp < self.disk_min_tokens || cp >= seq.prompt_len {
+                continue;
+            }
+            let periodic = seq.prompt_len >= 2 * self.disk_interval
+                && cp - last.min(cp) >= self.disk_interval
+                && seq.prompt_len - cp >= 1024;
+            if seq.disk_checkpoints.contains(&cp) || periodic {
+                out.push(cp);
+                last = cp;
+            }
+        }
+        out
+    }
+
+    /// Queue an already-captured export (non-blocking).
+    fn submit_export(&mut self, tokens: &[u32], image_keys: &[ImageSpanKey], exp: crate::decoder::StateExport, ephemeral: bool) -> bool {
+        let Some(store) = self.kv_store.clone() else { return false };
+        let keys: Vec<ImageSpanKey> = image_keys.iter().copied().filter(|k| k.start + k.n_tokens <= tokens.len()).collect();
+        if exp.pos != tokens.len() || image_keys.iter().any(|k| k.start < tokens.len() && k.start + k.n_tokens > tokens.len()) {
+            return false;
+        }
+        if store.contains(tokens, &keys) {
+            return true;
+        }
+        let export_bytes = exp.bufs.total_bytes() + exp.meta.len() as u64;
+        let accepted = store.submit(tokens.to_vec(), keys, exp.kind, exp.meta, Box::new(exp.bufs), ephemeral);
+        if accepted {
+            self.disk_last_export = export_bytes;
+        }
+        accepted
+    }
+
+    /// Remove the least-recently-used RAM entry, spilling its state to SSD first.
+    fn evict_ram_front(&mut self) {
+        if let Some(mut e) = self.prefix_cache.pop_front() {
+            if self.kv_store.is_some() && e.decoder.position() == Some(e.tokens.len()) {
+                let tokens = std::mem::take(&mut e.tokens);
+                let keys = std::mem::take(&mut e.image_keys);
+                self.persist_to_disk(&mut e.decoder, &tokens, &keys, true);
+            }
         }
     }
 
@@ -371,6 +561,19 @@ impl<'a> Scheduler<'a> {
         {
             return Err(format!("duplicate request id: {id}"));
         }
+        if tokens.is_empty() {
+            return Err("a prompt must hold at least one token".into());
+        }
+        if tokens.len() > self.context_limit {
+            return Err(format!(
+                "prompt of {} tokens exceeds max_model_len={}",
+                tokens.len(),
+                self.context_limit
+            ));
+        }
+        if max_new == 0 {
+            return Err("max_tokens must be positive".into());
+        }
         if let Some(token) = tokens.iter().find(|&&token| token >= self.vocab) {
             return Err(format!("token {token} outside vocabulary of size {}", self.vocab));
         }
@@ -383,9 +586,8 @@ impl<'a> Scheduler<'a> {
         const COALESCE_MIN_LCP: usize = 512;
         if self.prefix_cache_cap > 0
             && self.max_sequences > 1
+            && self.supports_clone_live
             && tokens.len() > COALESCE_MIN_LCP
-            && max_new > 0
-            && tokens.len() <= self.context_limit
         {
             let best_cached = self.best_cached_match_len(&tokens, &new_image_keys);
             let mut best_leader: Option<(Handle, usize)> = None;
@@ -394,7 +596,14 @@ impl<'a> Scheduler<'a> {
                     continue;
                 }
                 let lcp = multimodal_lcp(&tokens, &new_image_keys, &seq.prompt_tokens, &seq.image_keys);
-                let share = lcp.min(tokens.len().saturating_sub(1));
+                let mut share = lcp.min(tokens.len().saturating_sub(1));
+                if let Some(span) = seq
+                    .image_keys
+                    .iter()
+                    .find(|k| share > k.start && share < k.start + k.n_tokens)
+                {
+                    share = span.start;
+                }
                 if share.saturating_sub(best_cached) >= COALESCE_MIN_LCP && share > seq.computed {
                     if best_leader.is_none_or(|(_, bl)| share > bl) {
                         best_leader = Some((h, share));
@@ -436,6 +645,13 @@ impl<'a> Scheduler<'a> {
                 best = best.max(sp);
             }
         }
+        if let Some(store) = &self.kv_store {
+            let limit = self.context_limit.min(tokens.len().saturating_sub(1));
+            let disk_best = store.best_indexed_prefix_len(tokens, image_keys, limit);
+            if best == 0 || disk_best >= best.saturating_add(self.disk_min_gain.max(1)) {
+                best = best.max(disk_best);
+            }
+        }
         best
     }
 
@@ -449,10 +665,12 @@ impl<'a> Scheduler<'a> {
     ) -> Result<CacheLookup, String> {
         let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         let max_tokens = i64::try_from(max_new).map_err(|_| "max_new exceeds i64::MAX")?;
-        let mut matched: Option<(PrefixEntry<'a>, bool)> = None;
+        // (entry, was_rewind, was_cloned)
+        let mut matched: Option<(PrefixEntry<'a>, bool, bool)> = None;
         let mut best_miss_lcp = 0usize;
         let mut best_miss_len = 0usize;
         let mut best_miss_entry_idx: Option<usize> = None;
+        let mut disk_tokens = 0usize;
 
         if self.prefix_cache_cap > 0 && !tokens.is_empty() && max_new > 0 && tokens.len() <= self.context_limit {
             // (entry_idx, match_len, Option<snap_idx>)
@@ -495,6 +713,12 @@ impl<'a> Scheduler<'a> {
                     }
                 }
             }
+            let ram_len = best.map_or(0, |(_, l, _)| l);
+            if let Some(entry) = self.try_disk_restore(id, &tokens, &new_image_keys, ram_len) {
+                disk_tokens = entry.tokens.len();
+                matched = Some((entry, true, true));
+                best = None;
+            }
             if let Some((idx, _, rewind_snap)) = best {
                 // Under concurrent serving (`max_sequences > 1`), clone the warm GPU prefix
                 // state in < 1 ms so simultaneous requests all hit the same prefix cache entry
@@ -511,12 +735,24 @@ impl<'a> Scheduler<'a> {
                                 let dflash = self.dflash.and_then(|df| {
                                     df.session().ok().map(|mut s| {
                                         s.skip_context(snap_pos);
+                                        s.observe_tokens(&toks);
                                         s.push_history(&toks);
                                         s
                                     })
                                 });
-                                let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
-                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true))
+                                let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = entry
+                                    .snapshots
+                                    .iter()
+                                    .filter(|s| s.pos() <= snap_pos)
+                                    .cloned()
+                                    .collect();
+                                if !snaps.iter().any(|s| s.pos() == snap_pos) {
+                                    if let Some(s) = cloned_dec.snapshot_prompt() {
+                                        push_snapshot(&mut snaps, Arc::new(s));
+                                    }
+                                }
+                                trim_entry_snapshots(&mut snaps, 6);
+                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true, true))
                             } else {
                                 None
                             }
@@ -528,14 +764,26 @@ impl<'a> Scheduler<'a> {
                                 let mut s = cloned.or_else(|| {
                                     df.session().ok().map(|mut fresh| {
                                         fresh.skip_context(toks.len());
+                                        fresh.observe_tokens(&toks);
                                         fresh
                                     })
                                 })?;
                                 s.push_history(&toks);
                                 Some(s)
                             });
-                            let snaps = cloned_dec.snapshot_prompt().into_iter().collect();
-                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false))
+                            let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = entry
+                                .snapshots
+                                .iter()
+                                .filter(|s| s.pos() <= toks.len())
+                                .cloned()
+                                .collect();
+                            if !snaps.iter().any(|s| s.pos() == toks.len()) {
+                                if let Some(s) = cloned_dec.snapshot_prompt() {
+                                    push_snapshot(&mut snaps, Arc::new(s));
+                                }
+                            }
+                            trim_entry_snapshots(&mut snaps, 6);
+                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false, true))
                         };
                         if let Some(ce) = cloned_entry {
                             if let Some(kept) = self.prefix_cache.remove(idx) {
@@ -557,11 +805,12 @@ impl<'a> Scheduler<'a> {
                                 if let Some(df) = self.dflash {
                                     entry.dflash = df.session().ok().map(|mut s| {
                                         s.skip_context(snap_pos);
+                                        s.observe_tokens(&entry.tokens);
                                         s.push_history(&entry.tokens);
                                         s
                                     });
                                 }
-                                matched = Some((entry, true));
+                                matched = Some((entry, true, false));
                             } else {
                                 self.prefix_cache.push_back(entry);
                             }
@@ -570,18 +819,25 @@ impl<'a> Scheduler<'a> {
                                 if let Some(df) = self.dflash {
                                     entry.dflash = df.session().ok().map(|mut s| {
                                         s.skip_context(entry.tokens.len());
+                                        s.observe_tokens(&entry.tokens);
                                         s.push_history(&entry.tokens);
                                         s
                                     });
                                 }
                             }
-                            matched = Some((entry, false));
+                            matched = Some((entry, false, false));
                         }
                     }
                 }
             }
         }
-        let cached_len = matched.as_ref().map_or(0, |(e, _)| e.tokens.len());
+        if matched.is_none() && self.prefix_cache_cap == 0 && max_new > 0 && tokens.len() <= self.context_limit {
+            if let Some(entry) = self.try_disk_restore(id, &tokens, &new_image_keys, 0) {
+                disk_tokens = entry.tokens.len();
+                matched = Some((entry, true, true));
+            }
+        }
+        let cached_len = matched.as_ref().map_or(0, |(e, _, _)| e.tokens.len());
         if std::env::var_os("EMLX_CACHE_DEBUG").is_some() {
             if cached_len == 0 && best_miss_len > 0 {
                 if let Some(idx) = best_miss_entry_idx {
@@ -597,7 +853,7 @@ impl<'a> Scheduler<'a> {
                         &tokens[lo..hi_t]
                     );
                 }
-            } else if let Some((e, true)) = &matched {
+            } else if let Some((e, true, _)) = &matched {
                 eprintln!(
                     "EMLX_CACHE_DEBUG rollback id={id} restored={} lcp={best_miss_lcp}/{best_miss_len} new_len={} kept_snaps={:?}",
                     e.tokens.len(),
@@ -623,7 +879,7 @@ impl<'a> Scheduler<'a> {
         }]) {
             Ok(h) => h,
             Err(e) => {
-                if let Some((entry, _)) = matched {
+                if let Some((entry, _, false)) = matched {
                     self.prefix_cache.push_back(entry);
                 }
                 return Err(e.to_string());
@@ -631,13 +887,13 @@ impl<'a> Scheduler<'a> {
         };
         let handle = handles[0];
         let (decoder, mut dflash, fed_tokens, snapshots) = match matched {
-            Some((entry, _)) => {
+            Some((entry, _, _)) => {
                 self.prefix_hits += 1;
                 self.prefix_tokens_read += entry.tokens.len();
                 (Some(entry.decoder), entry.dflash, entry.tokens, entry.snapshots)
             }
             None => {
-                if self.prefix_cache_cap > 0 {
+                if self.prefix_cache_cap > 0 || self.kv_store.is_some() {
                     self.prefix_misses += 1;
                 }
                 (None, None, Vec::new(), Vec::new())
@@ -647,8 +903,37 @@ impl<'a> Scheduler<'a> {
             session.observe_tokens(suffix_u32);
             session.push_history(suffix_u32);
         }
-        let pending_checkpoints = if self.prefix_cache_cap > 0 {
-            select_prefill_checkpoints(checkpoints, cached_len, tokens.len())
+        let disk_enabled = self.kv_store.is_some();
+        let pending_checkpoints = if self.prefix_cache_cap > 0 || disk_enabled {
+            select_prefill_checkpoints(checkpoints, cached_len, tokens.len(), &new_image_keys)
+        } else {
+            Vec::new()
+        };
+        // SSD persistence points: the first semantic boundary (system+tools, shared by
+        // every session of a harness), the boundary right before the final message
+        // (e.g. end of system prompt after tools, or end of prior turn before a short user
+        // turn), and the final semantic boundary when it sits well before `prompt_len`.
+        let disk_checkpoints: Vec<usize> = if disk_enabled {
+            let sem: Vec<usize> = pending_checkpoints
+                .iter()
+                .copied()
+                .filter(|cp| checkpoints.contains(cp) && *cp >= self.disk_min_tokens)
+                .collect();
+            let mut v = Vec::with_capacity(3);
+            if let Some(&first) = sem.first() {
+                v.push(first);
+            }
+            if sem.len() >= 2 {
+                v.push(sem[sem.len() - 2]);
+            }
+            if let Some(&last) = sem.last() {
+                if v.is_empty() || tokens.len().saturating_sub(last) >= self.disk_min_tokens {
+                    v.push(last);
+                }
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
         } else {
             Vec::new()
         };
@@ -668,6 +953,8 @@ impl<'a> Scheduler<'a> {
             multimodal,
             snapshots,
             pending_checkpoints,
+            disk_checkpoints,
+            disk_last: cached_len,
             resume_drafting: 0,
             mtp_acc_ewma: 2.0,
         });
@@ -675,15 +962,84 @@ impl<'a> Scheduler<'a> {
             cached_tokens: cached_len,
             miss_lcp: if cached_len == 0 { best_miss_lcp } else { 0 },
             miss_cached_len: if cached_len == 0 { best_miss_len } else { 0 },
+            disk_tokens,
         })
     }
 
+    /// Lazily restore the longest SSD prefix of `tokens` into a fresh decoder when it
+    /// beats the best RAM prefix (`ram_len`). Any failure (corrupt/evicted file,
+    /// incompatible state) falls back transparently to the RAM tier or prefill.
+    fn try_disk_restore(&mut self, id: &str, tokens: &[u32], keys: &[ImageSpanKey], ram_len: usize) -> Option<PrefixEntry<'a>> {
+        let store = self.kv_store.clone()?;
+        let limit = self.context_limit.min(tokens.len().saturating_sub(1));
+        // A corrupt or concurrently evicted file is dropped from the index, so a
+        // retry falls through to the next-longest valid prefix. Stop immediately
+        // if a non-corrupt transient error leaves the same hit at the head.
+        let mut last_hit_id: Option<u64> = None;
+        for _ in 0..3 {
+            let Some(hit) = store.lookup_bounded(tokens, keys, limit) else { break };
+            if last_hit_id == Some(hit.id) {
+                break;
+            }
+            if ram_len > 0 && hit.len() < ram_len.saturating_add(self.disk_min_gain.max(1)) {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let restored = (|| {
+                let mut decoder = self.checkpoint.decoder_with_max_model_len(self.max_model_len_override)?;
+                if self.builtin_mtp {
+                    decoder.enable_mtp()?;
+                }
+                let n = decoder.restore_hit(&store, &hit)?;
+                Ok::<_, String>((decoder, n))
+            })();
+            let (decoder, n) = match restored {
+                Ok(v) => v,
+                Err(e) => {
+                    last_hit_id = Some(hit.id);
+                    eprintln!("warning: SSD prefix-cache restore of {} tokens failed for {id}: {e}; falling back", hit.len());
+                    continue;
+                }
+            };
+            if std::env::var_os("EMLX_CACHE_DEBUG").is_some() {
+                eprintln!("EMLX_CACHE_DEBUG disk-hit id={id} restored={n}/{} ram_best={ram_len} bytes={} ms={:.1}",
+                    tokens.len(), hit.bytes, started.elapsed().as_secs_f64() * 1e3);
+            }
+            let toks = hit.tokens.to_vec();
+            let dflash = self.dflash.and_then(|df| {
+                df.session().ok().map(|mut s| {
+                    s.skip_context(n);
+                    s.observe_tokens(&toks);
+                    s.push_history(&toks);
+                    s
+                })
+            });
+            return Some(PrefixEntry { tokens: toks, image_keys: hit.image_keys.clone(), decoder, dflash, snapshots: Vec::new() });
+        }
+        if ram_len == 0 {
+            store.record_miss();
+        }
+        None
+    }
+
     fn maybe_cache_sequence(&mut self, mut seq: Sequence<'a>) {
-        if self.prefix_cache_cap == 0 || seq.computed == 0 || seq.fed_tokens.len() != seq.computed {
+        if seq.computed == 0 || seq.fed_tokens.len() != seq.computed {
             return;
         }
-        let Some(decoder) = seq.decoder else { return };
+        let Some(mut decoder) = seq.decoder.take() else { return };
         if decoder.position() != Some(seq.computed) {
+            return;
+        }
+        // Never cache (in RAM or SSD) a partial mid-prefill state that splits an image span:
+        // dropping the straddling `ImageSpanKey` would label half-an-image KV as text-only!
+        if seq.image_keys.iter().any(|k| k.start < seq.computed && k.start + k.n_tokens > seq.computed) {
+            return;
+        }
+        // Keep the whole multi-turn prefix warm on SSD (turn end / cancel).
+        if self.kv_store.is_some() {
+            self.persist_to_disk(&mut decoder, &seq.fed_tokens, &seq.image_keys, true);
+        }
+        if self.prefix_cache_cap == 0 {
             return;
         }
         if self.dflash.is_some()
@@ -702,7 +1058,7 @@ impl<'a> Scheduler<'a> {
             self.prefix_cache.remove(pos);
         }
         while self.prefix_cache.len() >= self.prefix_cache_cap {
-            self.prefix_cache.pop_front();
+            self.evict_ram_front();
         }
         self.prefix_cache.push_back(PrefixEntry {
             tokens: seq.fed_tokens,
@@ -711,43 +1067,46 @@ impl<'a> Scheduler<'a> {
             dflash: seq.dflash,
             snapshots: seq.snapshots,
         });
-        // Bound total rolling snapshots across the prefix cache (<= 12 total -> ~380 MiB max
-        // on Mistral 5 GDP) by keeping snapshots on the 2 most recent entries first.
-        let mut budget = 12usize;
-        for (rev_idx, e) in self.prefix_cache.iter_mut().rev().enumerate() {
-            if rev_idx >= 2 || budget == 0 {
-                e.snapshots.clear();
-            } else {
-                trim_entry_snapshots(&mut e.snapshots, budget.min(6));
-                budget = budget.saturating_sub(e.snapshots.len());
-            }
-        }
+        trim_cache_snapshots(&mut self.prefix_cache);
     }
 
     /// Cancel either a waiting or running request immediately. Preserves any valid
     /// already-computed GPU prefix state in the bounded prefix cache so stop-sequence
     /// completions and aborts still hit cache on follow-up turns.
-    fn push_cloned_prefix(&mut self, tokens: Vec<u32>, image_keys: Vec<ImageSpanKey>, decoder: Decoder<'a>) {
-        if self.prefix_cache_cap == 0 || tokens.is_empty() || decoder.position() != Some(tokens.len()) {
+    fn push_cloned_prefix(
+        &mut self,
+        tokens: Vec<u32>,
+        image_keys: Vec<ImageSpanKey>,
+        decoder: Decoder<'a>,
+        mut snapshots: Vec<Arc<crate::decoder::PromptSnapshot>>,
+    ) {
+        if self.prefix_cache_cap == 0
+            || tokens.is_empty()
+            || decoder.position() != Some(tokens.len())
+            || image_keys.iter().any(|k| k.start < tokens.len() && k.start + k.n_tokens > tokens.len())
+        {
             return;
         }
         let retained_keys: Vec<ImageSpanKey> = image_keys
             .into_iter()
             .filter(|k| k.start + k.n_tokens <= tokens.len())
             .collect();
+        snapshots.retain(|s| s.pos() <= tokens.len());
+        trim_entry_snapshots(&mut snapshots, 6);
         if let Some(pos) = self.prefix_cache.iter().position(|e| e.tokens == tokens && e.image_keys == retained_keys) {
             self.prefix_cache.remove(pos);
         }
         while self.prefix_cache.len() >= self.prefix_cache_cap {
-            self.prefix_cache.pop_front();
+            self.evict_ram_front();
         }
         self.prefix_cache.push_back(PrefixEntry {
             tokens,
             image_keys: retained_keys,
             decoder,
             dflash: None,
-            snapshots: Vec::new(),
+            snapshots,
         });
+        trim_cache_snapshots(&mut self.prefix_cache);
     }
 
     fn drain_ready_deferred(&mut self) {
@@ -759,19 +1118,43 @@ impl<'a> Scheduler<'a> {
             let Some(def) = self.deferred.pop_front() else { break };
             let def_keys: Vec<ImageSpanKey> = def.multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
             let cached_now = self.best_cached_match_len(&def.tokens, &def_keys);
-            let still_has_leader = cached_now < def.wait_lcp
-                && self.sequences.values().any(|seq| {
-                    seq.computed < seq.prompt_len
+            let leader_handle = if cached_now < def.wait_lcp {
+                self.sequences.iter().find_map(|(&h, seq)| {
+                    (seq.computed < seq.prompt_len
                         && seq.computed < def.wait_lcp
                         && !seq.prompt_tokens.is_empty()
-                        && multimodal_lcp(&def.tokens, &def_keys, &seq.prompt_tokens, &seq.image_keys) >= def.wait_lcp
-                });
-            if still_has_leader {
+                        && multimodal_lcp(&def.tokens, &def_keys, &seq.prompt_tokens, &seq.image_keys) >= def.wait_lcp)
+                        .then_some(h)
+                })
+            } else {
+                None
+            };
+            if let Some(lh) = leader_handle {
+                if let Some(leader) = self.sequences.get_mut(&lh) {
+                    let splits_image = leader
+                        .image_keys
+                        .iter()
+                        .any(|k| def.wait_lcp > k.start && def.wait_lcp < k.start + k.n_tokens);
+                    if def.wait_lcp < leader.prompt_len
+                        && !splits_image
+                        && !leader.pending_checkpoints.contains(&def.wait_lcp)
+                    {
+                        leader.pending_checkpoints.push(def.wait_lcp);
+                        leader.pending_checkpoints.sort_unstable();
+                    }
+                }
                 self.deferred.push_back(def);
                 continue;
             }
-            if let Err(err) = self.admit_now(&def.id, def.tokens, def.max_new, &def.checkpoints, def.multimodal) {
-                self.pending.push(Event { id: def.id, token: None, finished: true, error: Some(err) });
+            let id = def.id.clone();
+            match self.admit_now(&def.id, def.tokens, def.max_new, &def.checkpoints, def.multimodal) {
+                Ok(lookup) => {
+                    self.deferred_results.push((id, Ok(lookup)));
+                }
+                Err(err) => {
+                    self.deferred_results.push((id.clone(), Err(err.clone())));
+                    self.pending.push(Event { id, token: None, finished: true, error: Some(err) });
+                }
             }
         }
     }
@@ -780,6 +1163,7 @@ impl<'a> Scheduler<'a> {
         self.healthy()?;
         if let Some(pos) = self.deferred.iter().position(|d| d.id == id) {
             self.deferred.remove(pos);
+            self.deferred_results.push((id.to_owned(), Err("cancelled".into())));
             self.pending.push(Event { id: id.to_owned(), token: None, finished: true, error: Some("cancelled".into()) });
             return Ok(());
         }
@@ -807,6 +1191,9 @@ impl<'a> Scheduler<'a> {
         let result = self.tick_inner();
         if let Err(error) = &result {
             self.failure = Some(error.clone());
+            for def in self.deferred.drain(..) {
+                self.deferred_results.push((def.id, Err(error.clone())));
+            }
         }
         result
     }
@@ -835,17 +1222,39 @@ impl<'a> Scheduler<'a> {
         // Bound both row count and total logits (16 MiB of f32 output). A
         // partial prompt never contributes a row, nor is trunk state retried.
         let group_size = (4_194_304 / self.vocab as usize).clamp(1, 8);
+        let prefix_cache_enabled = self.prefix_cache_cap > 0 || self.kv_store.is_some();
+        let needs_checkpoint_split = |sequences: &HashMap<Handle, Sequence<'a>>, plan: &Plan, idx: usize| -> bool {
+            if !prefix_cache_enabled || !plan.drafts(idx).is_empty() {
+                return false;
+            }
+            let Some(seq) = sequences.get(&plan.handles[idx]) else {
+                return false;
+            };
+            let c0 = seq.computed;
+            let c1 = c0.saturating_add(plan.scheduled[idx].max(0) as usize);
+            seq.pending_checkpoints.iter().any(|&cp| cp > c0 && cp < c1)
+        };
         let mut first = 0;
         while first < plan.len() {
             // Keep verification windows intact. Unlike a prompt chunk, every
             // position projects a logit row and the whole window must fit.
+            // Also isolate any prefill chunk crossing a semantic/coalescing
+            // checkpoint so `ordinary_with_checkpoints` always captures it even
+            // under concurrent multi-sequence traffic.
             let verify = !plan.drafts(first).is_empty();
+            let first_has_cp = needs_checkpoint_split(&self.sequences, &plan, first);
             let mut last = first + 1;
             let mut positions = plan.scheduled[first] as usize;
-            while last < plan.len() && last - first < group_size && plan.drafts(last).is_empty() != verify {
-                positions += plan.scheduled[last] as usize;
-                if verify && positions > Qwen4::BATCH_ROWS { break; }
-                last += 1;
+            if !first_has_cp {
+                while last < plan.len()
+                    && last - first < group_size
+                    && plan.drafts(last).is_empty() != verify
+                    && !needs_checkpoint_split(&self.sequences, &plan, last)
+                {
+                    positions += plan.scheduled[last] as usize;
+                    if verify && positions > Qwen4::BATCH_ROWS { break; }
+                    last += 1;
+                }
             }
             // Temporarily own the admitted decoders in plan order so no two
             // rows can borrow the same mutable recurrent state.
@@ -879,6 +1288,7 @@ impl<'a> Scheduler<'a> {
             };
             let target_start = time_target.then(std::time::Instant::now);
             let mut mid_snaps: Vec<crate::decoder::PromptSnapshot> = Vec::new();
+            let mut mid_exports: Vec<(usize, crate::decoder::StateExport)> = Vec::new();
             let mut mid_clones: Vec<(usize, Decoder<'a>)> = Vec::new();
             let mut used_tree = false;
             let mut outputs = if verify {
@@ -910,7 +1320,7 @@ impl<'a> Scheduler<'a> {
                         s.pending_tree = None;
                     }
                 }
-                let single_cps: Vec<usize> = if self.prefix_cache_cap > 0 && last - first == 1 && active.len() == 1 {
+                let single_cps: Vec<usize> = if prefix_cache_enabled && last - first == 1 && active.len() == 1 {
                     let h0 = plan.handles[first];
                     self.sequences.get(&h0).map_or_else(Vec::new, |seq| {
                         let c0 = seq.computed;
@@ -930,16 +1340,23 @@ impl<'a> Scheduler<'a> {
                         .copied()
                         .filter(|&cp| self.deferred.iter().any(|d| d.wait_lcp == cp))
                         .collect();
+                    let disk_cps: Vec<usize> = self.sequences.get(&plan.handles[first])
+                        .map_or_else(Vec::new, |seq| self.disk_points(seq, &single_cps));
+                    let seq_ref = &self.sequences[&plan.handles[first]];
                     let (dec, toks) = &mut active[0];
                     let res = self.ordinary_with_checkpoints(
                         dec,
                         toks,
-                        self.sequences[&plan.handles[first]].computed,
+                        seq_ref.computed,
+                        &seq_ref.fed_tokens,
+                        &seq_ref.image_keys,
                         emits[0],
                         capture_layers,
                         &single_cps,
                         &clone_cps,
+                        &disk_cps,
                         &mut mid_snaps,
+                        &mut mid_exports,
                         &mut mid_clones,
                     );
                     vec![res.map(|(ids, cap)| (ids, 0, 0, cap))]
@@ -1029,9 +1446,16 @@ impl<'a> Scheduler<'a> {
                                 sequence.resume_drafting = usize::MAX;
                             } else if hits < count && self.dflash.is_none() && !self.builtin_mtp {
                                 sequence.resume_drafting = sequence.computed + ids.len() + count;
-                            } else if self.builtin_mtp && evictions_delta >= 8 {
+                            } else if mtp_eviction_backoff(
+                                self.builtin_mtp,
+                                self.checkpoint.has_deepseek_v41_mtp(),
+                                evictions_delta,
+                            ) {
                                 // Only back off MTP when the bounded expert cache is actively
                                 // evicting (thrashing SSD), never during initial cold warm-up.
+                                // DeepSeek-V4.1 is exempt because its trained DSparkConfidenceHead
+                                // (`tau=0.72`) already dynamically clips low-confidence draft tails
+                                // even when streaming experts from SSD.
                                 sequence.resume_drafting = sequence.computed + ids.len() + 4;
                             }
                         } else if let (Some(session), Some(ms)) = (&mut sequence.dflash, target_ms) {
@@ -1046,8 +1470,12 @@ impl<'a> Scheduler<'a> {
                         if sequence.computed >= sequence.prompt_len {
                             sequence.prompt_tokens.clear();
                         }
-                        let mut publish_clones: Vec<(Vec<u32>, Vec<ImageSpanKey>, Decoder<'a>)> = Vec::new();
-                        if self.prefix_cache_cap > 0 {
+                        let mut publish_clones: Vec<(Vec<u32>, Vec<ImageSpanKey>, Decoder<'a>, Vec<Arc<crate::decoder::PromptSnapshot>>)> = Vec::new();
+                        // SSD persistence work collected while `sequence` is borrowed.
+                        let mut disk_mid: Vec<(Vec<u32>, Vec<ImageSpanKey>, crate::decoder::StateExport, bool)> = Vec::new();
+                        let mut disk_end: Option<(Vec<u32>, Vec<ImageSpanKey>, bool)> = None;
+                        if self.prefix_cache_cap > 0 || self.kv_store.is_some() {
+                            let ram_snaps = self.prefix_cache_cap > 0;
                             if verify {
                                 sequence.fed_tokens.push(chunk_tokens[0]);
                                 sequence.fed_tokens.extend_from_slice(&ids[..advanced - 1]);
@@ -1055,20 +1483,67 @@ impl<'a> Scheduler<'a> {
                                 sequence.fed_tokens.extend_from_slice(&chunk_tokens[..advanced]);
                             }
                             if !verify {
+                                if !mid_exports.is_empty() && i == first {
+                                    for (cp, exp) in mid_exports.drain(..) {
+                                        if sequence.fed_tokens.len() >= cp && exp.pos == cp {
+                                            let eph = !sequence.disk_checkpoints.contains(&cp);
+                                            disk_mid.push((sequence.fed_tokens[..cp].to_vec(), sequence.image_keys.clone(), exp, eph));
+                                        }
+                                    }
+                                }
                                 if !mid_snaps.is_empty() && i == first {
                                     for s in mid_snaps.drain(..) {
-                                        push_snapshot(&mut sequence.snapshots, s);
+                                        // A position persisted to SSD needs no RAM rewind copy.
+                                        if ram_snaps && !disk_mid.iter().any(|d| d.2.pos == s.pos()) {
+                                            push_snapshot(&mut sequence.snapshots, Arc::new(s));
+                                        }
                                     }
                                 }
                                 if !mid_clones.is_empty() && i == first {
                                     for (cp, cloned_dec) in mid_clones.drain(..) {
                                         if sequence.fed_tokens.len() >= cp {
+                                            let snaps = sequence
+                                                .snapshots
+                                                .iter()
+                                                .filter(|s| s.pos() <= cp)
+                                                .cloned()
+                                                .collect();
                                             publish_clones.push((
                                                 sequence.fed_tokens[..cp].to_vec(),
                                                 sequence.image_keys.clone(),
                                                 cloned_dec,
+                                                snaps,
                                             ));
                                         }
+                                    }
+                                }
+                                // Capture snapshot at every multi-chunk prefill boundary and at prompt_len!
+                                let c = sequence.computed;
+                                if self.kv_store.is_some()
+                                    && c > sequence.prefix_offset
+                                    && c <= sequence.prompt_len
+                                    && c >= self.disk_min_tokens
+                                    && sequence.fed_tokens.len() == c
+                                {
+                                    let semantic = sequence.disk_checkpoints.contains(&c);
+                                    let periodic = sequence.prompt_len >= 2 * self.disk_interval
+                                        && c.saturating_sub(sequence.disk_last) >= self.disk_interval
+                                        && sequence.prompt_len.saturating_sub(c) >= 1024;
+                                    if c == sequence.prompt_len || semantic || periodic {
+                                        // Prompt ends stay (next turns that strip reasoning rewind
+                                        // here); periodic progress points are superseded.
+                                        let keep = semantic || c == sequence.prompt_len;
+                                        disk_end = Some((sequence.fed_tokens.clone(), sequence.image_keys.clone(), !keep));
+                                    }
+                                }
+                                if ram_snaps
+                                    && disk_end.is_none()
+                                    && sequence.computed > sequence.prefix_offset
+                                    && sequence.computed <= sequence.prompt_len
+                                    && !sequence.snapshots.iter().any(|s| s.pos() == sequence.computed)
+                                {
+                                    if let Some(s) = decoder.snapshot_prompt() {
+                                        push_snapshot(&mut sequence.snapshots, Arc::new(s));
                                     }
                                 }
                                 // If any deferred peer waits at this exact chunk boundary (`computed`),
@@ -1077,26 +1552,47 @@ impl<'a> Scheduler<'a> {
                                     && sequence.fed_tokens.len() == sequence.computed
                                 {
                                     if let Some(cloned_dec) = decoder.clone_live() {
+                                        let snaps = sequence
+                                            .snapshots
+                                            .iter()
+                                            .filter(|s| s.pos() <= sequence.computed)
+                                            .cloned()
+                                            .collect();
                                         publish_clones.push((
                                             sequence.fed_tokens.clone(),
                                             sequence.image_keys.clone(),
                                             cloned_dec,
+                                            snaps,
                                         ));
                                     }
                                 }
                                 sequence.pending_checkpoints.retain(|&cp| cp > sequence.computed);
-                                // Capture snapshot at every multi-chunk prefill boundary and at prompt_len!
-                                if sequence.computed > sequence.prefix_offset
-                                    && sequence.computed <= sequence.prompt_len
-                                    && !sequence.snapshots.iter().any(|s| s.pos() == sequence.computed)
-                                {
-                                    if let Some(s) = decoder.snapshot_prompt() {
-                                        push_snapshot(&mut sequence.snapshots, s);
-                                    }
-                                }
                                 trim_entry_snapshots(&mut sequence.snapshots, 6);
                             }
                         }
+                        if !disk_mid.is_empty() || disk_end.is_some() {
+                            for (toks, keys, exp, eph) in disk_mid {
+                                if self.submit_export(&toks, &keys, exp, eph) {
+                                    if let Some(seq) = self.sequences.get_mut(&handle) {
+                                        seq.disk_last = seq.disk_last.max(toks.len());
+                                    }
+                                }
+                            }
+                            if let Some((toks, keys, eph)) = disk_end {
+                                let ok = self.persist_to_disk(&mut decoder, &toks, &keys, eph);
+                                let ram_snaps = self.prefix_cache_cap > 0;
+                                let seq = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
+                                if ok {
+                                    seq.disk_last = seq.disk_last.max(toks.len());
+                                } else if ram_snaps && !seq.snapshots.iter().any(|s| s.pos() == toks.len()) {
+                                    if let Some(s) = decoder.snapshot_prompt() {
+                                        push_snapshot(&mut seq.snapshots, Arc::new(s));
+                                        trim_entry_snapshots(&mut seq.snapshots, 6);
+                                    }
+                                }
+                            }
+                        }
+                        let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         let start = sampled.len();
                         sampled.extend(ids.iter().map(|&id| id as i32));
                         sequence.pending_tree = None;
@@ -1164,21 +1660,12 @@ impl<'a> Scheduler<'a> {
                                         // Inkling-2 DSpark scales verify width dynamically with EWMA acceptance
                                         // so low-acceptance prose avoids extra unique MoE expert reads while
                                         // high-acceptance code rides the full configured lookahead.
-                                        let eff_cap = if self.checkpoint.has_inkling2_mtp() {
-                                            if sequence.mtp_acc_ewma < 0.70 {
-                                                cap.min(2)
-                                            } else if sequence.mtp_acc_ewma < 1.35 {
-                                                cap.min(3)
-                                            } else {
-                                                cap
-                                            }
-                                        } else if sequence.mtp_acc_ewma < 0.40 {
-                                            cap.min(1)
-                                        } else if sequence.mtp_acc_ewma < 1.55 {
-                                            cap.min(2)
-                                        } else {
-                                            cap
-                                        };
+                                        let eff_cap = mtp_effective_cap(
+                                            cap,
+                                            sequence.mtp_acc_ewma,
+                                            self.checkpoint.has_deepseek_v41_mtp(),
+                                            self.checkpoint.has_inkling2_mtp(),
+                                        );
                                         match decoder.propose_mtp(anchor, eff_cap) {
                                             Ok(toks) => toks.into_iter().map(|id| id as i32).collect(),
                                             Err(err) => {
@@ -1198,8 +1685,8 @@ impl<'a> Scheduler<'a> {
                         }
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         sequence.decoder = Some(decoder);
-                        for (ptoks, pkeys, pdec) in publish_clones {
-                            self.push_cloned_prefix(ptoks, pkeys, pdec);
+                        for (ptoks, pkeys, pdec, psnaps) in publish_clones {
+                            self.push_cloned_prefix(ptoks, pkeys, pdec, psnaps);
                         }
                     }
                     Err(error) => {
@@ -1332,16 +1819,21 @@ impl<'a> Scheduler<'a> {
         }).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ordinary_with_checkpoints(
         &self,
         decoder: &mut Decoder<'a>,
         tokens: &[u32],
         start_pos: usize,
+        fed_prefix: &[u32],
+        image_keys: &[ImageSpanKey],
         emit: bool,
         capture_layers: Option<&[usize]>,
         checkpoints: &[usize],
         clone_at: &[usize],
+        disk_at: &[usize],
         snaps_out: &mut Vec<crate::decoder::PromptSnapshot>,
+        exports_out: &mut Vec<(usize, crate::decoder::StateExport)>,
         clones_out: &mut Vec<(usize, Decoder<'a>)>,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let mut captured_all = Vec::new();
@@ -1351,11 +1843,48 @@ impl<'a> Scheduler<'a> {
             let sub = &tokens[rel..next_rel];
             let mut res = self.ordinary(&mut [(decoder, sub)], vec![false], capture_layers);
             let (_, cap) = res.pop().ok_or("missing checkpoint sub-chunk output")??;
-            captured_all.extend(cap);
-            if let Some(snap) = decoder.snapshot_prompt() {
-                snaps_out.push(snap);
+            // Maintain strict contiguity at the tail: if this sub-chunk skipped
+            // earlier positions (fast long-context prefill), drop older captures
+            // rather than concatenating across a gap.
+            if cap.len() < sub.len() {
+                captured_all.clear();
             }
-            if clone_at.contains(&cp) {
+            captured_all.extend(cap);
+            let mut exported = false;
+            let splits_image = image_keys.iter().any(|k| k.start < cp && k.start + k.n_tokens > cp);
+            if disk_at.contains(&cp) && !splits_image {
+                if let Some(store) = &self.kv_store {
+                    let already = if fed_prefix.len() == start_pos {
+                        let mut full = Vec::with_capacity(cp);
+                        full.extend_from_slice(fed_prefix);
+                        full.extend_from_slice(&tokens[..next_rel]);
+                        let keys: Vec<ImageSpanKey> = image_keys
+                            .iter()
+                            .copied()
+                            .filter(|k| k.start + k.n_tokens <= cp)
+                            .collect();
+                        store.contains(&full, &keys)
+                    } else {
+                        false
+                    };
+                    if already {
+                        exported = true;
+                    } else if store.has_room(self.disk_last_export) {
+                        if let Some(exp) = decoder.export_state() {
+                            exports_out.push((cp, exp));
+                            exported = true;
+                        }
+                    } else {
+                        store.submit_skipped();
+                    }
+                }
+            }
+            if self.prefix_cache_cap > 0 && !exported && !splits_image {
+                if let Some(snap) = decoder.snapshot_prompt() {
+                    snaps_out.push(snap);
+                }
+            }
+            if clone_at.contains(&cp) && !splits_image {
                 if let Some(cloned) = decoder.clone_live() {
                     clones_out.push((cp, cloned));
                 }
@@ -1365,6 +1894,9 @@ impl<'a> Scheduler<'a> {
         let tail = &tokens[rel..];
         let mut res = self.ordinary(&mut [(decoder, tail)], vec![emit], capture_layers);
         let (ids, cap) = res.pop().ok_or("missing checkpoint tail output")??;
+        if cap.len() < tail.len() {
+            captured_all.clear();
+        }
         captured_all.extend(cap);
         Ok((ids, captured_all))
     }
@@ -1408,7 +1940,7 @@ impl<'a> Scheduler<'a> {
     }
 }
 
-fn push_snapshot(snaps: &mut Vec<crate::decoder::PromptSnapshot>, snap: crate::decoder::PromptSnapshot) {
+fn push_snapshot(snaps: &mut Vec<Arc<crate::decoder::PromptSnapshot>>, snap: Arc<crate::decoder::PromptSnapshot>) {
     let pos = snap.pos();
     if let Some(existing) = snaps.iter_mut().find(|s| s.pos() == pos) {
         *existing = snap;
@@ -1418,7 +1950,21 @@ fn push_snapshot(snaps: &mut Vec<crate::decoder::PromptSnapshot>, snap: crate::d
     snaps.sort_by_key(|s| s.pos());
 }
 
-fn trim_entry_snapshots(snaps: &mut Vec<crate::decoder::PromptSnapshot>, max_keep: usize) {
+fn trim_cache_snapshots(cache: &mut VecDeque<PrefixEntry<'_>>) {
+    // Bound total rolling snapshots across the prefix cache (<= 12 total -> ~380 MiB max
+    // on Mistral 5 GDP) by keeping snapshots on the 2 most recent entries first.
+    let mut budget = 12usize;
+    for (rev_idx, e) in cache.iter_mut().rev().enumerate() {
+        if rev_idx >= 2 || budget == 0 {
+            e.snapshots.clear();
+        } else {
+            trim_entry_snapshots(&mut e.snapshots, budget.min(6));
+            budget = budget.saturating_sub(e.snapshots.len());
+        }
+    }
+}
+
+fn trim_entry_snapshots(snaps: &mut Vec<Arc<crate::decoder::PromptSnapshot>>, max_keep: usize) {
     if max_keep == 0 {
         snaps.clear();
         return;
@@ -1441,24 +1987,36 @@ fn trim_entry_snapshots(snaps: &mut Vec<crate::decoder::PromptSnapshot>, max_kee
     snaps.insert(0, first);
 }
 
-fn select_prefill_checkpoints(raw: &[usize], cached_len: usize, prompt_len: usize) -> Vec<usize> {
+fn select_prefill_checkpoints(
+    raw: &[usize],
+    cached_len: usize,
+    prompt_len: usize,
+    image_keys: &[ImageSpanKey],
+) -> Vec<usize> {
     if prompt_len <= cached_len + 2 {
         return Vec::new();
     }
+    let inside_image = |pos: usize| {
+        image_keys
+            .iter()
+            .any(|k| pos > k.start && pos < k.start + k.n_tokens)
+    };
     let min_gap = if prompt_len - cached_len >= 1024 { 256 } else { 1 };
     let semantic: Vec<usize> = {
         let mut v: Vec<usize> = raw
             .iter()
             .copied()
-            .filter(|&cp| cp > cached_len && cp < prompt_len)
+            .filter(|&cp| cp > cached_len && cp < prompt_len && !inside_image(cp))
             .collect();
         v.sort_unstable();
         v.dedup();
         v
     };
     let first_semantic = semantic.first().copied();
-    // Always preserve the semantic boundary right before the final message (e.g. before a
-    // final user turn containing an image or dynamic reminder) if it has >= 4 tail tokens.
+    // Always preserve BOTH the boundary right before the final message (e.g. end of the
+    // system prompt when tools precede it, or end of prior turn before a short final user
+    // message) AND the final semantic boundary when it has >= 4 tail tokens.
+    let pre_last_semantic = (semantic.len() >= 2).then(|| semantic[semantic.len() - 2]);
     let last_semantic = semantic
         .last()
         .copied()
@@ -1472,7 +2030,7 @@ fn select_prefill_checkpoints(raw: &[usize], cached_len: usize, prompt_len: usiz
     if prompt_len.saturating_sub(periodic_start) >= 8192 {
         let mut p = ((periodic_start / 4096) + 1) * 4096;
         while p + 1024 < prompt_len {
-            if !cands.iter().any(|&c| c.abs_diff(p) < 1024) {
+            if !inside_image(p) && !cands.iter().any(|&c| c.abs_diff(p) < 1024) {
                 cands.push(p);
             }
             p += 4096;
@@ -1483,10 +2041,12 @@ fn select_prefill_checkpoints(raw: &[usize], cached_len: usize, prompt_len: usiz
     if cands.is_empty() {
         return cands;
     }
-    // Enforce minimum sub-chunk spacing while always keeping first_semantic and last_semantic.
+    // Enforce minimum sub-chunk spacing while always keeping first, pre-last and last anchors.
     let mut spaced = Vec::with_capacity(cands.len());
     for cp in cands {
-        let is_anchor = Some(cp) == first_semantic || Some(cp) == last_semantic;
+        let is_anchor = Some(cp) == first_semantic
+            || Some(cp) == pre_last_semantic
+            || Some(cp) == last_semantic;
         if !is_anchor && prompt_len - cached_len >= 1024 {
             if cp.saturating_sub(cached_len) < min_gap || prompt_len.saturating_sub(cp) < min_gap {
                 continue;
@@ -1514,5 +2074,78 @@ fn select_prefill_checkpoints(raw: &[usize], cached_len: usize, prompt_len: usiz
         out
     } else {
         spaced
+    }
+}
+
+#[inline]
+fn mtp_eviction_backoff(
+    builtin_mtp: bool,
+    is_deepseek_v41_mtp: bool,
+    evictions_delta: usize,
+) -> bool {
+    builtin_mtp && !is_deepseek_v41_mtp && evictions_delta >= 8
+}
+
+#[inline]
+fn mtp_effective_cap(
+    cap: usize,
+    mtp_acc_ewma: f32,
+    is_deepseek_v41_mtp: bool,
+    is_inkling2_mtp: bool,
+) -> usize {
+    if is_deepseek_v41_mtp {
+        // DeepSeek-V4.1's trained DSparkConfidenceHead (`tau=0.72`)
+        // dynamically controls the draft horizon; pass full `cap`
+        // so EWMA never prematurely clamps DSpark.
+        cap
+    } else if is_inkling2_mtp {
+        if mtp_acc_ewma < 0.70 {
+            cap.min(2)
+        } else if mtp_acc_ewma < 1.35 {
+            cap.min(3)
+        } else {
+            cap
+        }
+    } else if mtp_acc_ewma < 0.40 {
+        cap.min(1)
+    } else if mtp_acc_ewma < 1.55 {
+        cap.min(2)
+    } else {
+        cap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mtp_effective_cap, mtp_eviction_backoff};
+
+    #[test]
+    fn deepseek_v41_mtp_exempt_from_eviction_backoff_and_ewma_clamp() {
+        // DeepSeek-V4.1 streams experts on 64 GiB Macs (100-400 evictions per verify pass):
+        // must NEVER trigger 4-token eviction backoff.
+        for ev in [0usize, 7, 8, 50, 400] {
+            assert!(
+                !mtp_eviction_backoff(true, true, ev),
+                "DeepSeek-V4.1 must never back off MTP on evictions_delta={ev}"
+            );
+        }
+        // Non-DeepSeek-V4.1 builtin MTP still backs off when evictions_delta >= 8.
+        assert!(!mtp_eviction_backoff(true, false, 7));
+        assert!(mtp_eviction_backoff(true, false, 8));
+        assert!(mtp_eviction_backoff(true, false, 128));
+        assert!(!mtp_eviction_backoff(false, false, 128));
+
+        // DeepSeek-V4.1 always passes full `cap` regardless of EWMA so DSparkConfidenceHead controls horizon.
+        for ewma in [0.0f32, 0.1, 0.39, 0.7, 1.2, 2.0, 4.0] {
+            assert_eq!(mtp_effective_cap(5, ewma, true, false), 5);
+            assert_eq!(mtp_effective_cap(4, ewma, true, false), 4);
+        }
+        // Inkling-2 and generic MTP keep their EWMA clamping tiers.
+        assert_eq!(mtp_effective_cap(5, 0.2, false, true), 2);
+        assert_eq!(mtp_effective_cap(5, 1.0, false, true), 3);
+        assert_eq!(mtp_effective_cap(5, 1.8, false, true), 5);
+        assert_eq!(mtp_effective_cap(5, 0.2, false, false), 1);
+        assert_eq!(mtp_effective_cap(5, 1.0, false, false), 2);
+        assert_eq!(mtp_effective_cap(5, 2.0, false, false), 5);
     }
 }

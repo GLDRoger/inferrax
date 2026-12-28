@@ -164,6 +164,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     id m5;
     id q35;
     id ops;
+    id ds;
     id prefill_arena;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *quant_psos;
     uint32_t act_quant; // 0=Off, 1=Auto, 2=Int8, 3=Fp8, 4=MxFp4
@@ -209,9 +210,34 @@ static void report(char *error, size_t capacity, NSString *message) {
     q35 = nil;
     m5 = nil;
     ops = nil;
+    ds = nil;
     mtl4 = nil;
 }
 @end
+
+static inline void linear_drain_mtl4_repair(EmlxLinear *linear) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (linear && linear->mtl4) {
+        if (@available(macOS 26.0, *)) {
+            mtl4_drain_repair((EmlxMtl4State *)linear->mtl4);
+        }
+    }
+#else
+    (void)linear;
+#endif
+}
+
+static inline void linear_drain_mtl4_all(EmlxLinear *linear) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (linear && linear->mtl4) {
+        if (@available(macOS 26.0, *)) {
+            mtl4_drain_all((EmlxMtl4State *)linear->mtl4);
+        }
+    }
+#else
+    (void)linear;
+#endif
+}
 
 static inline id<MTLCommandBuffer> sync_command_buffer(id<MTLCommandQueue> queue) {
     return [queue commandBufferWithUnretainedReferences] ?: [queue commandBuffer];
@@ -1583,7 +1609,7 @@ static bool same_matrix(const Projection *a, const Projection *b) {
     // Compare fields, not struct padding or matrix contents. Equal bytes in
     // different allocations are not a shared checkpoint entry.
     return a->data == b->data && a->scales == b->scales && a->biases == b->biases &&
-        a->packed == b->packed && a->rows == b->rows &&
+        a->packed == b->packed && a->packed_offset == b->packed_offset && a->rows == b->rows &&
         x.cols == y.cols && x.bits == y.bits && x.group == y.group && x.format == y.format &&
         x.weight_stride == y.weight_stride && x.param_stride == y.param_stride &&
         x.silu_scale == y.silu_scale && x.quant_fmt == y.quant_fmt &&
@@ -1610,7 +1636,11 @@ static size_t group_inputs(const Projection *jobs, size_t jobCount, size_t index
     // The identical choice in preflight and submission guarantees progress
     // when a singleton fits but the widest possible group does not.
     Slice trial = {0};
-    while (inputs > 1 && !plan(jobs[index].layout, 1, inputs, 0, limit, &trial)) --inputs;
+    if (jobs[index].layout.quant_fmt != 0u) {
+        while (inputs > 1 && !plan_direct(&jobs[index], inputs, 0, limit, &trial)) --inputs;
+    } else {
+        while (inputs > 1 && !plan(jobs[index].layout, 1, inputs, 0, limit, &trial)) --inputs;
+    }
     return inputs;
 }
 
@@ -1633,8 +1663,19 @@ static bool submit_batches(EmlxLinear *linear, const Projection *jobs, size_t jo
                 Layout s = job->layout;
                 if (!first) inputs = group_inputs(jobs, jobCount, jobIndex, shared, limit);
                 Slice slice = {0};
-                size_t count = first == 0 && plan_direct(job, inputs, cursor, limit, &slice)
-                    ? job->rows : fitting_rows(s, job->rows - first, inputs, cursor, limit, &slice);
+                size_t count = 0;
+                if (s.quant_fmt != 0u) {
+                    if (first != 0 || !plan_direct(job, inputs, cursor, limit, &slice)) {
+                        if (cursor > 0) break;
+                        [encoder endEncoding];
+                        report(error, capacity, @"Quantized projection exceeds the 32 MiB staging or Metal buffer limit");
+                        return false;
+                    }
+                    count = job->rows;
+                } else {
+                    count = first == 0 && plan_direct(job, inputs, cursor, limit, &slice)
+                        ? job->rows : fitting_rows(s, job->rows - first, inputs, cursor, limit, &slice);
+                }
                 if (!count) break;
                 if (inputs == 1 && copyCount && jobIndex && jobs[jobIndex - 1].layout.silu_scale > 0) {
                     // A serial encoder orders these dispatches. If only the
@@ -1685,7 +1726,10 @@ static bool apply_group(void *handle, const Projection *jobs, size_t jobCount, b
         for (size_t i = 0; i < jobCount;) {
             size_t inputs = group_inputs(jobs, jobCount, i, shared, limit);
             Slice slice = {0};
-            if (!plan(jobs[i].layout, 1, inputs, 0, limit, &slice)) {
+            bool fits = (jobs[i].layout.quant_fmt != 0u)
+                ? plan_direct(&jobs[i], inputs, 0, limit, &slice)
+                : plan(jobs[i].layout, 1, inputs, 0, limit, &slice);
+            if (!fits) {
                 report(error, capacity, @"Linear input plus one row exceeds the 32 MiB staging or Metal buffer limit");
                 return false;
             }
@@ -1780,15 +1824,21 @@ uint64_t emlx_linear_waits(void *handle) {
 
 static id<MTLBuffer> pool_take(EmlxLinear *linear, size_t bytes) {
     if (linear && linear->priv_pool) {
+        id<MTLBuffer> recycled = nil;
         @synchronized(linear->priv_pool) {
             NSMutableArray<id<MTLBuffer>> *arr = linear->priv_pool->bufs;
             for (NSUInteger i = arr.count; i > 0; --i) {
                 id<MTLBuffer> b = arr[i - 1];
                 if (b.length == bytes) {
+                    recycled = b;
                     [arr removeObjectAtIndex:i - 1];
-                    return b;
+                    break;
                 }
             }
+        }
+        if (recycled) {
+            linear_drain_mtl4_repair(linear);
+            return recycled;
         }
     }
     return [linear->queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -1833,27 +1883,37 @@ void *emlx_clone_buffers(void *handle, void *const *bufs, size_t count) {
         if (!handle || !bufs || count == 0) return NULL;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
         id<MTLDevice> dev = linear->queue.device;
-        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
-        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
-        if (!cmd) return NULL;
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        if (!blit) return NULL;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
         for (size_t i = 0; i < count; ++i) {
-            if (!bufs[i]) {
-                [blit endEncoding];
+            if (!bufs[i]) return NULL;
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            NSUInteger n = src.length;
+            if (n == 0 || n > maxLen) return NULL;
+            if (maxWorkingSet > 0 && ((uint64_t)n > maxWorkingSet || total > maxWorkingSet - (uint64_t)n)) {
                 return NULL;
             }
+            total += (uint64_t)n;
+        }
+        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
             id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
             MTLResourceOptions opts = (src.storageMode == MTLStorageModePrivate)
                 ? MTLResourceStorageModePrivate
                 : MTLResourceStorageModeShared;
             id<MTLBuffer> dst = [dev newBufferWithLength:src.length options:opts];
-            if (!dst) {
-                [blit endEncoding];
-                return NULL;
-            }
-            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
+            if (!dst) return NULL;
             [copies addObject:dst];
+        }
+        linear_drain_mtl4_all(linear);
+        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
+        if (!cmd) return NULL;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) return NULL;
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            [blit copyFromBuffer:src sourceOffset:0 toBuffer:copies[i] destinationOffset:0 size:src.length];
         }
         [blit endEncoding];
         [cmd commit];
@@ -1870,22 +1930,23 @@ bool emlx_restore_buffers(void *handle, void *snapshot, void *const *dst_bufs, s
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
         NSArray<id<MTLBuffer>> *copies = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
         if (copies.count != count) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!dst_bufs[i]) return false;
+            id<MTLBuffer> src = copies[i];
+            id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dst_bufs[i];
+            if (dst.length < src.length) return false;
+        }
+        linear_drain_mtl4_all(linear);
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
         if (!cmd) return false;
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
         if (!blit) return false;
         for (size_t i = 0; i < count; ++i) {
-            if (!dst_bufs[i]) {
-                [blit endEncoding];
-                return false;
-            }
             id<MTLBuffer> src = copies[i];
             id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dst_bufs[i];
-            if (dst.length < src.length) {
-                [blit endEncoding];
-                return false;
+            if (src.length > 0) {
+                [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
             }
-            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
         }
         [blit endEncoding];
         [cmd commit];
@@ -1901,6 +1962,119 @@ void emlx_drop_snapshot(void *snapshot) {
     }
 }
 
+// Persistent prefix cache: copy the leading `lens[i]` bytes (0 = whole buffer) of
+// each source buffer into fresh CPU-visible Shared buffers in one blit, so a
+// background thread can stream them to SSD without touching the GPU again.
+void *emlx_snapshot_shared(void *handle, void *const *bufs, const size_t *lens, size_t count) {
+    @autoreleasepool {
+        if (!handle || !bufs || !lens || count == 0) return NULL;
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        id<MTLDevice> dev = linear->queue.device;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!bufs[i]) return NULL;
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            NSUInteger n = lens[i] ? (NSUInteger)lens[i] : src.length;
+            if (n == 0 || n > src.length || n > maxLen) return NULL;
+            if (maxWorkingSet > 0 && ((uint64_t)n > maxWorkingSet || total > maxWorkingSet - (uint64_t)n)) {
+                return NULL;
+            }
+            total += (uint64_t)n;
+        }
+        NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            NSUInteger n = lens[i] ? (NSUInteger)lens[i] : src.length;
+            id<MTLBuffer> dst = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if (!dst) return NULL;
+            [copies addObject:dst];
+        }
+        linear_drain_mtl4_all(linear);
+        id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
+        if (!cmd) return NULL;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) return NULL;
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)bufs[i];
+            id<MTLBuffer> dst = copies[i];
+            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:dst.length];
+        }
+        [blit endEncoding];
+        [cmd commit];
+        ++linear->waits;
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return NULL;
+        return (__bridge_retained void *)copies;
+    }
+}
+
+// Allocate zero-filled CPU-visible Shared buffers of the given lengths (restore staging).
+void *emlx_snapshot_alloc_shared(void *handle, const size_t *lens, size_t count) {
+    @autoreleasepool {
+        if (!handle || !lens || count == 0) return NULL;
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        id<MTLDevice> dev = linear->queue.device;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (lens[i] == 0 || lens[i] > maxLen) return NULL;
+            if (maxWorkingSet > 0 && ((uint64_t)lens[i] > maxWorkingSet || total > maxWorkingSet - (uint64_t)lens[i])) {
+                return NULL;
+            }
+            total += (uint64_t)lens[i];
+        }
+        NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> b = [dev newBufferWithLength:lens[i] options:MTLResourceStorageModeShared];
+            if (!b) return NULL;
+            [bufs addObject:b];
+        }
+        return (__bridge_retained void *)bufs;
+    }
+}
+
+size_t emlx_buffer_length(void *buf) {
+    if (!buf) return 0;
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+    return b.length;
+}
+
+// Allocate a retained Private state buffer from the decoder pool (same allocator
+// the native forwards use, so the owner's pool recycle/release paths apply).
+void *emlx_alloc_private(void *handle, size_t bytes) {
+    @autoreleasepool {
+        if (!handle || bytes == 0) return NULL;
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        id<MTLDevice> dev = linear->queue.device;
+        if (bytes > dev.maxBufferLength) return NULL;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        if (maxWorkingSet > 0 && (uint64_t)bytes > maxWorkingSet) return NULL;
+        id<MTLBuffer> b = pool_take(linear, bytes);
+        return b ? (__bridge_retained void *)b : NULL;
+    }
+}
+
+size_t emlx_snapshot_count(void *snapshot) {
+    if (!snapshot) return 0;
+    NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
+    return arr.count;
+}
+
+// Expose the CPU contents of buffer `idx` (Shared storage only).
+bool emlx_snapshot_contents(void *snapshot, size_t idx, void **contents, size_t *length) {
+    if (!snapshot || !contents || !length) return false;
+    NSArray<id<MTLBuffer>> *arr = (__bridge NSArray<id<MTLBuffer>> *)snapshot;
+    if (idx >= arr.count) return false;
+    id<MTLBuffer> b = arr[idx];
+    if (b.storageMode != MTLStorageModeShared) return false;
+    *contents = b.contents;
+    *length = b.length;
+    return *contents != NULL;
+}
+
 // Allocate independent Metal buffer clones of `src_bufs[0..count]` in one single blit CB.
 // On success, writes retained `id<MTLBuffer>` handles into `dst_bufs[i]` (owned by caller).
 bool emlx_clone_buffers_raw(void *handle, void *const *src_bufs, void **dst_bufs, size_t count) {
@@ -1908,27 +2082,37 @@ bool emlx_clone_buffers_raw(void *handle, void *const *src_bufs, void **dst_bufs
         if (!handle || !src_bufs || !dst_bufs || count == 0) return false;
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
         id<MTLDevice> dev = linear->queue.device;
+        NSUInteger maxLen = dev.maxBufferLength;
+        uint64_t maxWorkingSet = dev.recommendedMaxWorkingSetSize;
+        uint64_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!src_bufs[i]) return false;
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
+            NSUInteger n = src.length;
+            if (n == 0 || n > maxLen) return false;
+            if (maxWorkingSet > 0 && ((uint64_t)n > maxWorkingSet || total > maxWorkingSet - (uint64_t)n)) {
+                return false;
+            }
+            total += (uint64_t)n;
+        }
         NSMutableArray<id<MTLBuffer>> *copies = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
+            MTLResourceOptions opts = (src.storageMode == MTLStorageModePrivate)
+                ? MTLResourceStorageModePrivate
+                : MTLResourceStorageModeShared;
+            id<MTLBuffer> dst = [dev newBufferWithLength:src.length options:opts];
+            if (!dst) return false;
+            [copies addObject:dst];
+        }
+        linear_drain_mtl4_all(linear);
         id<MTLCommandBuffer> cmd = sync_command_buffer(linear->queue);
         if (!cmd) return false;
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
         if (!blit) return false;
         for (size_t i = 0; i < count; ++i) {
-            if (!src_bufs[i]) {
-                [blit endEncoding];
-                return false;
-            }
             id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_bufs[i];
-            MTLResourceOptions opts = (src.storageMode == MTLStorageModePrivate)
-                ? (MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked)
-                : MTLResourceStorageModeShared;
-            id<MTLBuffer> dst = [dev newBufferWithLength:src.length options:opts];
-            if (!dst) {
-                [blit endEncoding];
-                return false;
-            }
-            [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:src.length];
-            [copies addObject:dst];
+            [blit copyFromBuffer:src sourceOffset:0 toBuffer:copies[i] destinationOffset:0 size:src.length];
         }
         [blit endEncoding];
         [cmd commit];
@@ -2015,3 +2199,4 @@ void emlx_memory_stats(void *handle, uint64_t *phys_cur, uint64_t *phys_peak,
 #include "mistral5.inc"
 #include "qwen35.inc"
 #include "ops.inc"
+#include "deepseek.inc"

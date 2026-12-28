@@ -29,12 +29,19 @@ struct KvState {
     keys: Vec<f32>,
     values: Vec<f32>,
     qsa_raw_k: Vec<f32>,
+    qsa_raw_mrope: Vec<Option<([u32; 3], [u64; 2])>>,
     qsa_block_k: Vec<f32>,
 }
 
 pub(crate) enum CpuAttentionSnap {
     Linear { history: Vec<f32>, memory: Vec<f32> },
-    Full { keys: Vec<f32>, values: Vec<f32>, qsa_raw_k: Vec<f32>, qsa_block_k: Vec<f32> },
+    Full {
+        keys: Vec<f32>,
+        values: Vec<f32>,
+        qsa_raw_k: Vec<f32>,
+        qsa_raw_mrope: Vec<Option<([u32; 3], [u64; 2])>>,
+        qsa_block_k: Vec<f32>,
+    },
 }
 
 pub(crate) fn dim(cfg: &Value, key: &str) -> Result<usize, String> {
@@ -141,9 +148,63 @@ impl Layer {
                 keys: state.keys.clone(),
                 values: state.values.clone(),
                 qsa_raw_k: state.qsa_raw_k.clone(),
+                qsa_raw_mrope: state.qsa_raw_mrope.clone(),
                 qsa_block_k: state.qsa_block_k.clone(),
             }),
             Attention::Resident(_) => None,
+        }
+    }
+
+    pub(crate) fn validate_cpu_state(&self, c: &Checkpoint, snap: &CpuAttentionSnap, pos: usize) -> bool {
+        if pos == 0 {
+            return false;
+        }
+        let all_finite = |xs: &[f32]| xs.iter().all(|v| v.is_finite());
+        match (&self.attention, snap) {
+            (Attention::Linear { config, .. }, CpuAttentionSnap::Linear { history, memory }) => {
+                let d = config.dims;
+                let Some(channels) = (2usize)
+                    .checked_mul(d.nk)
+                    .and_then(|v| v.checked_mul(d.dk))
+                    .and_then(|qk| d.nv.checked_mul(d.dv).and_then(|vv| qk.checked_add(vv)))
+                else {
+                    return false;
+                };
+                let Some(expect_hist) = config.kernel.checked_sub(1).and_then(|k| k.checked_mul(channels)) else {
+                    return false;
+                };
+                history.len() == expect_hist
+                    && memory.len() == config.memory_size
+                    && all_finite(history)
+                    && all_finite(memory)
+            }
+            (
+                Attention::Full { config, .. },
+                CpuAttentionSnap::Full { keys, values, qsa_raw_k, qsa_raw_mrope, qsa_block_k },
+            ) => {
+                let Some(expect_kv) = pos.checked_mul(config.kv_width) else { return false };
+                if keys.len() != expect_kv || values.len() != expect_kv || !all_finite(keys) || !all_finite(values) {
+                    return false;
+                }
+                let has_qsa = config
+                    .qsa
+                    .filter(|_| c.has(&format!("{}.self_attn.indexer.index_qk_proj.weight", self.base)));
+                match has_qsa {
+                    Some(qc) => {
+                        let Some(expect_raw_k) = pos.checked_mul(qc.head_dim) else { return false };
+                        let Some(expect_blk_k) = (pos / qc.compress_ratio).checked_mul(qc.head_dim) else {
+                            return false;
+                        };
+                        qsa_raw_k.len() == expect_raw_k
+                            && qsa_raw_mrope.len() == pos
+                            && qsa_block_k.len() == expect_blk_k
+                            && all_finite(qsa_raw_k)
+                            && all_finite(qsa_block_k)
+                    }
+                    None => qsa_raw_k.is_empty() && qsa_raw_mrope.is_empty() && qsa_block_k.is_empty(),
+                }
+            }
+            _ => false,
         }
     }
 
@@ -154,10 +215,14 @@ impl Layer {
                 state.memory = memory.clone();
                 true
             }
-            (Attention::Full { state, .. }, CpuAttentionSnap::Full { keys, values, qsa_raw_k, qsa_block_k }) => {
+            (
+                Attention::Full { state, .. },
+                CpuAttentionSnap::Full { keys, values, qsa_raw_k, qsa_raw_mrope, qsa_block_k },
+            ) => {
                 state.keys = keys.clone();
                 state.values = values.clone();
                 state.qsa_raw_k = qsa_raw_k.clone();
+                state.qsa_raw_mrope = qsa_raw_mrope.clone();
                 state.qsa_block_k = qsa_block_k.clone();
                 true
             }
@@ -165,14 +230,39 @@ impl Layer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn attend_span(&mut self, c: &Checkpoint, xs: &[&[f32]], pos: usize, offset: f32)
         -> Result<Vec<Vec<f32>>, String>
     {
+        self.attend_span_with_rope(c, xs, pos, offset, 0, None)
+    }
+
+    pub(crate) fn attend_span_with_rope(
+        &mut self,
+        c: &Checkpoint,
+        xs: &[&[f32]],
+        pos: usize,
+        offset: f32,
+        rope_delta: i32,
+        mrope: Option<(&[u32], [u64; 2])>,
+    ) -> Result<Vec<Vec<f32>>, String> {
         if let Attention::Resident(block) = &mut self.attention {
+            if !block.is_linear() {
+                if mrope.is_some() {
+                    return Err(format!("{}: 3D MRoPE requires routed attention path on resident full-attention layer", self.base));
+                }
+                block.state.set_rope_delta(rope_delta);
+            }
             return block.steps(c, xs, pos, offset);
         }
-        xs.iter().enumerate().map(|(i, x)| self.attend(c, x, pos + i, offset)
-            .map_err(|e| format!("position {}: {e}", pos + i))).collect()
+        xs.iter().enumerate().map(|(i, x)| {
+            let step_mrope = mrope.and_then(|(flat, bits)| {
+                let off = i * 3;
+                (off + 3 <= flat.len()).then(|| ([flat[off], flat[off + 1], flat[off + 2]], bits))
+            });
+            self.attend_with_rope(c, x, pos + i, offset, rope_delta, step_mrope)
+                .map_err(|e| format!("position {}: {e}", pos + i))
+        }).collect()
     }
 
     pub(crate) fn route_cached<'a>(&'a mut self, c: &'a Checkpoint,
@@ -257,14 +347,35 @@ impl Layer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn attend(&mut self, c: &Checkpoint, x: &[f32], pos: usize, offset: f32) -> Result<Vec<f32>, String> {
+        self.attend_with_rope(c, x, pos, offset, 0, None)
+    }
+
+    pub(crate) fn attend_with_rope(
+        &mut self,
+        c: &Checkpoint,
+        x: &[f32],
+        pos: usize,
+        offset: f32,
+        rope_delta: i32,
+        mrope: Option<([u32; 3], [u64; 2])>,
+    ) -> Result<Vec<f32>, String> {
         let base = &self.base;
         let out = match &mut self.attention {
-            Attention::Resident(block) => block.step(c, x, pos, offset)?,
+            Attention::Resident(block) => {
+                if !block.is_linear() {
+                    if mrope.is_some() {
+                        return Err(format!("{base}: 3D MRoPE requires routed attention path on resident full-attention layer"));
+                    }
+                    block.state.set_rope_delta(rope_delta);
+                }
+                block.step(c, x, pos, offset)?
+            }
             Attention::Linear { config, state } =>
                 gated_delta(c, config, &format!("{base}.linear_attn"), x, state)?,
             Attention::Full { config, state } =>
-                full_attention(c, config, &format!("{base}.self_attn"), x, pos, state, offset)?,
+                full_attention_with_rope(c, config, &format!("{base}.self_attn"), x, pos, state, offset, rope_delta, mrope)?,
         };
         width(base, &out, x.len())?;
         Ok(out)
@@ -445,10 +556,37 @@ fn gated_delta(
 }
 
 // Text-only mRoPE uses the same position for all three axes.
+#[cfg(test)]
 fn rotate(x: &mut [f32], rotary: usize, theta: f32, pos: usize) {
+    rotate_with_rope(x, rotary, theta, pos, 0, None);
+}
+
+fn mrope_axis_at(axis_bits: [u64; 2], pair: usize) -> usize {
+    if pair < 32 {
+        ((axis_bits[0] >> (2 * pair)) & 3) as usize
+    } else if pair < 64 {
+        ((axis_bits[1] >> (2 * (pair - 32))) & 3) as usize
+    } else {
+        0
+    }
+}
+
+fn rotate_with_rope(
+    x: &mut [f32],
+    rotary: usize,
+    theta: f32,
+    pos: usize,
+    rope_delta: i32,
+    mrope: Option<([u32; 3], [u64; 2])>,
+) {
     let half = rotary / 2;
+    let scalar_time = ((pos as i64) + (rope_delta as i64)).max(0) as f32;
     for i in 0..half {
-        let angle = pos as f32 * theta.powf(-(i as f32) / half as f32);
+        let p = match mrope {
+            Some((coords, bits)) => coords[mrope_axis_at(bits, i).min(2)] as f32,
+            None => scalar_time,
+        };
+        let angle = p * theta.powf(-(i as f32) / half as f32);
         let (s, c) = angle.sin_cos();
         let (a, b) = (x[i], x[half + i]);
         x[i] = a * c - b * s;
@@ -549,9 +687,18 @@ impl FullConfig {
     }
 }
 
+#[cfg(test)]
 fn full_attention(
     c: &Checkpoint, config: &FullConfig, base: &str, x: &[f32], pos: usize,
     state: &mut KvState, offset: f32,
+) -> Result<Vec<f32>, String> {
+    full_attention_with_rope(c, config, base, x, pos, state, offset, 0, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full_attention_with_rope(
+    c: &Checkpoint, config: &FullConfig, base: &str, x: &[f32], pos: usize,
+    state: &mut KvState, offset: f32, rope_delta: i32, mrope: Option<([u32; 3], [u64; 2])>,
 ) -> Result<Vec<f32>, String> {
     let FullConfig { nq, nk, d, stride, q_width, kv_width, eps, theta, rotary, attention_bias, qsa } = *config;
     let bias = |name: &str, mut y: Vec<f32>| -> Result<Vec<f32>, String> {
@@ -579,7 +726,7 @@ fn full_attention(
     }
     for head in k.chunks_exact_mut(d) {
         rms(head, &kw, eps, offset);
-        rotate(head, rotary, theta, pos);
+        rotate_with_rope(head, rotary, theta, pos, rope_delta, mrope);
     }
     state.keys.extend(k);
     state.values.extend(v);
@@ -595,6 +742,8 @@ fn full_attention(
         let raw_k = &qk[qc.n_heads * qc.head_dim..];
         state.qsa_raw_k.truncate(pos * qc.head_dim);
         state.qsa_raw_k.extend_from_slice(raw_k);
+        state.qsa_raw_mrope.truncate(pos);
+        state.qsa_raw_mrope.push(mrope);
         let complete_blocks = (pos + 1) / qc.compress_ratio;
         let have_blocks = state.qsa_block_k.len() / qc.head_dim;
         if have_blocks > complete_blocks {
@@ -609,14 +758,15 @@ fn full_attention(
             let inv_r = 1.0 / (qc.compress_ratio as f32);
             for v in &mut pooled { *v *= inv_r; }
             rms(&mut pooled, &knw, eps, offset);
-            rotate(&mut pooled, rotary, theta, b * qc.compress_ratio);
+            let blk_mrope = state.qsa_raw_mrope.get(b * qc.compress_ratio).copied().flatten();
+            rotate_with_rope(&mut pooled, rotary, theta, b * qc.compress_ratio, rope_delta, blk_mrope);
             state.qsa_block_k.extend_from_slice(&pooled);
         }
         if complete_blocks > qc.block_topk {
             let q_idx = &mut qk[..qc.n_heads * qc.head_dim];
             for h in q_idx.chunks_exact_mut(qc.head_dim) {
                 rms(h, &qnw, eps, offset);
-                rotate(h, rotary, theta, pos);
+                rotate_with_rope(h, rotary, theta, pos, rope_delta, mrope);
             }
             let inv_sd = (qc.head_dim as f32).sqrt().recip();
             let mut bscores: Vec<(usize, f32)> = (0..complete_blocks).map(|b| {
@@ -654,7 +804,7 @@ fn full_attention(
         for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
             let (q, gate) = packed.split_at_mut(d);
             rms(q, &qw, eps, offset);
-            rotate(q, rotary, theta, pos);
+            rotate_with_rope(q, rotary, theta, pos, rope_delta, mrope);
             let start = i / (nq / nk) * d;
             for (score, &t) in scores.iter_mut().zip(idxs) {
                 let krow = &state.keys[t * kv_width + start..t * kv_width + start + d];
@@ -673,7 +823,7 @@ fn full_attention(
         for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
             let (q, gate) = packed.split_at_mut(d);
             rms(q, &qw, eps, offset);
-            rotate(q, rotary, theta, pos);
+            rotate_with_rope(q, rotary, theta, pos, rope_delta, mrope);
             let start = i / (nq / nk) * d;
             for (score, keys) in scores.iter_mut().zip(state.keys.chunks_exact(kv_width)) {
                 *score = dot(q, &keys[start..start + d]) * scale;
@@ -1124,6 +1274,140 @@ mod tests {
             assert!((x[2 + i] - ((1 + i) as f32 * s + (3 + i) as f32 * c)).abs() < 1e-6);
         }
         assert_eq!(&x[4..], &[5., 6.]);
+
+        // Negative rope_delta clamping: pos=2, delta=-10 -> clamped to 0 (identity).
+        let orig = [1., 2., 3., 4., 5., 6.];
+        let mut clamped = orig;
+        rotate_with_rope(&mut clamped, 4, 100., 2, -10, None);
+        assert_eq!(clamped, orig);
+
+        // Positive shifted scalar delta: pos=5, delta=-4 == pos=1, delta=0.
+        let mut shifted = orig;
+        rotate_with_rope(&mut shifted, 4, 100., 5, -4, None);
+        assert_eq!(shifted, x);
+
+        // 3D MRoPE per-pair axis selection: pair 0 uses axis 2 (w=3), pair 1 uses axis 1 (h=7).
+        let axis_bits = [(2u64) | (1u64 << 2), 0u64];
+        let mut m = orig;
+        rotate_with_rope(&mut m, 4, 100., 99, -50, Some(([11, 7, 3], axis_bits)));
+        for (i, angle) in [3.0_f32, 7.0 * 0.1].into_iter().enumerate() {
+            let (s, c) = angle.sin_cos();
+            assert!((m[i] - ((1 + i) as f32 * c - (3 + i) as f32 * s)).abs() < 1e-6);
+            assert!((m[2 + i] - ((1 + i) as f32 * s + (3 + i) as f32 * c)).abs() < 1e-6);
+        }
+        assert_eq!(&m[4..], &[5., 6.]);
+    }
+
+    #[test]
+    fn qsa_cpu_block_pooling_uses_block_start_mrope_and_resident_rejects_mrope() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!(
+            "emlx-qsa-mrope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cfg = json!({
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 4,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "attn_output_gate": false,
+            "partial_rotary_factor": 1.0,
+            "rope_theta": 100.0,
+            "indexer_budget": 2,
+            "indexer_compress_ratio": 2,
+            "indexer_n_heads": 1,
+            "indexer_head_dim": 4,
+            "layer_types": ["full_attention"]
+        });
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        let mut add = |name: &str, shape: &[usize], vals: &[f32]| {
+            let start = data.len();
+            data.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
+            header.insert(
+                name.to_owned(),
+                json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        };
+        let eye4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let eye8x4 = [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ];
+        add("model.layers.0.self_attn.q_proj.weight", &[4, 4], &eye4);
+        add("model.layers.0.self_attn.k_proj.weight", &[4, 4], &eye4);
+        add("model.layers.0.self_attn.v_proj.weight", &[4, 4], &eye4);
+        add("model.layers.0.self_attn.o_proj.weight", &[4, 4], &eye4);
+        add("model.layers.0.self_attn.q_norm.weight", &[4], &[0.; 4]);
+        add("model.layers.0.self_attn.k_norm.weight", &[4], &[0.; 4]);
+        add("model.layers.0.self_attn.indexer.index_qk_proj.weight", &[8, 4], &eye8x4);
+        add("model.layers.0.self_attn.indexer.q_layernorm.weight", &[4], &[0.; 4]);
+        add("model.layers.0.self_attn.indexer.k_layernorm.weight", &[4], &[0.; 4]);
+        let mut hdr = Value::Object(header).to_string();
+        while !hdr.len().is_multiple_of(8) { hdr.push(' '); }
+        let mut st = (hdr.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(hdr.as_bytes());
+        st.extend_from_slice(&data);
+        fs::write(dir.join("model.safetensors"), st).unwrap();
+
+        let c = unsafe { Checkpoint::open(&dir) }.unwrap();
+        let full = FullConfig::new(&cfg, "model.layers.0.self_attn").unwrap();
+        let mut state = KvState::default();
+        let axis_bits = [(2u64) | (1u64 << 2), 0u64]; // pair 0 -> w, pair 1 -> h
+        let xs = [
+            [1.0f32, 0.5, -0.25, 0.75],
+            [0.5, -1.0, 0.75, 0.25],
+            [-0.5, 0.25, 1.0, -0.75],
+            [0.25, 0.75, -0.5, 1.0],
+        ];
+        // Distinct start vs end MRoPE coords within each 2-token block!
+        let mropes = [
+            Some(([0, 1, 2], axis_bits)),
+            Some(([1, 9, 13], axis_bits)),
+            Some(([2, 4, 6], axis_bits)),
+            Some(([10, 11, 12], axis_bits)),
+        ];
+        for (pos, (&x, &mr)) in xs.iter().zip(&mropes).enumerate() {
+            full_attention_with_rope(&c, &full, "model.layers.0.self_attn", &x, pos, &mut state, 1.0, 0, mr).unwrap();
+        }
+
+        // Verify block 0 uses token 0's MRoPE ([0, 1, 2]) and block 1 uses token 2's MRoPE ([2, 4, 6]),
+        // NOT the end-of-block token's MRoPE!
+        for b in 0..2 {
+            let mut expected = [0.0f32; 4];
+            for d in 0..4 {
+                expected[d] = 0.5 * (xs[b * 2][d] + xs[b * 2 + 1][d]);
+            }
+            rms(&mut expected, &[0.; 4], full.eps, 1.0);
+            rotate_with_rope(&mut expected, full.rotary, full.theta, b * 2, 0, mropes[b * 2]);
+            let got = &state.qsa_block_k[b * 4..(b + 1) * 4];
+            for (g, e) in got.iter().zip(&expected) {
+                assert!((g - e).abs() < 1e-5, "block {b} MRoPE mismatch: got {got:?} expected {expected:?}");
+            }
+        }
+        assert_eq!(state.qsa_raw_mrope, mropes);
+
+        // Verify resident full-attention block rejects 3D MRoPE cleanly instead of silently dropping it.
+        let (rc, rcfg, rdir) = resident_fixture("qsa-mrope-reject", 8, false);
+        let mut rlayer = Layer::new_with_cfg(&rc, &rcfg, "model.layers.1".into(), 1).unwrap();
+        assert!(!rlayer.is_linear() && rlayer.resident_state().is_some());
+        let err = rlayer
+            .attend_with_rope(&rc, &[0.1; 8], 0, 1.0, 0, Some(([0, 1, 2], axis_bits)))
+            .unwrap_err();
+        assert!(err.contains("3D MRoPE"), "unexpected error: {err}");
+        let err_span = rlayer
+            .attend_span_with_rope(&rc, &[&[0.1; 8]], 0, 1.0, 0, Some((&[0, 1, 2], axis_bits)))
+            .unwrap_err();
+        assert!(err_span.contains("3D MRoPE"), "unexpected span error: {err_span}");
+
+        drop((c, rc));
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&rdir).unwrap();
     }
 
     #[test]

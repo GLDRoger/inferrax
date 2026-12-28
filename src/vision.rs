@@ -238,13 +238,23 @@ pub fn smart_resize(
     Ok((h_bar as u32, w_bar as u32))
 }
 
+/// Maximum decoded/resized bitmap pixel count (64 MP -> 256 MiB RGBA / 192 MiB RGB).
+const MAX_DECODE_PIXELS: usize = 64 * 1024 * 1024;
+
 /// Decode and optionally resize raw image bytes via Apple ImageIO/CoreGraphics.
 pub fn decode_and_resize_rgb(bytes: &[u8], target_w: u32, target_h: u32) -> Result<(Vec<u8>, u32, u32), String> {
     let mut src_w = 0u32;
     let mut src_h = 0u32;
     let mut err = [0u8; 1024];
     let mut out = if target_w > 0 && target_h > 0 {
-        vec![0u8; (target_w as usize) * (target_h as usize) * 3]
+        let pixels = (target_w as usize)
+            .checked_mul(target_h as usize)
+            .filter(|&p| p <= MAX_DECODE_PIXELS)
+            .ok_or_else(|| format!("target image dimensions {target_w}x{target_h} exceed limit"))?;
+        let rgb_bytes = pixels
+            .checked_mul(3)
+            .ok_or_else(|| format!("target image dimensions {target_w}x{target_h} overflow"))?;
+        vec![0u8; rgb_bytes]
     } else {
         Vec::new()
     };
@@ -329,7 +339,9 @@ impl VisionConfig {
             return None;
         }
         let num_grid_per_side = (num_position_embeddings as f64).sqrt().round() as usize;
-        if num_grid_per_side * num_grid_per_side != num_position_embeddings || num_grid_per_side == 0 {
+        if num_grid_per_side == 0
+            || num_grid_per_side.checked_mul(num_grid_per_side) != Some(num_position_embeddings)
+        {
             return None;
         }
         // Only checkpoints with unquantized float vision tower weights are supported.
@@ -372,14 +384,20 @@ impl VisionConfig {
                 if let Some(arr) = pre.get("image_mean").and_then(Value::as_array) {
                     if arr.len() == 3 {
                         for i in 0..3 {
-                            if let Some(v) = arr[i].as_f64() { image_mean[i] = v as f32; }
+                            if let Some(v) = arr[i].as_f64() {
+                                let vf = v as f32;
+                                if vf.is_finite() { image_mean[i] = vf; }
+                            }
                         }
                     }
                 }
                 if let Some(arr) = pre.get("image_std").and_then(Value::as_array) {
                     if arr.len() == 3 {
                         for i in 0..3 {
-                            if let Some(v) = arr[i].as_f64() { image_std[i] = v as f32; }
+                            if let Some(v) = arr[i].as_f64() {
+                                let vf = v as f32;
+                                if vf.is_finite() && vf > 0.0 { image_std[i] = vf; }
+                            }
                         }
                     }
                 }
@@ -599,9 +617,10 @@ impl PromptMultimodal {
     /// Return the `[out_hidden]` vision feature slice if `pos` falls inside an image span.
     pub fn embed_at(&self, pos: usize) -> Option<&[f32]> {
         for sp in &self.spans {
-            if pos >= sp.start && pos < sp.start + sp.n_tokens {
-                let off = (pos - sp.start) * sp.out_hidden;
-                return Some(&sp.embeds[off..off + sp.out_hidden]);
+            if pos >= sp.start && pos < sp.start.saturating_add(sp.n_tokens) {
+                let off = (pos - sp.start).checked_mul(sp.out_hidden)?;
+                let end = off.checked_add(sp.out_hidden)?;
+                return sp.embeds.get(off..end);
             }
         }
         None
@@ -617,15 +636,15 @@ impl PromptMultimodal {
         }
     }
 
-    /// True if any token in `[start .. start + len)` has non-uniform `[t, h, w]` or differs from `pos + rope_delta`.
-    pub fn chunk_needs_mrope(&self, start: usize, len: usize) -> bool {
+    /// True if any token in `[start .. start + len)` has non-uniform `[t, h, w]` or differs
+    /// from the model's current scalar RoPE position `pos + current_rope_delta`.
+    pub fn chunk_needs_mrope(&self, start: usize, len: usize, current_rope_delta: i32) -> bool {
         if self.mrope_positions.is_empty() {
             return false;
         }
-        let end = (start + len).min(self.mrope_positions.len());
-        for pos in start..end {
-            let p = self.mrope_positions[pos];
-            let scalar = ((pos as i64) + (self.rope_delta as i64)).max(0) as u32;
+        for pos in start..start + len {
+            let p = self.mrope_at(pos);
+            let scalar = ((pos as i64) + (current_rope_delta as i64)).max(0) as u32;
             if p[0] != scalar || p[1] != scalar || p[2] != scalar {
                 return true;
             }
@@ -903,12 +922,23 @@ impl VisionEncoder {
 
         // 5. Bind all checkpoint weights (zero-copy mmap pointers!) and execute single-CB Metal ViT
         let pfx = self.cfg.prefix;
-        let tensor = |name: &str| -> Result<VisionTensor, String> {
+        let tensor = |name: &str, expected_elems: usize| -> Result<VisionTensor, String> {
             let (dt, _, raw) = c.raw_tensor(name)?;
+            let dt_code = vision_dtype(dt)?;
+            let eb = dtype_bytes(dt)?;
+            let expected_bytes = expected_elems
+                .checked_mul(eb)
+                .ok_or_else(|| format!("vision tensor {name} size overflow"))?;
+            if raw.len() != expected_bytes {
+                return Err(format!(
+                    "vision tensor {name}: byte length {} != expected {expected_bytes}",
+                    raw.len()
+                ));
+            }
             Ok(VisionTensor {
                 ptr: raw.as_ptr(),
                 bytes: raw.len(),
-                dtype: vision_dtype(dt)?,
+                dtype: dt_code,
                 pad: 0,
             })
         };
@@ -919,30 +949,35 @@ impl VisionEncoder {
             dtype: *pw_dt,
             pad: 0,
         };
-        let patch_b = tensor(&format!("{pfx}.patch_embed.proj.bias"))?;
+        let inter = self.cfg.intermediate_size;
+        let merge_dim = hidden
+            .checked_mul(ms * ms)
+            .ok_or("vision merge_dim overflow")?;
+        let out_h = self.cfg.out_hidden_size;
+        let patch_b = tensor(&format!("{pfx}.patch_embed.proj.bias"), hidden)?;
         let mut blocks = Vec::with_capacity(self.cfg.depth);
         for l in 0..self.cfg.depth {
             blocks.push(VisionBlockDesc {
-                norm1_w: tensor(&format!("{pfx}.blocks.{l}.norm1.weight"))?,
-                norm1_b: tensor(&format!("{pfx}.blocks.{l}.norm1.bias"))?,
-                qkv_w: tensor(&format!("{pfx}.blocks.{l}.attn.qkv.weight"))?,
-                qkv_b: tensor(&format!("{pfx}.blocks.{l}.attn.qkv.bias"))?,
-                proj_w: tensor(&format!("{pfx}.blocks.{l}.attn.proj.weight"))?,
-                proj_b: tensor(&format!("{pfx}.blocks.{l}.attn.proj.bias"))?,
-                norm2_w: tensor(&format!("{pfx}.blocks.{l}.norm2.weight"))?,
-                norm2_b: tensor(&format!("{pfx}.blocks.{l}.norm2.bias"))?,
-                fc1_w: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc1.weight"))?,
-                fc1_b: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc1.bias"))?,
-                fc2_w: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc2.weight"))?,
-                fc2_b: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc2.bias"))?,
+                norm1_w: tensor(&format!("{pfx}.blocks.{l}.norm1.weight"), hidden)?,
+                norm1_b: tensor(&format!("{pfx}.blocks.{l}.norm1.bias"), hidden)?,
+                qkv_w: tensor(&format!("{pfx}.blocks.{l}.attn.qkv.weight"), 3 * hidden * hidden)?,
+                qkv_b: tensor(&format!("{pfx}.blocks.{l}.attn.qkv.bias"), 3 * hidden)?,
+                proj_w: tensor(&format!("{pfx}.blocks.{l}.attn.proj.weight"), hidden * hidden)?,
+                proj_b: tensor(&format!("{pfx}.blocks.{l}.attn.proj.bias"), hidden)?,
+                norm2_w: tensor(&format!("{pfx}.blocks.{l}.norm2.weight"), hidden)?,
+                norm2_b: tensor(&format!("{pfx}.blocks.{l}.norm2.bias"), hidden)?,
+                fc1_w: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc1.weight"), inter * hidden)?,
+                fc1_b: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc1.bias"), inter)?,
+                fc2_w: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc2.weight"), hidden * inter)?,
+                fc2_b: tensor(&format!("{pfx}.blocks.{l}.mlp.linear_fc2.bias"), hidden)?,
             });
         }
-        let merger_norm_w = tensor(&format!("{pfx}.merger.norm.weight"))?;
-        let merger_norm_b = tensor(&format!("{pfx}.merger.norm.bias"))?;
-        let merger_fc1_w = tensor(&format!("{pfx}.merger.linear_fc1.weight"))?;
-        let merger_fc1_b = tensor(&format!("{pfx}.merger.linear_fc1.bias"))?;
-        let merger_fc2_w = tensor(&format!("{pfx}.merger.linear_fc2.weight"))?;
-        let merger_fc2_b = tensor(&format!("{pfx}.merger.linear_fc2.bias"))?;
+        let merger_norm_w = tensor(&format!("{pfx}.merger.norm.weight"), hidden)?;
+        let merger_norm_b = tensor(&format!("{pfx}.merger.norm.bias"), hidden)?;
+        let merger_fc1_w = tensor(&format!("{pfx}.merger.linear_fc1.weight"), merge_dim * merge_dim)?;
+        let merger_fc1_b = tensor(&format!("{pfx}.merger.linear_fc1.bias"), merge_dim)?;
+        let merger_fc2_w = tensor(&format!("{pfx}.merger.linear_fc2.weight"), out_h * merge_dim)?;
+        let merger_fc2_b = tensor(&format!("{pfx}.merger.linear_fc2.bias"), out_h)?;
 
         let cu_seqlens = [0u32, seq_len as u32];
         let desc = VisionEncodeDesc {
@@ -1717,5 +1752,71 @@ mod tests {
 
         let max_err = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-2, "BF16 NAX Metal vision mismatch: max_err={max_err}");
+    }
+
+    #[test]
+    fn chunk_needs_mrope_tracks_active_model_rope_delta() {
+        let span = ImageSpan {
+            start: 2,
+            grid_thw: [1, 8, 8],
+            n_tokens: 16,
+            out_hidden: 4,
+            hash: 42,
+            embeds: Arc::new(vec![0.0; 16 * 4]),
+        };
+        // 2 prefix text + 16 image tokens (4x4 merged grid, advances cur_pos by 4) + 6 trailing text = 24
+        let mm = PromptMultimodal::build(24, vec![span], 2, [11, 11, 10], true, 32);
+        assert_eq!(mm.rope_delta, -12);
+        // Trailing text [18..24) in a later prefill slab while model rope_delta is still 0
+        // MUST use MRoPE so tokens get positions 6..12 instead of 18..24.
+        assert!(mm.chunk_needs_mrope(18, 6, 0));
+        // Once model rope_delta is updated to mm.rope_delta (-12), trailing text matches scalar RoPE.
+        assert!(!mm.chunk_needs_mrope(18, 6, mm.rope_delta));
+        // Prefix text before the image matches scalar RoPE at delta 0, not at delta -12.
+        assert!(!mm.chunk_needs_mrope(0, 2, 0));
+        assert!(mm.chunk_needs_mrope(0, 2, mm.rope_delta));
+        // Image span itself always needs 3D MRoPE regardless of scalar delta.
+        assert!(mm.chunk_needs_mrope(2, 16, 0));
+        assert!(mm.chunk_needs_mrope(2, 16, mm.rope_delta));
+    }
+
+    #[test]
+    fn vision_rejects_overflow_resize_and_invalid_native_dims() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+            0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        // Absurd target dimensions must fail cleanly rather than overflowing tw * th * 4.
+        assert!(decode_and_resize_rgb(PNG_1X1, 100_000, 100_000).is_err());
+
+        // emlx_vision_encode must reject heads == 0 / heads * head_dim != hidden cleanly.
+        let empty = VisionTensor { ptr: std::ptr::null(), bytes: 0, dtype: 0, pad: 0 };
+        let blk = VisionBlockDesc {
+            norm1_w: empty, norm1_b: empty, qkv_w: empty, qkv_b: empty,
+            proj_w: empty, proj_b: empty, norm2_w: empty, norm2_b: empty,
+            fc1_w: empty, fc1_b: empty, fc2_w: empty, fc2_b: empty,
+        };
+        let cu = [0u32, 4u32];
+        let desc = VisionEncodeDesc {
+            seq_len: 4, patch_dim: 16, hidden: 32, intermediate: 64,
+            heads: 0, head_dim: 16, merge_size: 2, out_hidden: 16,
+            depth: 1, num_segs: 1, eps: 1e-6, pad: 0,
+            patches: std::ptr::null(), pos_embeds: std::ptr::null(),
+            freqs: std::ptr::null(), cu_seqlens: cu.as_ptr(),
+            patch_w: empty, patch_b: empty, blocks: &blk,
+            merger_norm_w: empty, merger_norm_b: empty,
+            merger_fc1_w: empty, merger_fc1_b: empty,
+            merger_fc2_w: empty, merger_fc2_b: empty,
+        };
+        let mut out = vec![0.0f32; 16];
+        let mut err = [0u8; 512];
+        let ok = unsafe {
+            emlx_vision_encode(VISION_SHADER.as_ptr().cast(), &desc, out.as_mut_ptr(), err.as_mut_ptr().cast(), err.len())
+        };
+        assert!(!ok, "expected emlx_vision_encode to reject heads == 0");
     }
 }

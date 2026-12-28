@@ -1520,7 +1520,10 @@ fn serves_standalone_rax_checkpoint_with_xerxes_harness() {
     assert_eq!(st, 200, "body={body}");
     assert!(hdr.contains("text/event-stream"));
     assert!(body.contains("event: response.created"), "body={body}");
-    assert!(body.contains("event: response.completed"), "body={body}");
+    assert!(
+        body.contains("event: response.completed") || body.contains("event: response.incomplete"),
+        "body={body}"
+    );
 
     // 2c. Full org/repo model ID on `GET /v1/models/<org>/<repo>`.
     let (st, _, body) = http_call(addr, "GET", "/v1/models/erfanzar/Qwen4-rax", None);
@@ -1822,4 +1825,766 @@ fn companion_draft_prefers_dflash2_over_mtp_when_both_present() {
         fallback.companion_draft.as_deref(),
         Some(root.join("mtp.safetensors").as_path())
     );
+}
+
+#[test]
+fn cli_byte_size_overflow_legacy_generation_and_lookahead_zero_disables_draft() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+    // Float byte size overflow boundary: `2^64` (`16777216.0t`) must fail, not saturate to u64::MAX.
+    assert!(parse_byte_size("--shared-cache-mib", "16777216.0t", true).is_err());
+    assert!(parse_byte_size("--shared-cache-mib", "16777216t", true).is_err());
+    assert!(parse_byte_size("--shared-cache-mib", "17179869184.0g", true).is_err());
+    assert!(parse_byte_size("--shared-cache-mib", "-0.0g", true).is_err());
+    assert_eq!(
+        parse_byte_size("--shared-cache-mib", "16777215.0t", true).unwrap(),
+        16_777_215u64 << 40
+    );
+
+    // Legacy generation accepts flags before positional model, `-m` as another flag's value, and `--`.
+    let g1 = parse_cli_args(&s(&["generate", "--quant", "mxfp4", "./my-model", "hello", "8"])).unwrap();
+    assert_eq!(
+        g1,
+        CliCommand::LegacyGeneration {
+            cmd: "generate".into(),
+            model: "./my-model".into(),
+            rest: s(&["--quant", "mxfp4", "hello", "8"]),
+        }
+    );
+    let g2 = parse_cli_args(&s(&["generate", "./my-model", "--draft", "-m", "hello", "8"])).unwrap();
+    assert_eq!(
+        g2,
+        CliCommand::LegacyGeneration {
+            cmd: "generate".into(),
+            model: "./my-model".into(),
+            rest: s(&["--draft", "-m", "hello", "8"]),
+        }
+    );
+    let g3 = parse_cli_args(&s(&["generate", "./my-model", "--", "-prompt", "8"])).unwrap();
+    assert_eq!(
+        g3,
+        CliCommand::LegacyGeneration {
+            cmd: "generate".into(),
+            model: "./my-model".into(),
+            rest: s(&["--", "-prompt", "8"]),
+        }
+    );
+    let g4 = parse_cli_args(&s(&["generate", "--", "--model", "hello", "8"])).unwrap();
+    assert_eq!(
+        g4,
+        CliCommand::LegacyGeneration {
+            cmd: "generate".into(),
+            model: "--model".into(),
+            rest: s(&["--", "hello", "8"]),
+        }
+    );
+
+    // Explicit `--lookahead 0` disables auto-attached/resolved draft in ServerConfig.
+    let CliCommand::Serve(sa) =
+        parse_cli_args(&s(&["serve", "--model", "./m", "--lookahead", "0"])).unwrap()
+    else {
+        panic!("expected Serve");
+    };
+    let scfg = sa.into_server_config(
+        PathBuf::from("./m"),
+        "m".into(),
+        Some(PathBuf::from("./m/draft")),
+    );
+    assert_eq!(scfg.lookahead, 0);
+    assert!(scfg.lookahead_explicit);
+    assert!(scfg.draft_dir.is_none());
+}
+
+#[test]
+fn rax_rejects_asset_path_traversal_tampered_manifests_and_roundtrips_extended_dtypes() {
+    let tmp = TempDir::new("rax-security");
+    let good_path = tmp.path().join("good.rax");
+
+    // 1. RaxWriter rejects invalid asset names and invalid shard metadata.
+    assert!(RaxWriter::create_shard(&good_path, 0, 0, false).is_err());
+    assert!(RaxWriter::create_shard(&good_path, 2, 2, true).is_err());
+
+    let mut writer = RaxWriter::create(&good_path).unwrap();
+    assert!(writer.add_asset("../../etc/evil", b"nope").is_err());
+    assert!(writer.add_asset("", b"nope").is_err());
+    assert!(writer.add_asset("sub/file.json", b"nope").is_err());
+
+    // Roundtrip safetensors 0.7 extended dtypes (F4, F8_E8M0, C64).
+    writer
+        .add_raw_tensor("f4_w", Dtype::F4, &[4, 8], &[0x12u8; 16])
+        .unwrap();
+    writer
+        .add_raw_tensor("e8m0_s", Dtype::F8_E8M0, &[4], &[127u8; 4])
+        .unwrap();
+    writer
+        .add_raw_tensor("c64_v", Dtype::C64, &[2], &[0u8; 16])
+        .unwrap();
+    writer.add_asset("config.json", br#"{"model_type":"test"}"#).unwrap();
+    writer.finish().unwrap();
+
+    let reader = unsafe { RaxReader::open(&good_path) }.unwrap();
+    reader.verify().unwrap();
+    assert_eq!(reader.tensor_bytes("f4_w").unwrap(), &[0x12u8; 16]);
+    assert_eq!(reader.tensor_bytes("e8m0_s").unwrap(), &[127u8; 4]);
+    assert_eq!(reader.tensor_bytes("c64_v").unwrap(), &[0u8; 16]);
+
+    // 2. Crafted .rax binary with valid SHA-256 header containing path-traversal asset name
+    //    must be rejected immediately by `RaxReader::open`.
+    let raw = fs::read(&good_path).unwrap();
+    let hdr_off = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    let hdr_len = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
+    let data_off = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
+    let mut hdr_json: Value = serde_json::from_slice(&raw[hdr_off..hdr_off + hdr_len]).unwrap();
+    let orig_asset = hdr_json["assets"]["config.json"].clone();
+    hdr_json["assets"] = json!({ "../../etc/evil": orig_asset });
+    let new_hdr_bytes = serde_json::to_vec(&hdr_json).unwrap();
+    let new_data_off = ((128 + new_hdr_bytes.len() + 255) & !255) as u64;
+    let payload = &raw[data_off..];
+    let new_file_size = new_data_off + payload.len() as u64;
+    let mut crafted = vec![0u8; new_data_off as usize];
+    crafted[..128].copy_from_slice(&raw[..128]);
+    crafted[24..32].copy_from_slice(&(new_hdr_bytes.len() as u64).to_le_bytes());
+    crafted[32..40].copy_from_slice(&new_data_off.to_le_bytes());
+    crafted[48..56].copy_from_slice(&new_file_size.to_le_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(&new_hdr_bytes);
+    crafted[64..96].copy_from_slice(&hasher.finalize());
+    crafted[128..128 + new_hdr_bytes.len()].copy_from_slice(&new_hdr_bytes);
+    crafted.extend_from_slice(payload);
+
+    let evil_path = tmp.path().join("evil-asset.rax");
+    fs::write(&evil_path, &crafted).unwrap();
+    let err = unsafe { RaxReader::open(&evil_path) }.err().expect("must reject traversal asset");
+    assert!(err.contains("invalid .rax asset name"), "err={err}");
+
+    // 3. Truncated / corrupt headers must return Err without panicking.
+    let trunc = tmp.path().join("trunc.rax");
+    fs::write(&trunc, b"RAX\0INFRshort").unwrap();
+    assert!(unsafe { RaxReader::open(&trunc) }.is_err());
+
+    // 4. Sharded manifest consistency checks: mismatched payload_sha256, total_tensors, tensor_map,
+    //    and incomplete sharded directory without manifest.rax.json.
+    let st_dir = tmp.path().join("src-st");
+    write_tiny_safetensors_checkpoint(&st_dir);
+    let sharded = tmp.path().join("sharded");
+    pack_checkpoint(
+        &st_dir,
+        &sharded,
+        &PackOptions {
+            quant: Some(QuantFormat::MxFp8),
+            min_rows: 16,
+            min_cols: 64,
+            shard_size_bytes: Some(16 * 1024),
+            ..PackOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    let manifest_p = sharded.join("manifest.rax.json");
+    let orig_manifest: Value = serde_json::from_slice(&fs::read(&manifest_p).unwrap()).unwrap();
+
+    // Tampered payload_sha256 in manifest
+    let mut bad_sha = orig_manifest.clone();
+    bad_sha["shards"][0]["payload_sha256"] = json!("0".repeat(64));
+    fs::write(&manifest_p, serde_json::to_vec(&bad_sha).unwrap()).unwrap();
+    assert!(unsafe { RaxReader::open(&sharded) }.is_err());
+
+    // Tampered total_tensors
+    let mut bad_cnt = orig_manifest.clone();
+    bad_cnt["total_tensors"] = json!(9999);
+    fs::write(&manifest_p, serde_json::to_vec(&bad_cnt).unwrap()).unwrap();
+    assert!(unsafe { RaxReader::open(&sharded) }.is_err());
+
+    // Tampered tensor_map pointing to wrong shard
+    let mut bad_map = orig_manifest.clone();
+    if let Some((k, v)) = bad_map["tensor_map"].as_object_mut().unwrap().iter_mut().next() {
+        let cur = v.as_u64().unwrap();
+        *v = json!(cur + 1);
+        let _ = k;
+    }
+    fs::write(&manifest_p, serde_json::to_vec(&bad_map).unwrap()).unwrap();
+    assert!(unsafe { RaxReader::open(&sharded) }.is_err());
+
+    // Incomplete sharded directory (single shard of multi-shard set without manifest.rax.json)
+    let partial_dir = tmp.path().join("incomplete-shard");
+    fs::create_dir_all(&partial_dir).unwrap();
+    let first_shard = orig_manifest["shards"][0]["filename"].as_str().unwrap();
+    fs::copy(sharded.join(first_shard), partial_dir.join(first_shard)).unwrap();
+    let partial_err = unsafe { RaxReader::open(&partial_dir) }
+        .err()
+        .expect("must reject single shard from multi-shard set when manifest missing");
+    assert!(partial_err.contains("incomplete sharded"), "err={partial_err}");
+}
+
+#[test]
+fn rax_pack_sharded_bundles_dflash2_draft_and_avoids_self_copy_truncation() {
+    let tmp = TempDir::new("rax-pack-draft");
+    let src = tmp.path().join("src");
+    write_tiny_safetensors_checkpoint(&src);
+    fs::create_dir_all(src.join("draft")).unwrap();
+    fs::write(
+        src.join("draft").join("config.json"),
+        json!({"dflash_config": {"block_size": 8}}).to_string(),
+    )
+    .unwrap();
+    fs::write(src.join("draft").join("model.safetensors"), b"draft-weights").unwrap();
+    fs::write(src.join("mtp.safetensors"), b"mtp-weights-12345").unwrap();
+
+    let dst = tmp.path().join("packed-sharded");
+    let rep = pack_checkpoint(
+        &src,
+        &dst,
+        &PackOptions {
+            quant: Some(QuantFormat::MxFp4),
+            min_rows: 16,
+            min_cols: 64,
+            shard_size_bytes: Some(256 * 1024),
+            ..PackOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(rep.is_sharded);
+    assert!(dst.join("draft").join("config.json").is_file());
+    assert_eq!(
+        fs::read(dst.join("draft").join("model.safetensors")).unwrap(),
+        b"draft-weights"
+    );
+    assert_eq!(fs::read(dst.join("mtp.safetensors")).unwrap(), b"mtp-weights-12345");
+
+    let rdr = unsafe { RaxReader::open(&dst) }.unwrap();
+    let dm = rdr.draft_meta().expect("draft_meta detected for bundled draft/");
+    assert_eq!(dm.kind, "dflash2");
+    assert_eq!(dm.companion_file.as_deref(), Some("draft"));
+    assert_eq!(dm.lookahead, Some(7));
+    let manifest = rdr.manifest().unwrap();
+    assert!(manifest.companion_files.contains_key("draft/config.json"));
+    assert!(manifest.companion_files.contains_key("draft/model.safetensors"));
+    assert!(manifest.companion_files.contains_key("mtp.safetensors"));
+
+    let resolved = resolve_model_spec(dst.to_str().unwrap(), &HfOptions::default()).unwrap();
+    assert_eq!(resolved.companion_draft.as_deref(), Some(dst.join("draft").as_path()));
+
+    // Repack in-place using non-identical path spellings (`dst` vs `dst/.`): must NOT truncate mtp/draft!
+    let alt_dst = dst.join(".");
+    pack_checkpoint(
+        &dst,
+        &alt_dst,
+        &PackOptions {
+            quant: None,
+            min_rows: 16,
+            min_cols: 64,
+            shard_size_bytes: Some(256 * 1024),
+            ..PackOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst.join("mtp.safetensors")).unwrap(), b"mtp-weights-12345");
+    assert_eq!(
+        fs::read(dst.join("draft").join("model.safetensors")).unwrap(),
+        b"draft-weights"
+    );
+}
+
+#[test]
+fn hf_retries_429_skips_100_continue_validates_resume_range_and_multipart_completeness() {
+    let tmp = TempDir::new("hf-edge");
+
+    // 1. Cache lookup rejects path traversal in manifest.rax.json and model.safetensors.index.json.
+    let cache_root = tmp.path().join("hf-cache");
+    let snap = repo_cache_dir(&cache_root, "org/evil")
+        .join("snapshots")
+        .join("0123456789abcdef0123456789abcdef01234567");
+    fs::create_dir_all(&snap).unwrap();
+    fs::create_dir_all(repo_cache_dir(&cache_root, "org/evil").join("refs")).unwrap();
+    fs::write(
+        repo_cache_dir(&cache_root, "org/evil").join("refs").join("main"),
+        "0123456789abcdef0123456789abcdef01234567",
+    )
+    .unwrap();
+    fs::write(snap.join("config.json"), r#"{"model_type":"test"}"#).unwrap();
+    fs::write(snap.join("tokenizer.json"), "{}").unwrap();
+    fs::write(snap.parent().unwrap().join("outside.safetensors"), b"x").unwrap();
+    fs::write(
+        snap.join("model.safetensors.index.json"),
+        json!({"weight_map": {"w": "../outside.safetensors"}}).to_string(),
+    )
+    .unwrap();
+    assert!(
+        try_resolve_cached(&cache_root, "org/evil", "main", None, None).is_none(),
+        "index traversal must not resolve as cached checkpoint"
+    );
+
+    // 2. Companion draft detection works for `.rax`-only dir with `mtp.safetensors` AND `.rax` inside `draft/`.
+    let ink_rax_dir = tmp.path().join("ink-rax-dir");
+    fs::create_dir_all(&ink_rax_dir).unwrap();
+    let mut iw = RaxWriter::create(&ink_rax_dir.join("model.rax")).unwrap();
+    iw.set_config(json!({"model_type": "inkling2_loop", "mtp_config": {"hidden_size": 64}}));
+    iw.add_raw_tensor("t", Dtype::F32, &[1], &1.0f32.to_le_bytes())
+        .unwrap();
+    iw.finish().unwrap();
+    fs::write(ink_rax_dir.join("mtp.safetensors"), b"stub").unwrap();
+    let res_mtp = resolve_model_spec(ink_rax_dir.to_str().unwrap(), &HfOptions::default()).unwrap();
+    assert_eq!(
+        res_mtp.companion_draft.as_deref(),
+        Some(ink_rax_dir.join("mtp.safetensors").as_path())
+    );
+
+    let draft_rax_dir = ink_rax_dir.join("draft");
+    fs::create_dir_all(&draft_rax_dir).unwrap();
+    let mut dw = RaxWriter::create(&draft_rax_dir.join("draft.rax")).unwrap();
+    dw.set_config(json!({"dflash_config": {"block_size": 8}}));
+    dw.add_raw_tensor("t", Dtype::F32, &[1], &1.0f32.to_le_bytes())
+        .unwrap();
+    dw.finish().unwrap();
+    let res_df = resolve_model_spec(ink_rax_dir.to_str().unwrap(), &HfOptions::default()).unwrap();
+    assert_eq!(res_df.companion_draft.as_deref(), Some(draft_rax_dir.as_path()));
+
+    // 3. Mock server exercising: 429 Retry-After:0 retry, 416 oversized .incomplete recovery,
+    //    206 Content-Range start mismatch rejection, 100 Continue on PUT, same-origin completion auth,
+    //    and truncated multipart part-list rejection!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let payload = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    let payload_sha = format!("{:x}", hasher.finalize());
+
+    #[derive(Default)]
+    struct EdgeState {
+        api_hits: usize,
+        bad_range_mode: bool,
+        missing_range_206_mode: bool,
+        excessive_1xx_mode: bool,
+        truncated_mp_mode: bool,
+        completion_auth: Option<String>,
+        put_received_100: bool,
+    }
+    let state = Arc::new(Mutex::new(EdgeState::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st_c = Arc::clone(&state);
+    let stop_c = Arc::clone(&stop);
+    let payload_c = payload.clone();
+    let sha_c = payload_sha.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut hdrs = HashMap::new();
+                    let mut clen = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let t = h.trim_end_matches(['\r', '\n']);
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vl = v.trim().to_owned();
+                            if kl == "content-length" {
+                                clen = vl.parse().unwrap_or(0);
+                            }
+                            hdrs.insert(kl, vl);
+                        }
+                    }
+                    let mut body = vec![0u8; clen];
+                    if clen > 0 {
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let send = |s: &mut TcpStream, code: u16, reason: &str, extra: &[(&str, String)], data: &[u8]| {
+                        let mut r = format!(
+                            "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            data.len()
+                        );
+                        for (k, v) in extra {
+                            r.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        r.push_str("\r\n");
+                        let _ = s.write_all(r.as_bytes());
+                        if !data.is_empty() {
+                            let _ = s.write_all(data);
+                        }
+                        let _ = s.flush();
+                    };
+
+                    if method == "GET" && path.starts_with("/api/models/") {
+                        let mut st = st_c.lock().unwrap();
+                        st.api_hits += 1;
+                        if st.api_hits == 1 {
+                            send(
+                                &mut stream,
+                                429,
+                                "Too Many Requests",
+                                &[("Retry-After", "0".into())],
+                                b"slow down",
+                            );
+                            continue;
+                        }
+                        let resp = json!({
+                            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "siblings": [{"rfilename": "model.rax"}]
+                        })
+                        .to_string();
+                        send(&mut stream, 200, "OK", &[("Content-Type", "application/json".into())], resp.as_bytes());
+                    } else if method == "HEAD" && path.contains("/resolve/") {
+                        // Omit X-Linked-Size to test 416 oversized .incomplete recovery!
+                        send(
+                            &mut stream,
+                            302,
+                            "Found",
+                            &[
+                                ("Location", format!("http://{addr}/blob")),
+                                ("X-Linked-Etag", format!("\"{sha_c}\"")),
+                            ],
+                            &[],
+                        );
+                    } else if method == "GET" && path.contains("/resolve/") {
+                        send(
+                            &mut stream,
+                            302,
+                            "Found",
+                            &[("Location", format!("http://{addr}/blob"))],
+                            &[],
+                        );
+                    } else if method == "GET" && path == "/blob" {
+                        let (bad_range, missing_range_206, excessive_1xx) = {
+                            let st = st_c.lock().unwrap();
+                            (st.bad_range_mode, st.missing_range_206_mode, st.excessive_1xx_mode)
+                        };
+                        if excessive_1xx {
+                            for _ in 0..10 {
+                                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                            }
+                            let _ = stream.flush();
+                            send(&mut stream, 200, "OK", &[], &payload_c);
+                            continue;
+                        }
+                        if let Some(range) = hdrs.get("range") {
+                            if missing_range_206 {
+                                // Misbehaving server sends 206 with no Content-Range header!
+                                send(&mut stream, 206, "Partial Content", &[], &payload_c);
+                                continue;
+                            }
+                            if bad_range {
+                                // Misbehaving server ignores requested start and sends bytes 0-..
+                                send(
+                                    &mut stream,
+                                    206,
+                                    "Partial Content",
+                                    &[(
+                                        "Content-Range",
+                                        format!("bytes 0-{}/{}", payload_c.len() - 1, payload_c.len()),
+                                    )],
+                                    &payload_c,
+                                );
+                                continue;
+                            }
+                            let start: usize = range
+                                .strip_prefix("bytes=")
+                                .and_then(|s| s.strip_suffix('-'))
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            if start >= payload_c.len() {
+                                send(
+                                    &mut stream,
+                                    416,
+                                    "Range Not Satisfiable",
+                                    &[("Content-Range", format!("bytes */{}", payload_c.len()))],
+                                    b"",
+                                );
+                                continue;
+                            }
+                        }
+                        send(&mut stream, 200, "OK", &[], &payload_c);
+                    } else if method == "POST" && path == "/api/repos/create" {
+                        send(&mut stream, 200, "OK", &[("Content-Type", "application/json".into())], b"{}");
+                    } else if method == "POST" && path.contains("/preupload/") {
+                        let resp = json!({
+                            "files": [{"path": "weights.rax", "uploadMode": "lfs", "shouldIgnore": false}]
+                        })
+                        .to_string();
+                        send(&mut stream, 200, "OK", &[("Content-Type", "application/json".into())], resp.as_bytes());
+                    } else if method == "POST" && path.ends_with("/info/lfs/objects/batch") {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let oid = v["objects"][0]["oid"].as_str().unwrap();
+                        let size = v["objects"][0]["size"].as_u64().unwrap();
+                        let trunc = st_c.lock().unwrap().truncated_mp_mode;
+                        let header = if trunc {
+                            // Deliberately omit part 2 for a 36-byte file with chunk_size=20!
+                            json!({
+                                "chunk_size": "20",
+                                "1": format!("http://{addr}/mp/1")
+                            })
+                        } else {
+                            json!({
+                                "chunk_size": "20",
+                                "1": format!("http://{addr}/mp/1"),
+                                "2": format!("http://{addr}/mp/2")
+                            })
+                        };
+                        let resp = json!({
+                            "transfer": "multipart",
+                            "objects": [{
+                                "oid": oid,
+                                "size": size,
+                                "actions": {
+                                    "upload": {
+                                        "href": format!("http://{addr}/mp-done"),
+                                        "header": header
+                                    }
+                                }
+                            }]
+                        })
+                        .to_string();
+                        send(&mut stream, 200, "OK", &[("Content-Type", "application/vnd.git-lfs+json".into())], resp.as_bytes());
+                    } else if method == "PUT" && path.starts_with("/mp/") {
+                        // Send HTTP/1.1 100 Continue interim response before final 200 OK!
+                        st_c.lock().unwrap().put_received_100 = true;
+                        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        let _ = stream.flush();
+                        send(&mut stream, 200, "OK", &[("ETag", "\"part-etag\"".into())], b"");
+                    } else if method == "POST" && path == "/mp-done" {
+                        st_c.lock().unwrap().completion_auth = hdrs.get("authorization").cloned();
+                        send(&mut stream, 200, "OK", &[], b"");
+                    } else if method == "POST" && path.contains("/commit/") {
+                        send(&mut stream, 200, "OK", &[("Content-Type", "application/json".into())], br#"{"commitOid":"ok1"}"#);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 3a. Oversized `.incomplete` + 429 retry recovers cleanly and downloads exact payload!
+    let dl_cache = tmp.path().join("dl-cache");
+    let blobs = repo_cache_dir(&dl_cache, "org/retry-test").join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(blobs.join(format!("{payload_sha}.incomplete")), vec![0xFFu8; payload.len() + 10]).unwrap();
+    let opts = HfOptions {
+        endpoint: Some(format!("http://{addr}")),
+        cache_dir: Some(dl_cache.clone()),
+        token: Some("tok".into()),
+        offline: false,
+        preferred_quant: None,
+        show_progress: false,
+    };
+    let res = resolve_model_spec("org/retry-test", &opts).unwrap();
+    let downloaded_file = if res.model_path.is_dir() {
+        res.model_path.join("model.rax")
+    } else {
+        res.model_path.clone()
+    };
+    assert_eq!(fs::read(&downloaded_file).unwrap(), payload);
+    assert!(state.lock().unwrap().api_hits >= 2, "expected 429 retry");
+
+    // 3b. Bad 206 Content-Range start mismatch must error rather than corrupting `.incomplete`.
+    state.lock().unwrap().bad_range_mode = true;
+    let dl_cache2 = tmp.path().join("dl-cache-bad-range");
+    let blobs2 = repo_cache_dir(&dl_cache2, "org/bad-range").join("blobs");
+    fs::create_dir_all(&blobs2).unwrap();
+    fs::write(blobs2.join(format!("{payload_sha}.incomplete")), &payload[..10]).unwrap();
+    let opts2 = HfOptions {
+        endpoint: Some(format!("http://{addr}")),
+        cache_dir: Some(dl_cache2),
+        token: Some("tok".into()),
+        offline: false,
+        preferred_quant: None,
+        show_progress: false,
+    };
+    let bad_err = resolve_model_spec("org/bad-range", &opts2).unwrap_err();
+    assert!(bad_err.contains("Content-Range start"), "err={bad_err}");
+
+    // 3b2. 206 Partial Content with missing Content-Range header must fail, not corrupt `.incomplete`.
+    {
+        let mut st = state.lock().unwrap();
+        st.bad_range_mode = false;
+        st.missing_range_206_mode = true;
+    }
+    let dl_cache_missing = tmp.path().join("dl-cache-missing-cr");
+    let blobs_missing = repo_cache_dir(&dl_cache_missing, "org/missing-cr").join("blobs");
+    fs::create_dir_all(&blobs_missing).unwrap();
+    fs::write(blobs_missing.join(format!("{payload_sha}.incomplete")), &payload[..10]).unwrap();
+    let opts_missing = HfOptions {
+        endpoint: Some(format!("http://{addr}")),
+        cache_dir: Some(dl_cache_missing),
+        token: Some("tok".into()),
+        offline: false,
+        preferred_quant: None,
+        show_progress: false,
+    };
+    let missing_err = resolve_model_spec("org/missing-cr", &opts_missing).unwrap_err();
+    assert!(
+        missing_err.contains("missing or invalid Content-Range"),
+        "err={missing_err}"
+    );
+
+    // 3b3. Excessive 1xx interim responses (> 8) must fail cleanly rather than hanging forever.
+    {
+        let mut st = state.lock().unwrap();
+        st.missing_range_206_mode = false;
+        st.excessive_1xx_mode = true;
+    }
+    let dl_cache_1xx = tmp.path().join("dl-cache-1xx");
+    let opts_1xx = HfOptions {
+        endpoint: Some(format!("http://{addr}")),
+        cache_dir: Some(dl_cache_1xx),
+        token: Some("tok".into()),
+        offline: false,
+        preferred_quant: None,
+        show_progress: false,
+    };
+    let err_1xx = resolve_model_spec("org/too-many-1xx", &opts_1xx).unwrap_err();
+    assert!(err_1xx.contains("too many 1xx interim"), "err={err_1xx}");
+    state.lock().unwrap().excessive_1xx_mode = false;
+
+    // 3c. Truncated multipart part list must fail cleanly instead of completing partial upload!
+    let up_dir = tmp.path().join("up-mp");
+    fs::create_dir_all(&up_dir).unwrap();
+    fs::write(up_dir.join("weights.rax"), &payload).unwrap();
+    state.lock().unwrap().truncated_mp_mode = true;
+    let mut push_opts = PushOptions::new("org/mp-test");
+    push_opts.endpoint = Some(format!("http://{addr}"));
+    push_opts.token = Some("hf_secret_mp".into());
+    push_opts.show_progress = false;
+    let mp_err = push_to_hub(&up_dir, &push_opts).unwrap_err();
+    assert!(mp_err.contains("expected 2"), "err={mp_err}");
+
+    // 3d. Complete multipart succeeds across 100 Continue and passes Bearer token to same-origin completion!
+    state.lock().unwrap().truncated_mp_mode = false;
+    let rep = push_to_hub(&up_dir, &push_opts).unwrap();
+    assert_eq!(rep.lfs_files, 1);
+    assert!(state.lock().unwrap().put_received_100);
+    assert_eq!(
+        state.lock().unwrap().completion_auth.as_deref(),
+        Some("Bearer hf_secret_mp")
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn harness_config_safety_yaml_flow_hash_bom_jsonc_permissions_and_ipv6_wildcard() {
+    let tmp = TempDir::new("harness-safety");
+
+    // 1. YAML flow mapping with `#` inside unquoted token must NOT wipe the rest of config.yaml!
+    let yaml_with_hash = "\u{FEFF}model: { default: org/model#v1, provider: openai }\napi_keys:\n  secret: keep-me\nskills:\n  auto_load: true\n";
+    let merged = inferrax::harness::upsert_yaml_top_section(
+        yaml_with_hash,
+        "model",
+        "model:\n  default: \"new\"\n",
+    );
+    assert!(merged.contains("api_keys:\n  secret: keep-me"), "merged={merged}");
+    assert!(merged.contains("skills:\n  auto_load: true"), "merged={merged}");
+    assert_eq!(merged.matches("model:").count(), 1, "merged={merged}");
+
+    // Column-0 sequence item with tab (`-\titem`) belongs to replaced section.
+    let yaml_tab_seq = "model:\n-\tlegacy\nkeep: true\n";
+    let merged_tab = inferrax::harness::upsert_yaml_top_section(
+        yaml_tab_seq,
+        "model",
+        "model:\n  default: \"m\"\n",
+    );
+    assert!(!merged_tab.contains("legacy"), "merged={merged_tab}");
+    assert!(merged_tab.contains("keep: true"), "merged={merged_tab}");
+
+    // 2. Wildcard IPv4 & IPv6 bind normalization.
+    for (raw, expected) in [
+        ("0.0.0.0:8080", "127.0.0.1:8080"),
+        ("[::]:8080", "[::1]:8080"),
+        ("[::0]:8080", "[::1]:8080"),
+        ("[0:0:0:0:0:0:0:0]:9000", "[::1]:9000"),
+        ("127.0.0.1:8080", "127.0.0.1:8080"),
+    ] {
+        let ctx = HarnessLaunchContext {
+            addr: raw.into(),
+            model_name: "m".into(),
+            max_model_len: 4096,
+            default_thinking: "high".into(),
+            supports_vision: false,
+            supports_thinking: false,
+            passthrough_args: vec![],
+            config_home_override: None,
+            binary_override: None,
+        };
+        assert_eq!(ctx.client_addr(), expected, "raw={raw}");
+    }
+
+    // 3. OpenCode refuses unterminated `/*` block comment and non-object `provider`.
+    let oc_unterm = tmp.path().join("oc-unterm");
+    fs::create_dir_all(&oc_unterm).unwrap();
+    let bad_jsonc = "{\"keep\": true} /* unterminated comment";
+    fs::write(oc_unterm.join("opencode.jsonc"), bad_jsonc).unwrap();
+    let mut ctx = HarnessLaunchContext {
+        addr: "127.0.0.1:8080".into(),
+        model_name: "m".into(),
+        max_model_len: 4096,
+        default_thinking: "high".into(),
+        supports_vision: false,
+        supports_thinking: false,
+        passthrough_args: vec![],
+        config_home_override: Some(oc_unterm.clone()),
+        binary_override: None,
+    };
+    assert!(OpenCodeHarness.configure(&ctx).is_err());
+    assert_eq!(fs::read_to_string(oc_unterm.join("opencode.jsonc")).unwrap(), bad_jsonc);
+
+    let oc_bad_prov = tmp.path().join("oc-bad-prov");
+    fs::create_dir_all(&oc_bad_prov).unwrap();
+    fs::write(oc_bad_prov.join("opencode.json"), r#"{"provider": ["unexpected"]}"#).unwrap();
+    ctx.config_home_override = Some(oc_bad_prov.clone());
+    assert!(OpenCodeHarness.configure(&ctx).is_err());
+    assert_eq!(
+        fs::read_to_string(oc_bad_prov.join("opencode.json")).unwrap(),
+        r#"{"provider": ["unexpected"]}"#
+    );
+
+    // 4. Xerxes handles UTF-8 BOM, refuses non-object `profiles`, and writes mode 0600 on Unix.
+    let x_bad = tmp.path().join("x-bad");
+    fs::create_dir_all(&x_bad).unwrap();
+    fs::write(x_bad.join("profiles.json"), r#"{"profiles": ["not-obj"]}"#).unwrap();
+    ctx.config_home_override = Some(x_bad.clone());
+    assert!(XerxesHarness.configure(&ctx).is_err());
+    assert_eq!(
+        fs::read_to_string(x_bad.join("profiles.json")).unwrap(),
+        r#"{"profiles": ["not-obj"]}"#
+    );
+
+    let x_bom = tmp.path().join("x-bom");
+    fs::create_dir_all(&x_bom).unwrap();
+    fs::write(
+        x_bom.join("profiles.json"),
+        "\u{FEFF}{\"active\":\"keep\",\"profiles\":{\"keep\":{\"provider\":\"anthropic\"}}}",
+    )
+    .unwrap();
+    ctx.config_home_override = Some(x_bom.clone());
+    let written = XerxesHarness.configure(&ctx).unwrap().unwrap();
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&written).unwrap()).unwrap();
+    assert_eq!(doc["profiles"]["keep"]["provider"], "anthropic");
+    assert_eq!(doc["active"], "inferrax");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&written).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "profiles.json must have 0600 permissions");
+    }
 }

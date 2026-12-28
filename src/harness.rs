@@ -141,6 +141,17 @@ pub struct HarnessLaunchContext {
 impl HarnessLaunchContext {
     /// Connectable client address (maps wildcard bind hosts like `0.0.0.0` / `[::]` to loopback).
     pub fn client_addr(&self) -> String {
+        if let Ok(sock) = self.addr.parse::<std::net::SocketAddr>() {
+            match sock {
+                std::net::SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                    return format!("127.0.0.1:{}", v4.port());
+                }
+                std::net::SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                    return format!("[::1]:{}", v6.port());
+                }
+                _ => return self.addr.clone(),
+            }
+        }
         if let Some(port) = self.addr.strip_prefix("0.0.0.0:") {
             format!("127.0.0.1:{port}")
         } else if let Some(port) = self.addr.strip_prefix("[::]:") {
@@ -466,10 +477,11 @@ impl Harness for XerxesHarness {
         let mut doc: Value = if path.is_file() {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("reading existing {}: {e}", path.display()))?;
+            let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
             if raw.trim().is_empty() {
                 json!({"active": null, "profiles": {}})
             } else {
-                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                let parsed: Value = serde_json::from_str(raw).map_err(|e| {
                     format!(
                         "refusing to overwrite invalid JSON in {}: {e} (fix or back up the file first)",
                         path.display()
@@ -488,8 +500,17 @@ impl Harness for XerxesHarness {
         };
 
         let obj = doc.as_object_mut().ok_or("invalid Xerxes profiles.json")?;
-        if !obj.get("profiles").is_some_and(Value::is_object) {
-            obj.insert("profiles".into(), Value::Object(Map::new()));
+        match obj.get("profiles") {
+            None | Some(Value::Null) => {
+                obj.insert("profiles".into(), Value::Object(Map::new()));
+            }
+            Some(Value::Object(_)) => {}
+            Some(_) => {
+                return Err(format!(
+                    "refusing to overwrite {}: expected 'profiles' to be a JSON object",
+                    path.display()
+                ));
+            }
         }
 
         let mut model_cap = Map::new();
@@ -881,7 +902,13 @@ impl Harness for OpenCodeHarness {
         let mut doc: Value = if path.is_file() {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("reading existing {}: {e}", path.display()))?;
-            let stripped = strip_jsonc(&raw);
+            let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+            let stripped = strip_jsonc(raw).map_err(|e| {
+                format!(
+                    "refusing to overwrite invalid JSON/JSONC in {}: {e} (fix or back up the file first)",
+                    path.display()
+                )
+            })?;
             if stripped.trim().is_empty() {
                 json!({})
             } else {
@@ -907,8 +934,17 @@ impl Harness for OpenCodeHarness {
         obj.entry("$schema".to_owned())
             .or_insert_with(|| json!("https://opencode.ai/config.json"));
         obj.insert("model".into(), json!(format!("inferrax/{}", ctx.model_name)));
-        if !obj.get("provider").is_some_and(Value::is_object) {
-            obj.insert("provider".into(), Value::Object(Map::new()));
+        match obj.get("provider") {
+            None | Some(Value::Null) => {
+                obj.insert("provider".into(), Value::Object(Map::new()));
+            }
+            Some(Value::Object(_)) => {}
+            Some(_) => {
+                return Err(format!(
+                    "refusing to overwrite {}: expected 'provider' to be a JSON object",
+                    path.display()
+                ));
+            }
         }
 
         let mut models = Map::new();
@@ -1150,13 +1186,29 @@ pub fn spawn_harness(
         cmd.env(k, v);
     }
 
+    if crate::interrupted() {
+        return Err(format!(
+            "interrupted before launching harness '{}'",
+            harness.name()
+        ));
+    }
+    struct ActiveChildGuard;
+    impl Drop for ActiveChildGuard {
+        fn drop(&mut self) {
+            ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+        }
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch {}: {e}", resolved_bin.display()))?;
     ACTIVE_CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
-    let wait_res = child.wait();
-    ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
-    let status = wait_res
+    let _child_guard = ActiveChildGuard;
+    if crate::interrupted() {
+        forward_signal_to_active_child(15);
+    }
+    let status = child
+        .wait()
         .map_err(|e| format!("waiting for {}: {e}", resolved_bin.display()))?;
     Ok((plan, status))
 }
@@ -1250,8 +1302,8 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC while
-/// leaving string literals intact.
-fn strip_jsonc(input: &str) -> String {
+/// leaving string literals intact. Fails on unterminated `/*` block comments.
+fn strip_jsonc(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
     let mut no_comments = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -1287,13 +1339,21 @@ fn strip_jsonc(input: &str) -> String {
         }
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 if bytes[i] == b'\n' {
                     no_comments.push('\n');
                 }
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            if !closed {
+                return Err("unterminated block comment `/*`".into());
+            }
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
@@ -1340,10 +1400,11 @@ fn strip_jsonc(input: &str) -> String {
         out.push(ch);
         j += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     // Follow existing symlinks so dotfile managers (Stow/Nix/chezmoi) aren't broken.
     let target = if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
@@ -1353,7 +1414,10 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     } else {
         path.to_path_buf()
     };
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let created_parent = !parent.exists();
     fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
     #[cfg(unix)]
@@ -1368,11 +1432,22 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         std::process::id()
     );
     let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, bytes).map_err(|e| format!("writing {}: {e}", tmp_path.display()))?;
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = open_opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("writing {}: {e}", tmp_path.display()));
     }
     fs::rename(&tmp_path, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
@@ -1430,6 +1505,7 @@ fn yaml_flow_delta(s: &str) -> isize {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut prev_ws = true;
     for ch in s.chars() {
         if in_double {
             if escaped {
@@ -1439,21 +1515,37 @@ fn yaml_flow_delta(s: &str) -> isize {
             } else if ch == '"' {
                 in_double = false;
             }
+            prev_ws = false;
             continue;
         }
         if in_single {
             if ch == '\'' {
                 in_single = false;
             }
+            prev_ws = false;
             continue;
         }
         match ch {
-            '#' => break,
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '{' | '[' => delta += 1,
-            '}' | ']' => delta -= 1,
-            _ => {}
+            // In YAML 1.2, `#` only introduces a comment at start-of-input or after whitespace.
+            '#' if prev_ws => break,
+            '"' => {
+                in_double = true;
+                prev_ws = false;
+            }
+            '\'' => {
+                in_single = true;
+                prev_ws = false;
+            }
+            '{' | '[' => {
+                delta += 1;
+                prev_ws = false;
+            }
+            '}' | ']' => {
+                delta -= 1;
+                prev_ws = false;
+            }
+            ' ' | '\t' => prev_ws = true,
+            _ => prev_ws = false,
         }
     }
     delta
@@ -1462,6 +1554,7 @@ fn yaml_flow_delta(s: &str) -> isize {
 /// Replace an existing top-level YAML block (`<key>:` plus its children) or append it,
 /// preserving unrelated sections, comments, and `...` document end markers.
 pub fn upsert_yaml_top_section(existing: &str, key: &str, replacement: &str) -> String {
+    let existing = existing.strip_prefix('\u{FEFF}').unwrap_or(existing);
     let lines: Vec<&str> = existing.lines().collect();
     let mut out = String::with_capacity(existing.len() + replacement.len() + 16);
     let mut replaced = false;
@@ -1473,7 +1566,8 @@ pub fn upsert_yaml_top_section(existing: &str, key: &str, replacement: &str) -> 
         let trimmed = line.trim();
         let is_doc_marker = trimmed == "..." || trimmed == "---";
         let is_col0 = !line.starts_with(' ') && !line.starts_with('\t');
-        let is_col0_seq_item = is_col0 && (trimmed == "-" || trimmed.starts_with("- "));
+        let is_col0_seq_item =
+            is_col0 && (trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t"));
         let is_top_level =
             is_col0 && !trimmed.is_empty() && !trimmed.starts_with('#') && !is_col0_seq_item;
 

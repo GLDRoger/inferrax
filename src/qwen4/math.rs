@@ -107,6 +107,36 @@ impl ShortConv {
         self.history.truncate((self.kernel - 1) * self.dilation);
     }
 
+    /// Persistent SSD export of the convolution history (weights come from the checkpoint).
+    /// `None` while a speculative window is open.
+    pub(super) fn put_state(&self, w: &mut crate::kv_store::MetaWriter) -> Option<()> {
+        if self.speculative != 0 { return None; }
+        w.usize(self.kernel).usize(self.dilation).usize(self.history.len());
+        for h in &self.history { w.f32s(h); }
+        Some(())
+    }
+
+    /// Read and validate a [`Self::put_state`] record for this checkpoint's convolution.
+    pub(super) fn parse_state(&self, r: &mut crate::kv_store::MetaReader<'_>) -> Option<VecDeque<Vec<f32>>> {
+        let (kernel, dilation, n) = (r.usize()?, r.usize()?, r.usize()?);
+        let channels = self.weights.len().checked_div(self.kernel)?;
+        if kernel != self.kernel || dilation != self.dilation || n > (self.kernel - 1) * self.dilation {
+            return None;
+        }
+        let mut history = VecDeque::with_capacity(n);
+        for _ in 0..n {
+            let h = r.f32s()?;
+            if h.len() != channels || !h.iter().all(|v| v.is_finite()) { return None; }
+            history.push_back(h);
+        }
+        Some(history)
+    }
+
+    pub(super) fn set_history(&mut self, history: VecDeque<Vec<f32>>) {
+        self.history = history;
+        self.speculative = 0;
+    }
+
     pub(super) fn push(&mut self, x: Vec<f32>) -> Vec<f32> {
         self.history.push_front(x);
         let channels = self.history[0].len();
@@ -148,6 +178,39 @@ impl NGrams {
             total = total.checked_add(size).ok_or("Qwen4 PLE table overflow")?;
         }
         Ok(Self { eos, previous: vec![eos; n - 1], multipliers, sizes, heads_per_order })
+    }
+
+    /// Persistent SSD export of the n-gram history (the hash parameters are
+    /// written too so an import can verify they come from the same checkpoint).
+    pub(super) fn put_state(&self, w: &mut crate::kv_store::MetaWriter) {
+        w.u32(self.eos).u32s(&self.previous).usize(self.heads_per_order);
+        w.usize(self.multipliers.len());
+        for &m in &self.multipliers { w.u64(m as u64); }
+        w.usize(self.sizes.len());
+        for &s in &self.sizes { w.u64(s as u64); }
+    }
+
+    /// Read and validate a [`Self::put_state`] record against this checkpoint's
+    /// parameters; returns the history (every token `< vocab`).
+    pub(super) fn parse_state(&self, r: &mut crate::kv_store::MetaReader<'_>, vocab: u32) -> Option<Vec<u32>> {
+        let eos = r.u32()?;
+        let previous = r.u32s()?;
+        let heads = r.usize()?;
+        let mut same = |v: &[i64]| -> Option<bool> {
+            let n = r.usize()?;
+            if n != v.len() { return Some(false); }
+            let mut ok = true;
+            for &x in v { ok &= r.u64()? == x as u64; }
+            Some(ok)
+        };
+        let params = same(&self.multipliers)? && same(&self.sizes)?;
+        (params && eos == self.eos && heads == self.heads_per_order && previous.len() == self.previous.len()
+            && previous.iter().all(|&t| t < vocab)).then_some(previous)
+    }
+
+    pub(super) fn set_previous(&mut self, previous: Vec<u32>) {
+        debug_assert_eq!(previous.len(), self.previous.len());
+        self.previous = previous;
     }
 
     pub(super) fn total_rows(&self) -> usize {

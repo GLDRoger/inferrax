@@ -57,7 +57,7 @@ impl std::ops::Deref for Payload {
 type Loaded = Result<Payload, String>;
 
 struct Job {
-    ranges: Vec<(usize, Range<usize>)>,
+    ranges: Vec<(usize, Range<usize>, usize)>,
     bytes: usize,
     storage: Option<ExpertBuffer>,
     lane_bytes: usize,
@@ -71,6 +71,33 @@ enum State {
 }
 
 const LRU_NONE: u32 = u32::MAX;
+const LFU_DECAY_INTERVAL: u64 = 65_536;
+const LFU_SAMPLE_WINDOW: usize = 16;
+
+#[cfg(target_os = "macos")]
+fn configure_expert_reader_fd(f: &File, nocache: bool) {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_RDAHEAD: i32 = 45;
+    const F_NOCACHE: i32 = 48;
+    let fd = f.as_raw_fd();
+    // Always disable sequential read-ahead on random-access decode FDs so adjacent unused
+    // experts don't waste NVMe bandwidth. Leave `F_NOCACHE=0` by default (opt-in via
+    // `EMLX_EXPERT_NOCACHE=1`): on macOS APFS, unaligned SafeTensors `scales`/`biases`
+    // preads run ~15-20% faster without `F_NOCACHE` AND clean reclaimable UBC pages act
+    // as a free zero-swap L2 victim cache in spare RAM!
+    unsafe {
+        let _ = fcntl(fd, F_RDAHEAD, 0);
+        if nocache {
+            let _ = fcntl(fd, F_NOCACHE, 1);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_expert_reader_fd(_f: &File, _nocache: bool) {}
 
 /// Compact hot intrusive LRU metadata kept separate from cold `Entry` payloads
 /// so per-token `touch` bursts stay L1/L2-resident without changing eviction order.
@@ -81,6 +108,7 @@ struct LruNode {
     next: u32,
     segment: u8,
     delivered: bool,
+    freq: u16,
 }
 
 struct Entry {
@@ -88,6 +116,7 @@ struct Entry {
     expert: usize,
     bytes: usize,
     slab_id: Option<usize>,
+    freq_id: u16,
     state: State,
 }
 
@@ -131,22 +160,37 @@ pub(crate) struct ExpertCache {
     slab_handles: Vec<*mut c_void>,
     slab_cursors: Vec<usize>,
     slab_live: Vec<usize>,
+    slab_elem_bytes: Vec<usize>,
     free_slices: std::collections::BTreeMap<usize, Vec<(usize, usize)>>,
     free_return: FreeSlabSlices,
     has_unslabbed: bool,
     pinned_prefix: Option<String>,
+    use_lfu: bool,
+    freq_ids: HashMap<String, u16>,
+    freq_tables: Vec<Box<[u16; MAX_RESIDENT_EXPERTS]>>,
+    freq_weights: Vec<u16>,
+    freq_ops: u64,
+    class_bytes: HashMap<usize, usize>,
 }
 
 impl ExpertCache {
     pub(crate) fn new(files: Vec<File>, budget: usize) -> Result<Self, String> {
+        let nocache_env = std::env::var("EMLX_EXPERT_NOCACHE").ok();
+        let enable_nocache = budget >= (64 << 20)
+            && nocache_env.as_deref() == Some("1");
+        if budget >= (64 << 20) {
+            for f in &files {
+                configure_expert_reader_fd(f, enable_nocache);
+            }
+        }
         let file_count = files.len();
-        let chan_cap = if budget >= (256 << 20) { 1024 } else { 64 };
+        let chan_cap = if budget >= (256 << 20) { 2048 } else { 64 };
         let (sender, receiver) = mpsc::sync_channel::<Job>(chan_cap);
         let shared = Arc::new(Shared::default());
         let files = Arc::new(files);
         let receiver = Arc::new(Mutex::new(receiver));
         let n_workers = if budget >= (256 << 20) && file_count > 0 {
-            thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(4, 10)
+            thread::available_parallelism().map(|n| n.get()).unwrap_or(12).clamp(4, 16)
         } else if budget > 0 && file_count > 0 {
             4
         } else {
@@ -181,6 +225,7 @@ impl ExpertCache {
             else if budget >= 256 << 20 { 128 << 20 }
             else if budget >= 64 << 20 { 64 << 20 }
             else { 0 };
+        let use_lfu = budget >= (256 << 20);
         Ok(Self {
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             key_generations: HashMap::new(),
@@ -190,26 +235,420 @@ impl ExpertCache {
             file_count, sender: Some(sender), workers, shared,
             counters: ExpertStats::default(), resume_at_hit: 0,
             slab_bytes, slabs: Vec::new(), slab_handles: Vec::new(),
-            slab_cursors: Vec::new(), slab_live: Vec::new(),
+            slab_cursors: Vec::new(), slab_live: Vec::new(), slab_elem_bytes: Vec::new(),
             free_slices: std::collections::BTreeMap::new(), free_return: Arc::new(Mutex::new(Vec::new())),
             has_unslabbed: false,
             pinned_prefix: None,
+            use_lfu,
+            freq_ids: HashMap::new(),
+            freq_tables: Vec::new(),
+            freq_weights: Vec::new(),
+            freq_ops: 0,
+            class_bytes: HashMap::new(),
         })
+    }
+
+    #[inline]
+    fn protected_target(&self) -> usize {
+        if self.budget >= (30 << 30) {
+            // Keep >= 7.5 GiB (~485 experts) or 25% of budget in probationary on 30+ GiB caches
+            // while preserving full 75% protected core on 24 GiB caches (no 2 GiB hot-core loss!).
+            let prob_floor = (self.budget / 4).max(7_500_000_000usize.min(self.budget / 3));
+            self.budget.saturating_sub(prob_floor)
+        } else {
+            self.budget - self.budget / 4
+        }
+    }
+
+    #[inline]
+    fn key_freq_weight(key: &str) -> u16 {
+        // DSpark/MTP routed experts are shared across all draft tokens and small (~2–6.7 GiB total);
+        // weighting their accesses keeps hot MTP experts RAM-resident with zero SSD drafting stalls.
+        if key.contains(".mtp.") || key.starts_with("mtp.") { 4 } else { 1 }
+    }
+
+    #[inline]
+    fn get_or_alloc_freq_id(&mut self, key: &str) -> u16 {
+        if let Some(&id) = self.freq_ids.get(key) {
+            return id;
+        }
+        let id = self.freq_tables.len();
+        if id >= u16::MAX as usize {
+            return u16::MAX;
+        }
+        let id_u16 = id as u16;
+        self.freq_ids.insert(key.to_owned(), id_u16);
+        self.freq_tables.push(Box::new([0u16; MAX_RESIDENT_EXPERTS]));
+        self.freq_weights.push(Self::key_freq_weight(key));
+        id_u16
+    }
+
+    fn decay_frequencies(&mut self) {
+        for table in &mut self.freq_tables {
+            for v in table.iter_mut() {
+                *v >>= 1;
+            }
+        }
+        for node in &mut self.lru {
+            node.freq >>= 1;
+        }
+    }
+
+    fn bump_freq_key(&mut self, key: &str, expert: usize, delta: u16) -> (u16, u16) {
+        if !self.use_lfu || expert >= MAX_RESIDENT_EXPERTS {
+            return (u16::MAX, 0);
+        }
+        self.freq_ops = self.freq_ops.wrapping_add(1);
+        if self.freq_ops.is_multiple_of(LFU_DECAY_INTERVAL) {
+            self.decay_frequencies();
+        }
+        let fid = self.get_or_alloc_freq_id(key);
+        if fid == u16::MAX {
+            return (u16::MAX, delta);
+        }
+        let table = &mut self.freq_tables[fid as usize];
+        let next = table[expert].saturating_add(delta);
+        table[expert] = next;
+        (fid, next)
+    }
+
+    #[inline]
+    fn bump_freq_slot(&mut self, slot: usize) {
+        if !self.use_lfu {
+            return;
+        }
+        self.freq_ops = self.freq_ops.wrapping_add(1);
+        if self.freq_ops.is_multiple_of(LFU_DECAY_INTERVAL) {
+            self.decay_frequencies();
+        }
+        if let Some(entry) = self.entries[slot].as_ref() {
+            let expert = entry.expert;
+            let fid = entry.freq_id as usize;
+            if expert < MAX_RESIDENT_EXPERTS && fid < self.freq_tables.len() {
+                let w = self.freq_weights[fid];
+                let table = &mut self.freq_tables[fid];
+                let next = table[expert].saturating_add(w);
+                table[expert] = next;
+                self.lru[slot].freq = next;
+            }
+        }
+    }
+
+    /// Record prefill routing frequency for an expert plane so TinyLFU immediately
+    /// knows true Zipf hotness from token 0 without waiting for decode warm-up.
+    pub(crate) fn record_prefill_freq(&mut self, key: &str, expert: usize, hits: u16) {
+        if !self.use_lfu || expert >= MAX_RESIDENT_EXPERTS || hits == 0 {
+            return;
+        }
+        let (_, next) = self.bump_freq_key(key, expert, hits);
+        if let Some(slot) = self.lookup(key, expert) {
+            self.lru[slot].freq = next;
+        }
+    }
+
+    pub(crate) fn record_bytes_read(&self, bytes: usize) {
+        self.shared.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Zero-IO direct insertion of a staged expert plane into a `slab_bytes`-bucketed Metal slab slice
+    /// (allows padded multi-class JANGT/JANGH planes to share fixed-bucket slabs cleanly).
+    pub(crate) fn insert_preloaded_padded(
+        &mut self,
+        key: &str,
+        expert: usize,
+        data: &[u8],
+        slab_bytes: usize,
+        gpu: &Linear,
+        freq_hits: u16,
+        promote: bool,
+    ) -> Result<bool, String> {
+        let bytes = slab_bytes;
+        if expert >= MAX_RESIDENT_EXPERTS || data.is_empty() || bytes < data.len() || bytes > self.budget {
+            return Ok(false);
+        }
+        if let Some(slot) = self.lookup(key, expert) {
+            if freq_hits > 0 {
+                let (_, next) = self.bump_freq_key(key, expert, freq_hits);
+                self.lru[slot].freq = next;
+            }
+            if promote {
+                self.promote_hot(key, expert);
+            }
+            return Ok(true);
+        }
+        if self.slab_bytes == 0 || !bytes.is_multiple_of(256) || bytes > self.slab_bytes {
+            return Ok(false);
+        }
+        let prefer_bytes = self.preferred_evict_bytes(key, bytes);
+        while self.reserved > self.budget.saturating_sub(bytes) {
+            let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else { return Ok(false) };
+            let result = self.resolve(victim);
+            let _old = self.remove(victim);
+            self.counters.evictions += 1;
+            result?;
+        }
+        let (mut storage, os_failed) = self.alloc_slab_slice(gpu, bytes);
+        if storage.is_none() && !self.slabs.is_empty() {
+            if os_failed {
+                let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
+                self.clamp_budget(slab_cap);
+            }
+            if !os_failed
+                && self.class_bytes.get(&bytes).copied().unwrap_or(0)
+                    >= self.class_soft_cap(key, bytes)
+            {
+                if let Some(victim) = self.pick_eviction_victim_for(Some(bytes)) {
+                    let res = self.resolve(victim);
+                    let old = self.remove(victim);
+                    self.counters.evictions += 1;
+                    res?;
+                    if let Some(Payload::Metal(buf)) = old.filter(|p| p.len() == bytes) {
+                        storage = Some(buf);
+                    }
+                }
+            }
+            if storage.is_none() {
+                storage = self.reclaim_slab_for(key, bytes)?;
+            }
+            if bytes > self.budget {
+                return Ok(false);
+            }
+            while self.reserved > self.budget.saturating_sub(bytes) {
+                let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else {
+                    return Ok(false);
+                };
+                let result = self.resolve(victim);
+                let _old = self.remove(victim);
+                self.counters.evictions += 1;
+                result?;
+            }
+        }
+        let Some(mut buf) = storage else {
+            return Ok(false);
+        };
+        let dst = buf.bytes_mut();
+        dst[..data.len()].copy_from_slice(data);
+        if bytes > data.len() {
+            dst[data.len()..].fill(0);
+        }
+        let slab_id = buf.slab_id();
+        let payload = Payload::Metal(buf);
+        let gpu_addr = payload.packed().map_or(0, |p| p.gpu_addr);
+        let p_bytes = payload.packed().map_or(0, |p| p.bytes as u32);
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.entries.push(None);
+            self.lru.push(LruNode { bytes: 0, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, freq: 0 });
+            self.entries.len() - 1
+        });
+        let (freq_id, init_freq) = self.bump_freq_key(key, expert, freq_hits.max(Self::key_freq_weight(key)));
+        let put_protected = promote
+            && self.queues[1].bytes.saturating_add(bytes) <= self.protected_target();
+        self.entries[slot] = Some(Entry {
+            key: key.to_owned(),
+            expert,
+            bytes,
+            slab_id,
+            freq_id,
+            state: State::Ready(Rc::new(payload)),
+        });
+        self.lru[slot] = LruNode {
+            bytes,
+            prev: LRU_NONE,
+            next: LRU_NONE,
+            segment: u8::from(put_protected),
+            delivered: true,
+            freq: init_freq,
+        };
+        self.index.entry(key.to_owned()).or_default().insert(expert, slot);
+        self.ready_slots
+            .entry(key.to_owned())
+            .or_insert_with(|| Box::new([u32::MAX; MAX_RESIDENT_EXPERTS]))[expert] = slot as u32;
+        if gpu_addr != 0 {
+            self.ready_addrs
+                .entry(key.to_owned())
+                .or_insert_with(|| Box::new([(0, 0); MAX_RESIDENT_EXPERTS]))[expert] = (gpu_addr, p_bytes);
+        }
+        let kg = self.key_generations.entry(key.to_owned()).or_insert(0);
+        *kg = kg.wrapping_add(1);
+        self.reserved += bytes;
+        *self.class_bytes.entry(bytes).or_insert(0) += bytes;
+        self.shared.resident.fetch_add(bytes, Ordering::Relaxed);
+        self.append(slot);
+        Ok(true)
     }
 
     pub(crate) fn set_pinned_prefix(&mut self, prefix: Option<&str>) {
         self.pinned_prefix = prefix.map(str::to_owned);
     }
 
-    fn pick_eviction_victim(&self) -> Option<usize> {
-        if let Some(pin) = self.pinned_prefix.as_deref() {
+    #[inline]
+    fn slab_slack_count(&self) -> usize {
+        let active_classes = self.class_bytes.values().filter(|&&b| b > 0).count();
+        if active_classes >= 3 {
+            6
+        } else if self.use_lfu {
+            4
+        } else {
+            3
+        }
+    }
+
+    #[inline]
+    fn max_slab_pool_bytes(&self) -> usize {
+        self.budget.saturating_add(self.slab_slack_count() * self.slab_bytes)
+    }
+
+    /// Soft per-size-class ceiling so MTP experts grow into dedicated slabs up to ~1/9
+    /// of budget and mixed-bit backbone classes (e.g. 4-bucket JANGHT1.4) grow freely
+    /// until the slab pool fills and then recycle 1-for-1 without 128 MiB slab nukes.
+    #[inline]
+    fn class_soft_cap(&self, key: &str, bytes: usize) -> usize {
+        if key.contains(".mtp.") || key.starts_with("mtp.") {
+            (self.budget / 9).clamp(512 << 20, 4 << 30).max(self.slab_bytes)
+        } else {
+            let _ = bytes;
+            let active_classes = self.class_bytes.values().filter(|&&b| b > 0).count();
+            if active_classes >= 3 {
+                // Multi-class JANGHT backbone: let smaller classes acquire >= 2 slabs
+                // before enforcing 1-for-1 same-class recycling under a full pool.
+                (2 * self.slab_bytes).min(self.budget / 4).max(self.slab_bytes)
+            } else {
+                self.slab_bytes
+            }
+        }
+    }
+
+    /// Choose a preferred eviction size class so backbone planes and MTP/mixed-bit classes
+    /// recycle their own slab slices 1-for-1 instead of triggering 128 MiB slab nukes,
+    /// while letting globally coldest SLRU/LFU entries evict whenever class `bytes` already
+    /// has a free slice or slab bump room!
+    #[inline]
+    fn preferred_evict_bytes(&self, key: &str, bytes: usize) -> Option<usize> {
+        if self.slab_bytes == 0 || bytes < (1 << 20) {
+            return None;
+        }
+        let cur_class = self.class_bytes.get(&bytes).copied().unwrap_or(0);
+        if key.contains(".mtp.") || key.starts_with("mtp.") {
+            if cur_class >= self.class_soft_cap(key, bytes) {
+                return Some(bytes);
+            }
+            return None;
+        }
+        let active_classes = self.class_bytes.values().filter(|&&b| b > 0).count();
+        if active_classes >= 3 {
+            // If we already have a free slice of this class or can allocate a new slab
+            // without hitting the pool ceiling, let global SLRU/LFU pick the coldest victim
+            // so the 4 JANGHT classes self-balance naturally to their true Zipf shares!
+            let has_free = self.free_slices.get(&bytes).is_some_and(|v| !v.is_empty());
+            let pool_has_room = self.slabs.len().saturating_mul(self.slab_bytes) < self.max_slab_pool_bytes();
+            if has_free || pool_has_room {
+                return None;
+            }
+            let has_bump = self.slabs.iter().enumerate().any(|(sid, s)| {
+                (self.slab_elem_bytes[sid] == 0 || self.slab_elem_bytes[sid] == bytes)
+                    && self.slab_cursors[sid].checked_add(bytes).is_some_and(|end| end <= s.bytes)
+            });
+            if has_bump {
+                return None;
+            }
+            if cur_class >= self.class_soft_cap(key, bytes) {
+                return Some(bytes);
+            }
+            None
+        } else if cur_class >= self.slab_bytes {
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    fn pick_eviction_victim_for(&self, prefer_bytes: Option<usize>) -> Option<usize> {
+        let pin = self.pinned_prefix.as_deref();
+        if let Some(want_b) = prefer_bytes {
+            if self.use_lfu {
+                for seg in 0..2 {
+                    let mut cur = self.queues[seg].head;
+                    let mut best: Option<(usize, u16)> = None;
+                    let mut scanned = 0usize;
+                    let mut steps = 0usize;
+                    while cur != LRU_NONE && scanned < LFU_SAMPLE_WINDOW && steps < 256 {
+                        let slot = cur as usize;
+                        cur = self.lru[slot].next;
+                        steps += 1;
+                        if self.lru[slot].bytes != want_b {
+                            continue;
+                        }
+                        if let Some(p) = pin {
+                            if self.entries[slot].as_ref().is_some_and(|e| e.key.starts_with(p)) {
+                                continue;
+                            }
+                        }
+                        let f = self.lru[slot].freq;
+                        scanned += 1;
+                        if best.is_none_or(|(_, bf)| f < bf) {
+                            best = Some((slot, f));
+                            if f <= 1 {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((slot, _)) = best {
+                        return Some(slot);
+                    }
+                }
+            }
+            for seg in 0..2 {
+                let mut cur = self.queues[seg].head;
+                while cur != LRU_NONE {
+                    let slot = cur as usize;
+                    cur = self.lru[slot].next;
+                    if self.lru[slot].bytes != want_b {
+                        continue;
+                    }
+                    if let Some(p) = pin {
+                        if self.entries[slot].as_ref().is_some_and(|e| e.key.starts_with(p)) {
+                            continue;
+                        }
+                    }
+                    return Some(slot);
+                }
+            }
+        }
+        if self.use_lfu {
+            for seg in 0..2 {
+                let mut cur = self.queues[seg].head;
+                let mut best: Option<(usize, u16)> = None;
+                let mut scanned = 0usize;
+                while cur != LRU_NONE && scanned < LFU_SAMPLE_WINDOW {
+                    let slot = cur as usize;
+                    cur = self.lru[slot].next;
+                    if let Some(p) = pin {
+                        if self.entries[slot].as_ref().is_some_and(|e| e.key.starts_with(p)) {
+                            continue;
+                        }
+                    }
+                    let f = self.lru[slot].freq;
+                    scanned += 1;
+                    if best.is_none_or(|(_, bf)| f < bf) {
+                        best = Some((slot, f));
+                        if f <= 1 {
+                            break;
+                        }
+                    }
+                }
+                if let Some((slot, _)) = best {
+                    return Some(slot);
+                }
+            }
+        }
+        if let Some(p) = pin {
             for seg in 0..2 {
                 let mut cur = self.queues[seg].head;
                 while cur != LRU_NONE {
                     let slot = cur as usize;
                     cur = self.lru[slot].next;
                     if let Some(entry) = self.entries[slot].as_ref() {
-                        if !entry.key.starts_with(pin) {
+                        if !entry.key.starts_with(p) {
                             return Some(slot);
                         }
                     }
@@ -222,6 +661,30 @@ impl ExpertCache {
             self.queues[1].head
         };
         (head != LRU_NONE).then_some(head as usize)
+    }
+
+    fn pick_demote_victim(&self) -> usize {
+        let head = self.queues[1].head as usize;
+        if !self.use_lfu {
+            return head;
+        }
+        let tail = self.queues[1].tail;
+        let mut cur = self.queues[1].head;
+        let mut best = (head, self.lru[head].freq);
+        let mut scanned = 0usize;
+        while cur != LRU_NONE && cur != tail && scanned < LFU_SAMPLE_WINDOW {
+            let slot = cur as usize;
+            cur = self.lru[slot].next;
+            let f = self.lru[slot].freq;
+            scanned += 1;
+            if f < best.1 {
+                best = (slot, f);
+                if f <= 1 {
+                    break;
+                }
+            }
+        }
+        best.0
     }
 
     fn drain_returned(&mut self) {
@@ -240,6 +703,7 @@ impl ExpertCache {
             slices.retain(|&(s, _)| s != sid);
         }
         self.slab_cursors[sid] = 0;
+        self.slab_elem_bytes[sid] = 0;
     }
 
     fn alloc_slab_slice(&mut self, gpu: &Linear, bytes: usize) -> (Option<ExpertBuffer>, bool) {
@@ -256,11 +720,18 @@ impl ExpertCache {
                 false,
             );
         }
+        // Prefer size-class matching slabs so backbone 3-bit planes (5.16 MiB) and
+        // DSpark MTP MXFP4 planes (6.27 MiB) never fragment each other or trigger
+        // full 128 MiB backbone slab reclamation on an MTP miss!
         for sid in (0..self.slabs.len()).rev() {
-            if self.slab_cursors[sid].checked_add(bytes).is_some_and(|end| end <= self.slabs[sid].bytes) {
+            let class_ok = self.slab_elem_bytes[sid] == 0 || self.slab_elem_bytes[sid] == bytes;
+            if class_ok && self.slab_cursors[sid].checked_add(bytes).is_some_and(|end| end <= self.slabs[sid].bytes) {
                 let offset = self.slab_cursors[sid];
                 self.slab_cursors[sid] += bytes;
                 self.slab_live[sid] += 1;
+                if self.slab_elem_bytes[sid] == 0 {
+                    self.slab_elem_bytes[sid] = bytes;
+                }
                 return (
                     Some(ExpertBuffer::from_slab(
                         self.slabs[sid].clone(), sid, offset, bytes, self.free_return.clone(),
@@ -274,6 +745,7 @@ impl ExpertCache {
                 self.reset_empty_slab(sid);
                 self.slab_cursors[sid] = bytes;
                 self.slab_live[sid] = 1;
+                self.slab_elem_bytes[sid] = bytes;
                 return (
                     Some(ExpertBuffer::from_slab(
                         self.slabs[sid].clone(), sid, 0, bytes, self.free_return.clone(),
@@ -282,12 +754,49 @@ impl ExpertCache {
                 );
             }
         }
-        // Split the smallest larger free slice so mixed plane sizes (e.g. 2/3-bit
-        // routed experts alongside MXFP4 MTP experts) reuse existing slabs instead
-        // of exhausting the pool on exact-size fragmentation.
+        // Before splitting a larger slice from another size class, allocate a dedicated slab
+        // for this size class if within the slab pool ceiling (avoids cross-class fragmentation!).
+        let per_slab = (self.slab_bytes / bytes).max(1);
+        let usable_per_slab = per_slab.saturating_mul(bytes).max(1);
+        let max_slabs = self.budget.div_ceil(usable_per_slab).saturating_add(self.slab_slack_count());
+        if self.slabs.len() < max_slabs {
+            let Some(slab) = gpu.alloc_slab(self.slab_bytes) else {
+                return (None, true);
+            };
+            let slab_id = self.slabs.len();
+            self.slab_handles.push(slab.handle_ptr());
+            self.slabs.push(slab.clone());
+            self.slab_cursors.push(bytes);
+            self.slab_live.push(1);
+            self.slab_elem_bytes.push(bytes);
+            return (
+                Some(ExpertBuffer::from_slab(slab, slab_id, 0, bytes, self.free_return.clone())),
+                false,
+            );
+        }
+        // Fallback when pool is full: bump-allocate from any slab with tail room, or split a
+        // free slice ONLY if it does not belong to another active expert size class (splitting
+        // a 6.27 MiB MTP slice into 5.16 MiB + 1.11 MiB dust permanently fragments MTP slabs!).
+        for sid in (0..self.slabs.len()).rev() {
+            let class_ok = self.slab_elem_bytes[sid] == 0 || self.slab_elem_bytes[sid] == bytes;
+            if class_ok && self.slab_cursors[sid].checked_add(bytes).is_some_and(|end| end <= self.slabs[sid].bytes) {
+                let offset = self.slab_cursors[sid];
+                self.slab_cursors[sid] += bytes;
+                self.slab_live[sid] += 1;
+                return (
+                    Some(ExpertBuffer::from_slab(
+                        self.slabs[sid].clone(), sid, offset, bytes, self.free_return.clone(),
+                    )),
+                    false,
+                );
+            }
+        }
         let split_key = self.free_slices
             .range((bytes + 1)..)
-            .find_map(|(&len, list)| (!list.is_empty()).then_some(len));
+            .find_map(|(&len, list)| {
+                let is_active_class = len >= (1 << 20) && self.slab_elem_bytes.contains(&len);
+                (!list.is_empty() && !is_active_class).then_some(len)
+            });
         if let Some(len) = split_key {
             if let Some((slab_id, offset)) = self.free_slices.get_mut(&len).and_then(Vec::pop) {
                 let rem = len - bytes;
@@ -303,69 +812,77 @@ impl ExpertCache {
                 );
             }
         }
-        let per_slab = (self.slab_bytes / bytes).max(1);
-        let usable_per_slab = per_slab.saturating_mul(bytes).max(1);
-        let max_slabs = self.budget.div_ceil(usable_per_slab).saturating_add(3);
-        if self.slabs.len() >= max_slabs {
-            return (None, false);
-        }
-        let Some(slab) = gpu.alloc_slab(self.slab_bytes) else {
-            return (None, true);
-        };
-        let slab_id = self.slabs.len();
-        self.slab_handles.push(slab.handle_ptr());
-        self.slabs.push(slab.clone());
-        self.slab_cursors.push(bytes);
-        self.slab_live.push(1);
-        (
-            Some(ExpertBuffer::from_slab(slab, slab_id, 0, bytes, self.free_return.clone())),
-            false,
-        )
+        (None, false)
     }
 
-    /// Reclaim one full slab belonging to the coldest LRU entries so mixed plane
-    /// sizes (e.g. 3-bit/2-bit routed experts alongside MXFP4 MTP experts) can
-    /// always carve slab slices under a full cache budget without unslabbed fallback.
+    /// Reclaim the coldest full slab (minimizing protected entries and total LFU score)
+    /// so mixed plane sizes (e.g. 3-bit routed experts alongside MXFP4 MTP experts) can
+    /// carve slab slices under a full cache budget without nuking hot Zipf-protected slabs.
     fn reclaim_slab_for(&mut self, avoid_key: &str, bytes: usize) -> Result<Option<ExpertBuffer>, String> {
         let avoid_prefix = avoid_key.rsplit_once('.').map_or(avoid_key, |(p, _)| p);
         let same_layer = |key: &str| {
             key == avoid_key
                 || key.strip_prefix(avoid_prefix).is_some_and(|rest| rest.starts_with('.'))
         };
+        let pinned = self.pinned_prefix.clone();
         let mut tried = Vec::new();
-        for pass in 0..3 {
+        for pass in 0..4 {
             loop {
-                let mut candidate: Option<usize> = None;
-                'scan: for seg in 0..2 {
-                    let mut cur = self.queues[seg].head;
-                    while cur != LRU_NONE {
-                        let slot = cur as usize;
-                        cur = self.lru[slot].next;
-                        let Some(entry) = self.entries[slot].as_ref() else { continue };
-                        let Some(sid) = entry.slab_id else { continue };
-                        if bytes > self.slabs[sid].bytes || tried.contains(&sid) {
-                            continue;
-                        }
-                        if pass == 0 {
-                            let has_layer = self.entries.iter().any(|e| {
-                                e.as_ref().is_some_and(|e| e.slab_id == Some(sid) && same_layer(&e.key))
-                            });
-                            if has_layer {
-                                continue;
-                            }
-                        } else if pass == 1 {
-                            let has_avoid = self.entries.iter().any(|e| {
-                                e.as_ref().is_some_and(|e| e.slab_id == Some(sid) && e.key == avoid_key)
-                            });
-                            if has_avoid {
-                                continue;
-                            }
-                        }
-                        candidate = Some(sid);
-                        break 'scan;
+                // Score every eligible slab in one linear pass over entries so we always
+                // reclaim the genuinely coldest slab rather than the first slab that happens
+                // to contain a single probationary LRU-head entry alongside 20 hot experts!
+                let n_slabs = self.slabs.len();
+                let mut ineligible = vec![false; n_slabs];
+                let mut prot_cnt = vec![0u32; n_slabs];
+                let mut freq_sum = vec![0u64; n_slabs];
+                let mut live_cnt = vec![0u32; n_slabs];
+                for sid in 0..n_slabs {
+                    if bytes > self.slabs[sid].bytes || tried.contains(&sid) {
+                        ineligible[sid] = true;
                     }
                 }
-                let Some(victim_sid) = candidate else { break };
+                for (slot, ent) in self.entries.iter().enumerate() {
+                    let Some(entry) = ent.as_ref() else { continue };
+                    let Some(sid) = entry.slab_id else { continue };
+                    if sid >= n_slabs || ineligible[sid] {
+                        continue;
+                    }
+                    if pass < 3 {
+                        if let Some(pin) = pinned.as_deref() {
+                            if entry.key.starts_with(pin) {
+                                ineligible[sid] = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if pass == 0 && same_layer(&entry.key) {
+                        ineligible[sid] = true;
+                        continue;
+                    }
+                    if pass == 1 && entry.key == avoid_key {
+                        ineligible[sid] = true;
+                        continue;
+                    }
+                    live_cnt[sid] += 1;
+                    if self.lru[slot].segment == 1 {
+                        prot_cnt[sid] += 1;
+                    }
+                    freq_sum[sid] = freq_sum[sid].saturating_add(self.lru[slot].freq as u64);
+                }
+                let mut candidate: Option<(usize, u32, u64, u32)> = None;
+                for sid in 0..n_slabs {
+                    if ineligible[sid] || live_cnt[sid] == 0 {
+                        continue;
+                    }
+                    let score = (prot_cnt[sid], freq_sum[sid], live_cnt[sid]);
+                    if candidate.is_none_or(|(_, bp, bf, bl)| score < (bp, bf, bl)) {
+                        candidate = Some((sid, score.0, score.1, score.2));
+                        if score.0 == 0 && score.1 <= score.2 as u64 {
+                            break;
+                        }
+                    }
+                }
+                let Some((victim_sid, _, _, _)) = candidate else { break };
                 tried.push(victim_sid);
                 let slots: Vec<usize> = self.entries.iter().enumerate()
                     .filter_map(|(s, e)| e.as_ref().is_some_and(|e| e.slab_id == Some(victim_sid)).then_some(s))
@@ -381,6 +898,7 @@ impl ExpertCache {
                     self.reset_empty_slab(victim_sid);
                     self.slab_cursors[victim_sid] = bytes;
                     self.slab_live[victim_sid] = 1;
+                    self.slab_elem_bytes[victim_sid] = bytes;
                     return Ok(Some(ExpertBuffer::from_slab(
                         self.slabs[victim_sid].clone(), victim_sid, 0, bytes, self.free_return.clone(),
                     )));
@@ -399,7 +917,7 @@ impl ExpertCache {
         // probationary headroom stays proportional for scan-mode prefill groups.
         let target = self.budget - self.budget / 4;
         while self.queues[1].bytes > target && self.queues[1].head != self.queues[1].tail {
-            let demoted = self.queues[1].head as usize;
+            let demoted = self.pick_demote_victim();
             self.unlink(demoted);
             self.lru[demoted].segment = 0;
             self.append(demoted);
@@ -421,6 +939,7 @@ impl ExpertCache {
             self.slabs.push(slab);
             self.slab_cursors.push(0);
             self.slab_live.push(0);
+            self.slab_elem_bytes.push(0);
             return Ok(());
         }
         if self.slab_bytes > (64 << 20) {
@@ -430,6 +949,7 @@ impl ExpertCache {
                 self.slabs.push(slab);
                 self.slab_cursors.push(0);
                 self.slab_live.push(0);
+                self.slab_elem_bytes.push(0);
                 return Ok(());
             }
         }
@@ -486,9 +1006,9 @@ impl ExpertCache {
         self.lru[slot].delivered = true;
         self.lru[slot].segment = 1;
         self.append(slot);
-        let target = self.budget - self.budget / 4;
+        let target = self.protected_target();
         while self.queues[1].bytes > target && self.queues[1].head != self.queues[1].tail {
-            let demoted = self.queues[1].head as usize;
+            let demoted = self.pick_demote_victim();
             self.unlink(demoted);
             self.lru[demoted].segment = 0;
             self.append(demoted);
@@ -540,8 +1060,9 @@ impl ExpertCache {
             _ => None,
         };
         let mut storage = None;
+        let prefer_bytes = self.preferred_evict_bytes(key, bytes);
         while self.reserved > self.budget - bytes {
-            let Some(victim) = self.pick_eviction_victim() else { break };
+            let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else { break };
             let result = self.resolve(victim);
             let old = self.remove(victim);
             if direct.is_some() && storage.is_none() {
@@ -567,10 +1088,9 @@ impl ExpertCache {
                 None => None,
             },
         };
-        // If slab allocation failed because either (a) GPU wired memory hit an OS cap
-        // or (b) all slabs within budget are already partitioned into different plane
-        // sizes (e.g. 3-bit routed experts vs MXFP4 MTP experts), reclaim one coldest
-        // slab cleanly instead of evicting the entire cache or falling back unslabbed.
+        // If pool is full and we still have no slice for `bytes`, first try 1-for-1 same-class
+        // eviction (e.g. recycle an MTP 6.27 MiB slice when MTP already owns slabs) BEFORE
+        // resorting to full 128 MiB slab reclamation!
         if storage.is_none()
             && direct.is_some()
             && self.slab_bytes > 0
@@ -582,9 +1102,25 @@ impl ExpertCache {
                 let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
                 self.clamp_budget(slab_cap);
             }
-            storage = self.reclaim_slab_for(key, bytes)?;
+            if !os_alloc_failed
+                && self.class_bytes.get(&bytes).copied().unwrap_or(0)
+                    >= self.class_soft_cap(key, bytes)
+            {
+                if let Some(victim) = self.pick_eviction_victim_for(Some(bytes)) {
+                    let res = self.resolve(victim);
+                    let old = self.remove(victim);
+                    self.counters.evictions += 1;
+                    res?;
+                    if let Some(Payload::Metal(buf)) = old.filter(|p| p.len() == bytes) {
+                        storage = Some(buf);
+                    }
+                }
+            }
+            if storage.is_none() {
+                storage = self.reclaim_slab_for(key, bytes)?;
+            }
             while self.reserved > self.budget.saturating_sub(bytes) {
-                let Some(victim) = self.pick_eviction_victim() else { break };
+                let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else { break };
                 let result = self.resolve(victim);
                 let _old = self.remove(victim);
                 self.counters.evictions += 1;
@@ -607,17 +1143,138 @@ impl ExpertCache {
         let (result, receiver) = mpsc::channel();
         let slot = self.free.pop().unwrap_or_else(|| {
             self.entries.push(None);
-            self.lru.push(LruNode { bytes: 0, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false });
+            self.lru.push(LruNode { bytes: 0, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, freq: 0 });
             self.entries.len() - 1
         });
+        let (freq_id, init_freq) = self.bump_freq_key(key, expert, Self::key_freq_weight(key));
         self.entries[slot] = Some(Entry {
-            key: key.to_owned(), expert, bytes, slab_id, state: State::Pending(receiver),
+            key: key.to_owned(), expert, bytes, slab_id, freq_id, state: State::Pending(receiver),
         });
-        self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false };
+        self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, freq: init_freq };
         self.index.entry(key.to_owned()).or_default().insert(expert, slot);
         self.reserved += bytes;
+        *self.class_bytes.entry(bytes).or_insert(0) += bytes;
         self.append(slot);
-        if self.sender.as_ref().unwrap().send(Job { ranges, bytes, storage, lane_bytes, result }).is_err() {
+        let mut cursor = 0usize;
+        let placed: Vec<(usize, Range<usize>, usize)> = ranges
+            .into_iter()
+            .map(|(file, range)| {
+                let len = range.end - range.start;
+                let off = cursor;
+                cursor += len;
+                (file, range, off)
+            })
+            .collect();
+        if self.sender.as_ref().unwrap().send(Job { ranges: placed, bytes, storage, lane_bytes, result }).is_err() {
+            self.remove(slot);
+            return Err("expert reader stopped before scheduling".into());
+        }
+        Ok(())
+    }
+
+    /// Schedule a multi-range expert plane with explicit destination offsets inside a
+    /// `bytes`-sized (256-byte aligned, bucketed) Metal slab slice (used by JANGT/JANGH).
+    pub(crate) fn schedule_placed(
+        &mut self,
+        key: &str,
+        expert: usize,
+        ranges: Vec<(usize, Range<usize>, usize)>,
+        bytes: usize,
+        gpu: &Linear,
+    ) -> Result<(), String> {
+        if self.lookup(key, expert).is_some() {
+            return Ok(());
+        }
+        for &(file, ref range, dst_off) in &ranges {
+            if file >= self.file_count {
+                return Err(format!("expert range references missing file {file}"));
+            }
+            let len = range.end.checked_sub(range.start)
+                .ok_or_else(|| "reversed expert range".to_string())?;
+            u64::try_from(range.start).map_err(|_| "expert offset exceeds u64".to_string())?;
+            let end = dst_off.checked_add(len).ok_or_else(|| "placed dst_off overflow".to_string())?;
+            if end > bytes {
+                return Err(format!("placed expert range [{dst_off}..{end}) exceeds slab bytes {bytes}"));
+            }
+        }
+        self.counters.misses += 1;
+        if bytes < 16384 || !bytes.is_multiple_of(256) || bytes > self.budget || self.slab_bytes == 0 || bytes > self.slab_bytes {
+            return Ok(());
+        }
+        let mut storage = None;
+        let prefer_bytes = self.preferred_evict_bytes(key, bytes);
+        while self.reserved > self.budget - bytes {
+            let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else { break };
+            let result = self.resolve(victim);
+            let old = self.remove(victim);
+            if storage.is_none() {
+                if let Some(Payload::Metal(buffer)) = old.filter(|payload| payload.len() == bytes) {
+                    storage = Some(buffer);
+                }
+            }
+            self.counters.evictions += 1;
+            self.resume_at_hit = self.counters.hits.saturating_add(128);
+            result?;
+        }
+        let mut os_alloc_failed = false;
+        let mut storage = match storage {
+            Some(buf) => Some(buf),
+            None => {
+                let (buf, failed) = self.alloc_slab_slice(gpu, bytes);
+                os_alloc_failed = failed;
+                buf
+            }
+        };
+        if storage.is_none() && !self.slabs.is_empty() {
+            if os_alloc_failed {
+                let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
+                self.clamp_budget(slab_cap);
+            }
+            if !os_alloc_failed
+                && self.class_bytes.get(&bytes).copied().unwrap_or(0)
+                    >= self.class_soft_cap(key, bytes)
+            {
+                if let Some(victim) = self.pick_eviction_victim_for(Some(bytes)) {
+                    let res = self.resolve(victim);
+                    let old = self.remove(victim);
+                    self.counters.evictions += 1;
+                    res?;
+                    if let Some(Payload::Metal(buf)) = old.filter(|p| p.len() == bytes) {
+                        storage = Some(buf);
+                    }
+                }
+            }
+            if storage.is_none() {
+                storage = self.reclaim_slab_for(key, bytes)?;
+            }
+            while self.reserved > self.budget.saturating_sub(bytes) {
+                let Some(victim) = self.pick_eviction_victim_for(prefer_bytes) else { break };
+                let result = self.resolve(victim);
+                let _old = self.remove(victim);
+                self.counters.evictions += 1;
+                result?;
+            }
+        }
+        let Some(storage) = storage else {
+            return Ok(());
+        };
+        let slab_id = storage.slab_id();
+        let (result, receiver) = mpsc::channel();
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.entries.push(None);
+            self.lru.push(LruNode { bytes: 0, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, freq: 0 });
+            self.entries.len() - 1
+        });
+        let (freq_id, init_freq) = self.bump_freq_key(key, expert, Self::key_freq_weight(key));
+        self.entries[slot] = Some(Entry {
+            key: key.to_owned(), expert, bytes, slab_id, freq_id, state: State::Pending(receiver),
+        });
+        self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false, freq: init_freq };
+        self.index.entry(key.to_owned()).or_default().insert(expert, slot);
+        self.reserved += bytes;
+        *self.class_bytes.entry(bytes).or_insert(0) += bytes;
+        self.append(slot);
+        if self.sender.as_ref().unwrap().send(Job { ranges, bytes, storage: Some(storage), lane_bytes: 0, result }).is_err() {
             self.remove(slot);
             return Err("expert reader stopped before scheduling".into());
         }
@@ -706,37 +1363,46 @@ impl ExpertCache {
     // order. No read, wait or payload clone is needed for these hits.
     pub(crate) fn touch_selected(&mut self, names: &[String; 3], ids: &[u32]) -> Result<(), String> {
         let fast = names.each_ref().map(|name| self.ready_slots.get(name).map(|b| &**b));
-        let mut seen = [false; 256];
-        let mut slots = [[0; 3]; 256];
-        let mut count = 0;
+        let mut seen = [0u64; 8];
+        let mut slots = Vec::with_capacity(ids.len().min(64));
         if let [Some(p0), Some(p1), Some(p2)] = fast {
             for &id in ids {
                 let id = id as usize;
-                let used = seen.get_mut(id).ok_or("invalid resident expert ID")?;
-                if std::mem::replace(used, true) { continue; }
+                if id >= MAX_RESIDENT_EXPERTS { return Err("invalid resident expert ID".into()); }
+                let word = &mut seen[id >> 6];
+                let bit = 1u64 << (id & 63);
+                if (*word & bit) != 0 { continue; }
+                *word |= bit;
                 let (s0, s1, s2) = (p0[id], p1[id], p2[id]);
                 if s0 == u32::MAX || s1 == u32::MAX || s2 == u32::MAX {
                     return Err("missing resident expert plane".into());
                 }
-                slots[count] = [s0 as usize, s1 as usize, s2 as usize];
-                count += 1;
+                slots.push([s0 as usize, s1 as usize, s2 as usize]);
             }
         } else {
             let planes = names.each_ref().map(|name| self.index.get(name));
             for &id in ids {
                 let id = id as usize;
-                let used = seen.get_mut(id).ok_or("invalid resident expert ID")?;
-                if std::mem::replace(used, true) { continue; }
-                for (dest, plane) in slots[count].iter_mut().zip(planes) {
+                if id >= MAX_RESIDENT_EXPERTS { return Err("invalid resident expert ID".into()); }
+                let word = &mut seen[id >> 6];
+                let bit = 1u64 << (id & 63);
+                if (*word & bit) != 0 { continue; }
+                *word |= bit;
+                let mut triple = [0usize; 3];
+                for (dest, plane) in triple.iter_mut().zip(planes) {
                     *dest = *plane.and_then(|index| index.get(&id)).ok_or("missing resident expert plane")?;
                     if !matches!(self.entries[*dest].as_ref().unwrap().state, State::Ready(_)) {
                         return Err("unpublished resident expert plane".into());
                     }
                 }
-                count += 1;
+                slots.push(triple);
             }
         }
-        for &slot in slots[..count].as_flattened() { self.touch(slot); }
+        for [s0, s1, s2] in slots {
+            self.touch(s0);
+            self.touch(s1);
+            self.touch(s2);
+        }
         Ok(())
     }
 
@@ -789,6 +1455,9 @@ impl ExpertCache {
     #[inline]
     fn touch(&mut self, slot: usize) {
         let node = self.lru[slot];
+        if node.delivered {
+            self.bump_freq_slot(slot);
+        }
         if node.delivered && node.segment == 1 {
             self.counters.hits += 1;
             let slot_u32 = slot as u32;
@@ -812,11 +1481,10 @@ impl ExpertCache {
         }
         entry.delivered = true;
         self.append(slot);
-        // Leave roughly a quarter for probation, but do not penalize a single
-        // large reused projection solely because it exceeds the protected target.
-        let target = self.budget - self.budget / 4;
+        // Leave probation headroom without penalizing a single large reused projection.
+        let target = self.protected_target();
         while self.queues[1].bytes > target && self.queues[1].head != self.queues[1].tail {
-            let demoted = self.queues[1].head as usize;
+            let demoted = self.pick_demote_victim();
             self.unlink(demoted);
             self.lru[demoted].segment = 0;
             self.append(demoted);
@@ -828,6 +1496,7 @@ impl ExpertCache {
         let node = self.lru[slot];
         if node.delivered {
             self.counters.hits += 1;
+            self.bump_freq_slot(slot);
         }
         if node.segment == 1 {
             self.lru[slot].delivered = true;
@@ -844,7 +1513,7 @@ impl ExpertCache {
             self.queues[1].tail = slot_u32;
             return;
         }
-        let target = self.budget - self.budget / 4;
+        let target = self.protected_target();
         self.unlink(slot);
         self.lru[slot].delivered = true;
         if self.queues[1].bytes.saturating_add(node.bytes) <= target {
@@ -959,6 +1628,9 @@ impl ExpertCache {
         self.unlink(slot);
         let entry = self.entries[slot].take().unwrap();
         self.reserved -= entry.bytes;
+        if let Some(cb) = self.class_bytes.get_mut(&entry.bytes) {
+            *cb = cb.saturating_sub(entry.bytes);
+        }
         if matches!(entry.state, State::Ready(_)) {
             self.shared.resident.fetch_sub(entry.bytes, Ordering::Relaxed);
         }
@@ -1001,16 +1673,14 @@ fn read_job(files: &[File], job: &mut Job, shared: &Shared) -> Loaded {
         Payload::Host(v) => v.as_mut_slice(),
         Payload::Metal(buffer) => buffer.bytes_mut(),
     };
-    let mut cursor = 0;
-    for (file, range) in &job.ranges {
+    for &(file, ref range, dst_off) in &job.ranges {
         if shared.stopping.load(Ordering::Relaxed) {
             return Err("expert reader shutting down".into());
         }
         let len = range.end - range.start;
-        files[*file].read_exact_at(&mut data[cursor..cursor + len], range.start as u64)
+        files[file].read_exact_at(&mut data[dst_off..dst_off + len], range.start as u64)
             .map_err(|error| format!("read file {file} at {} ({len} bytes): {error}", range.start))?;
         shared.bytes_read.fetch_add(len, Ordering::Relaxed);
-        cursor += len;
     }
     if job.lane_bytes != 0 {
         if let Payload::Metal(buffer) = &mut payload { buffer.pack_lanes(job.lane_bytes); }
@@ -1479,6 +2149,48 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_slab_for_respects_pinned_prefix() {
+        let gpu = Linear::new().unwrap();
+        let file = input(&vec![5u8; 40 << 20]);
+        // Budget = 128 MiB -> slab_bytes = 64 MiB.
+        // Place pinned layer 0 (40 MiB) in slab 0 (oldest LRU!) and unpinned layer 1 (40 MiB) in slab 1.
+        let mut cache = ExpertCache::new(vec![file], 128 << 20).unwrap();
+        cache.preflight_slab(&gpu).unwrap();
+        let r40 = vec![(0, 0..(32 << 20)), (0, (32 << 20)..(36 << 20)), (0, (36 << 20)..(40 << 20))];
+        cache.schedule("layers.0.switch_mlp.w1", 0, r40.clone(), Some((&gpu, false))).unwrap();
+        let _ = cache.get("layers.0.switch_mlp.w1", 0).unwrap().unwrap();
+        cache.schedule("layers.1.switch_mlp.w1", 0, r40, Some((&gpu, false))).unwrap();
+        let _ = cache.get("layers.1.switch_mlp.w1", 0).unwrap().unwrap();
+        assert_eq!(cache.slabs.len(), 2);
+
+        cache.set_pinned_prefix(Some("layers.0.switch_mlp"));
+        // Even though slab 0 is the oldest LRU slab, it holds pinned layer 0 and MUST NOT be reclaimed!
+        let reclaimed = cache.reclaim_slab_for("layers.9.switch_mlp.w2", 32 << 20).unwrap();
+        assert!(reclaimed.is_some());
+        assert!(
+            cache.contains("layers.0.switch_mlp.w1", 0),
+            "reclaim_slab_for evicted pinned layers.0.switch_mlp.w1[0]"
+        );
+        assert!(
+            !cache.contains("layers.1.switch_mlp.w1", 0),
+            "reclaim_slab_for should have reclaimed unpinned slab 1"
+        );
+        cache.set_pinned_prefix(None);
+    }
+
+    #[test]
+    fn touch_selected_supports_up_to_max_resident_experts() {
+        let names = ["gate", "up", "down"].map(str::to_owned);
+        let mut cache = ExpertCache::new(vec![input(b"abcd")], 64).unwrap();
+        for name in &names {
+            cache.prefetch(name, 300, vec![(0, 0..1)]).unwrap();
+            cache.get(name, 300).unwrap().unwrap();
+        }
+        cache.touch_selected(&names, &[300, 300]).unwrap();
+        assert!(cache.touch_selected(&names, &[MAX_RESIDENT_EXPERTS as u32]).is_err());
+    }
+
+    #[test]
     fn free_slice_splitting_and_mxfp4_never_caches_host_fallback() {
         let gpu = Linear::new().unwrap();
         let file = input(&vec![3u8; 4 << 20]);
@@ -1577,5 +2289,64 @@ mod tests {
         assert!(!oom);
         assert!(buf.is_none(), "allocation past max_slabs must stop");
         drop(held);
+    }
+
+    #[test]
+    fn janght_4class_placed_slab_pool_zero_thrash() {
+        let gpu = Linear::new().unwrap();
+        let mut backing = vec![0u8; 4 << 20];
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8;
+        }
+        let file = input(&backing);
+        let mut cache = ExpertCache::new(vec![file], 64 << 20).unwrap();
+        cache.preflight_slab(&gpu).unwrap();
+        assert!(cache.slab_enabled());
+        assert_eq!(ExpertCache::key_freq_weight("mtp.0.ffn.experts.gate_proj"), 4);
+
+        // Exercise all 4 JANGHT1.4 bucket sizes via `schedule_placed` with non-contiguous dst_off!
+        let buckets = [1_638_400usize, 2_457_600, 3_276_800, 4_096_000];
+        for (ci, &slab_bytes) in buckets.iter().enumerate() {
+            let key = format!("layers.{ci}.ffn.experts.down_proj");
+            let off1 = (slab_bytes - 8192) & !255;
+            let off2 = (slab_bytes - 4096) & !255;
+            for e in 0..4 {
+                cache
+                    .schedule_placed(
+                        &key,
+                        e,
+                        vec![
+                            (0, 0..16384, 0),
+                            (0, 32768..(32768 + 2048), off1),
+                            (0, 65536..(65536 + 1024), off2),
+                        ],
+                        slab_bytes,
+                        &gpu,
+                    )
+                    .unwrap();
+                let plane = cache.get(&key, e).unwrap().unwrap();
+                assert!(plane.packed().is_some(), "class {ci} expert {e} must live on slab");
+                let slot = cache.lookup(&key, e).unwrap();
+                assert!(cache.entries[slot].as_ref().unwrap().slab_id.is_some());
+            }
+        }
+        // Also verify `insert_preloaded_padded` places into exact bucketed slab size without host fallback.
+        let staged = vec![0x5Au8; 1_500_000];
+        let inserted = cache
+            .insert_preloaded_padded("layers.0.ffn.experts.gate_proj", 9, &staged, 1_638_400, &gpu, 3, true)
+            .unwrap();
+        assert!(inserted);
+        let p = cache.get("layers.0.ffn.experts.gate_proj", 9).unwrap().unwrap();
+        assert!(p.packed().is_some());
+        assert!(cache.slab_enabled());
+        // Verify `insert_preloaded_padded` obeys `reserved <= budget` under heavy pressure.
+        for e in 10..64 {
+            let ok = cache
+                .insert_preloaded_padded("layers.0.ffn.experts.gate_proj", e, &staged, 1_638_400, &gpu, 2, false)
+                .unwrap();
+            assert!(ok, "padded insert {e} should succeed");
+            assert!(cache.reserved <= cache.budget, "reserved {} exceeded budget {}", cache.reserved, cache.budget);
+        }
+        assert!(cache.slab_enabled());
     }
 }

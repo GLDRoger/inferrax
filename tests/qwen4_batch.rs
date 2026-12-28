@@ -2888,3 +2888,766 @@ fn qwen4_native_mtp_matches_serial_and_speculates() {
     assert!(sched.is_empty());
     assert_eq!(got2, expected2, "Qwen4 native MTP prefix-cached output diverged");
 }
+
+#[test]
+fn qwen4_batch_caps_routed_groups_over_8_seqs_and_16_rows() {
+    // Regression: Qwen4::forward_batch_capturing previously grouped ready rows by
+    // (start, len, rope_delta) without capping group.len() <= 8 or group.len() * len <= 16,
+    // causing State::routed to reject >8 sequences or >16 total rows under concurrent serving.
+    let f = Fixture::packed(true, false);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(8 << 20);
+    c.set_expert_cache_bytes(2 << 20).unwrap();
+
+    // 1) 10 concurrent 1-token sequences at identical start position (group.len() == 10 > 8).
+    let ref0 = reference(&c, &[0], 4);
+    let ref1 = reference(&c, &[1], 4);
+    let mut s = Scheduler::new(&c, 12, 64).unwrap();
+    for i in 0..10 {
+        let p = if i % 2 == 0 { vec![0] } else { vec![1] };
+        s.submit(&format!("s{i}"), p, 4).unwrap();
+    }
+    let events = drain(&mut s);
+    for i in 0..10 {
+        let expected = if i % 2 == 0 { &ref0 } else { &ref1 };
+        assert_sequence(&events, &format!("s{i}"), expected);
+    }
+
+    // 2) 4 concurrent 6-token sequences at identical start position (4 * 6 = 24 > 16 rows).
+    let p_a = vec![0, 1, 0, 1, 0, 1];
+    let p_b = vec![1, 0, 1, 0, 1, 0];
+    let ref_a = reference(&c, &p_a, 4);
+    let ref_b = reference(&c, &p_b, 4);
+    let mut s2 = Scheduler::new(&c, 8, 64).unwrap();
+    for i in 0..4 {
+        let p = if i % 2 == 0 { p_a.clone() } else { p_b.clone() };
+        s2.submit(&format!("m{i}"), p, 4).unwrap();
+    }
+    let events2 = drain(&mut s2);
+    for i in 0..4 {
+        let expected = if i % 2 == 0 { &ref_a } else { &ref_b };
+        assert_sequence(&events2, &format!("m{i}"), expected);
+    }
+}
+
+#[test]
+fn qwen4_shared_meta_survives_shared_cache_resize() {
+    // Regression: Routed::shared_meta previously cached raw MTLBuffer pointers in a OnceCell
+    // forever without checking Checkpoint::shared_identity(), risking UAF when the shared
+    // cache is resized or cleared between sessions.
+    let f = Fixture::packed(true, false);
+    let mut c = f.open();
+    c.set_shared_cache_bytes(4 << 20);
+    c.set_expert_cache_bytes(2 << 20).unwrap();
+    let expected = c.decoder().unwrap().prefill(&[0, 1, 0, 1]).unwrap();
+
+    // Force a full shared-cache rebuild (new shared_identity generation).
+    c.set_shared_cache_bytes(8 << 20);
+    let got = c.decoder().unwrap().prefill(&[0, 1, 0, 1]).unwrap();
+    assert_eq!(got, expected, "logits diverged after shared cache resize");
+}
+
+#[test]
+fn qwen4_mtp_respects_reduced_context_limit_and_multimodal_rope() {
+    // Regression:
+    // 1. Qwen4Mtp stored `limit` inside Rc<MtpShared>, so set_context_limit never updated
+    //    propose()'s tent_pos check, and clone_live lost limit & rope_delta.
+    // 2. Multimodal prompts with negative rope_delta previously ran MTP pending_tokens from
+    //    committed_pos == 0 with scalar time + rope_delta < 0 instead of 3D MRoPE positions.
+    let f = Fixture::packed(true, false);
+    let cfg_path = f.0.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["text_config"]["partial_rotary_factor"] = json!(1.0);
+    cfg["text_config"]["rope_theta"] = json!(10000.0);
+    cfg["text_config"]["rope_scaling"] = json!({"type": "mrope", "mrope_section": [1, 0, 0]});
+    cfg["text_config"]["mtp"] = json!({
+        "hybrid": true,
+        "layer_types": ["full_attention"],
+        "num_hidden_layers": 1,
+        "rope_theta": 10000.0
+    });
+    cfg["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    cfg["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    // Append native language_model.mtp.* tensors (same layout as qwen4_native_mtp_matches_serial_and_speculates).
+    let st_path = f.0.join("model.safetensors");
+    let orig_bytes = fs::read(&st_path).unwrap();
+    let hdr_len = u64::from_le_bytes(orig_bytes[..8].try_into().unwrap()) as usize;
+    let mut header: serde_json::Map<String, Value> =
+        serde_json::from_slice(&orig_bytes[8..8 + hdr_len]).unwrap();
+    let mut data = orig_bytes[8 + hdr_len..].to_vec();
+    let mut add_f32 = |name: &str, shape: &[usize], vals: &[f32]| {
+        let start = data.len();
+        data.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    add_f32("mtp.pre_fc_norm_embedding.weight", &[256], &[0.0; 256]);
+    add_f32("mtp.pre_fc_norm_hidden.weight", &[1024], &[0.0; 1024]);
+    let mut fc_e = vec![0.0f32; 256 * 256];
+    let mut fc_h = vec![0.0f32; 256 * 256];
+    for i in 0..256 {
+        fc_e[i * 256 + i] = 0.25;
+        fc_h[i * 256 + i] = 0.75;
+    }
+    add_f32("mtp.fc_embedding.weight", &[256, 256], &fc_e);
+    add_f32("mtp.fc_hidden.weight", &[256, 256], &fc_h);
+    let copy_keys: Vec<(String, String)> = header
+        .keys()
+        .filter_map(|k| {
+            if let Some(suf) = k.strip_prefix("language_model.model.layers.0.") {
+                Some((k.clone(), format!("language_model.mtp.layers.0.{suf}")))
+            } else if let Some(suf) = k.strip_prefix("language_model.model.hyper_connection_mixer.") {
+                Some((k.clone(), format!("language_model.mtp.hyper_connection_mixer.{suf}")))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (src_k, dst_k) in copy_keys {
+        let entry = header[&src_k].clone();
+        let offs = entry["data_offsets"].as_array().unwrap();
+        let (s0, s1) = (offs[0].as_u64().unwrap() as usize, offs[1].as_u64().unwrap() as usize);
+        let start = data.len();
+        data.extend_from_within(s0..s1);
+        header.insert(
+            dst_k,
+            json!({"dtype": entry["dtype"], "shape": entry["shape"], "data_offsets": [start, data.len()]}),
+        );
+    }
+    let mut hdr_str = Value::Object(header).to_string();
+    while !hdr_str.len().is_multiple_of(8) { hdr_str.push(' '); }
+    let mut out_bytes = (hdr_str.len() as u64).to_le_bytes().to_vec();
+    out_bytes.extend_from_slice(hdr_str.as_bytes());
+    out_bytes.extend_from_slice(&data);
+    fs::write(&st_path, out_bytes).unwrap();
+
+    let mut ckpt = f.open();
+    ckpt.set_shared_cache_bytes(8 << 20);
+    ckpt.set_expert_cache_bytes(2 << 20).unwrap();
+    let prompt = vec![0u32, 2, 2, 2, 2, 1, 0, 1];
+    let img_embeds = std::sync::Arc::new(vec![0.15f32; 4 * 256]);
+    let mm = std::sync::Arc::new(inferrax::vision::PromptMultimodal::build(
+        prompt.len(),
+        vec![inferrax::vision::ImageSpan {
+            start: 1,
+            grid_thw: [1, 4, 4],
+            n_tokens: 4,
+            out_hidden: 256,
+            hash: 0xbeef,
+            embeds: img_embeds,
+        }],
+        2,
+        [1, 0, 0],
+        false,
+        1,
+    ));
+    assert!(mm.rope_delta < 0, "expected negative rope_delta, got {}", mm.rope_delta);
+
+    // Serial multimodal reference with reduced max_model_len = 16.
+    let mut ref_dec = ckpt.decoder_with_max_model_len(Some(16)).unwrap();
+    ref_dec.set_multimodal(Some(mm.clone()));
+    let mut logits = ref_dec.prefill(&prompt).unwrap();
+    let mut expected = Vec::new();
+    for _ in 0..8 {
+        let tok = greedy_token(&logits).unwrap();
+        expected.push(tok);
+        if expected.len() < 8 {
+            logits = ref_dec.step(tok).unwrap();
+        }
+    }
+
+    // Speculative multimodal generation with native Qwen4 MTP + reduced max_model_len = 16 + prefix cache!
+    let mut sched = Scheduler::with_options(
+        &ckpt,
+        None,
+        inferrax::scheduler::SchedulerOptions {
+            max_sequences: 2,
+            token_budget: 32,
+            lookahead: 3,
+            max_model_len: Some(16),
+            prefix_cache_entries: 4,
+        },
+    )
+    .unwrap();
+    sched.submit_multimodal("mm-1", prompt.clone(), 8, &[], Some(mm.clone())).unwrap();
+    let events1 = drain(&mut sched);
+    assert_sequence(&events1, "mm-1", &expected);
+    assert!(sched.draft_stats().verified > 0, "expected multimodal MTP drafts");
+
+    // Second request sharing the exact multimodal prefix exercises clone_live / restore with
+    // reduced max_model_len and negative rope_delta!
+    sched.submit_multimodal("mm-2", prompt, 8, &[], Some(mm)).unwrap();
+    let events2 = drain(&mut sched);
+    assert_sequence(&events2, "mm-2", &expected);
+}
+
+/// Build a tiny Qwen4 fixture with PLE enabled and a hybrid layer stack (GQA + DeltaNet)
+/// or QSA sparse attention, or native MTP, for persistent SSD prefix-cache round-trip tests.
+fn temp_ssd_dir(tag: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "emlx-qwen4-ssd-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Attach a native `language_model.mtp.*` head (cloning layer 0) to a packed Qwen4 fixture.
+fn attach_qwen4_mtp(f: &Fixture) {
+    let cfg_path = f.0.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["text_config"]["mtp"] = json!({
+        "hybrid": true,
+        "layer_types": ["full_attention"],
+        "num_hidden_layers": 1,
+        "rope_theta": 10000000
+    });
+    cfg["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    cfg["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    let st_path = f.0.join("model.safetensors");
+    let orig_bytes = fs::read(&st_path).unwrap();
+    let hdr_len = u64::from_le_bytes(orig_bytes[..8].try_into().unwrap()) as usize;
+    let mut header: serde_json::Map<String, Value> =
+        serde_json::from_slice(&orig_bytes[8..8 + hdr_len]).unwrap();
+    let mut data = orig_bytes[8 + hdr_len..].to_vec();
+    let mut add_f32 = |name: &str, shape: &[usize], vals: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
+        let start = data.len();
+        data.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    add_f32("mtp.pre_fc_norm_embedding.weight", &[256], &[0.0; 256]);
+    add_f32("mtp.pre_fc_norm_hidden.weight", &[1024], &[0.0; 1024]);
+    let mut fc_e = vec![0.0f32; 256 * 256];
+    let mut fc_h = vec![0.0f32; 256 * 256];
+    for i in 0..256 {
+        fc_e[i * 256 + i] = 0.25;
+        fc_h[i * 256 + i] = 0.75;
+    }
+    add_f32("mtp.fc_embedding.weight", &[256, 256], &fc_e);
+    add_f32("mtp.fc_hidden.weight", &[256, 256], &fc_h);
+    let copy_keys: Vec<(String, String)> = header
+        .keys()
+        .filter_map(|k| {
+            if let Some(suf) = k.strip_prefix("language_model.model.layers.0.") {
+                Some((k.clone(), format!("language_model.mtp.layers.0.{suf}")))
+            } else if let Some(suf) = k.strip_prefix("language_model.model.hyper_connection_mixer.") {
+                Some((k.clone(), format!("language_model.mtp.hyper_connection_mixer.{suf}")))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (src_k, dst_k) in copy_keys {
+        let entry = header[&src_k].clone();
+        let offs = entry["data_offsets"].as_array().unwrap();
+        let (s0, s1) = (offs[0].as_u64().unwrap() as usize, offs[1].as_u64().unwrap() as usize);
+        let start = data.len();
+        data.extend_from_within(s0..s1);
+        header.insert(
+            dst_k,
+            json!({"dtype": entry["dtype"], "shape": entry["shape"], "data_offsets": [start, data.len()]}),
+        );
+    }
+    let mut hdr_str = Value::Object(header).to_string();
+    while !hdr_str.len().is_multiple_of(8) { hdr_str.push(' '); }
+    let mut out_bytes = (hdr_str.len() as u64).to_le_bytes().to_vec();
+    out_bytes.extend_from_slice(hdr_str.as_bytes());
+    out_bytes.extend_from_slice(&data);
+    fs::write(&st_path, out_bytes).unwrap();
+}
+
+/// Build a compact Qwen4 QSA fixture (sparse indexer past budget=16, compress_ratio=4).
+fn make_qwen4_qsa_fixture() -> Fixture {
+    let f = Fixture::build(false, true);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(f.0.join("config.json")).unwrap()).unwrap();
+    let t = &mut cfg["text_config"];
+    t["hidden_size"] = json!(256);
+    t["num_attention_heads"] = json!(4);
+    t["num_key_value_heads"] = json!(2);
+    t["head_dim"] = json!(64);
+    t["num_experts"] = json!(4);
+    t["num_experts_per_tok"] = json!(2);
+    t["num_hidden_layers"] = json!(2);
+    t["indexer_n_heads"] = json!(2);
+    t["indexer_kv_heads"] = json!(1);
+    t["indexer_head_dim"] = json!(64);
+    t["indexer_budget"] = json!(16);
+    t["indexer_compress_ratio"] = json!(4);
+    t["max_position_embeddings"] = json!(128);
+    t["layer_types"] = json!(["indexed_attention", "linear_attention"]);
+    t["linear_num_key_heads"] = json!(1);
+    t["linear_num_value_heads"] = json!(1);
+    t["linear_key_head_dim"] = json!(4);
+    t["linear_value_head_dim"] = json!(4);
+    t["linear_conv_kernel_dim"] = json!(4);
+    t["ple_layer_ids"] = json!([1]);
+    t["ngram_size"] = json!(2);
+    t["heads_per_ngram"] = json!(1);
+    t["ple_embed_dim"] = json!(64);
+    t["split_ngram_parts"] = json!(1);
+    t["ple_conv_kernel_size"] = json!(2);
+    t["eos_token_id"] = json!(3);
+    t["rope_parameters"] = json!({"rope_theta": 10000.0, "partial_rotary_factor": 1.0});
+    cfg["quantization"] = json!({"bits": 4, "group_size": 64, "mode": "affine"});
+    fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut add = |name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
+        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+        add(name, "F32", shape, &bytes);
+    };
+    let emb: Vec<f32> = (0..4 * 256).map(|i| {
+        let (tok, c) = (i / 256, i % 256);
+        let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
+        sgn * (((tok * 19 + c * 7) % 13 + 1) as f32) * 0.05
+    }).collect();
+    add_f32(&mut add, "model.embed_tokens.weight", &[4, 256], &emb);
+    add_f32(&mut add, "lm_head.weight", &[4, 256], &emb);
+    add_f32(&mut add, "model.hyper_connection_mixer.hc_norm.weight", &[1024], &[0.0; 1024]);
+    add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_down.weight", &[4, 1024], &[0.001; 4096]);
+    add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_up.weight", &[1024, 4], &[0.001; 4096]);
+
+    for li in 0..2usize {
+        let layer = format!("model.layers.{li}");
+        for sub in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let base = format!("{layer}.{sub}");
+            add_f32(&mut add, &format!("{base}.hc_norm.weight"), &[1024], &[0.0; 1024]);
+            add_f32(&mut add, &format!("{base}.input_mix_weight_down.weight"), &[4, 1024], &[0.0005; 4096]);
+            add_f32(&mut add, &format!("{base}.input_mix_weight_up.weight"), &[1024, 4], &[0.0005; 4096]);
+            add_f32(&mut add, &format!("{base}.block_inject_weight.weight"), &[4, 1024], &[0.0003; 4096]);
+        }
+        if li == 0 {
+            for name in ["q", "k"] {
+                add_f32(&mut add, &format!("{layer}.self_attn.{name}_norm.weight"), &[64], &[0.0; 64]);
+            }
+            for (name, rows, cols) in [("q", 512, 256), ("k", 128, 256), ("v", 128, 256), ("o", 256, 256)] {
+                let vals: Vec<f32> = (0..rows * cols).map(|i| (((i * 13 + rows) % 17) as f32 - 8.0) * 0.004).collect();
+                add_f32(&mut add, &format!("{layer}.self_attn.{name}_proj.weight"), &[rows, cols], &vals);
+            }
+            // QSA indexer: (2 + 1) * 64 = 192 rows x 256 cols.
+            let idx_w: Vec<f32> = (0..192 * 256).map(|i| (((i * 29 + i / 17) % 23) as f32 - 11.0) * 0.004).collect();
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.index_qk_proj.weight"), &[192, 256], &idx_w);
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.q_layernorm.weight"), &[64], &[0.0; 64]);
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.k_layernorm.weight"), &[64], &[0.0; 64]);
+            // GPU-resident PLE on layer 0 (`ple_layer_ids = [1]`): affine-4bit key/value projections -> ring buffer.
+            let ple = format!("{layer}.ple");
+            let add_i64 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, vals: &[i64]| {
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                add(name, "I64", &[vals.len()], &bytes);
+            };
+            add_i64(&mut add, &format!("{ple}.ple_embedding.layer_multipliers"), &[1, 3]);
+            add_i64(&mut add, &format!("{ple}.ple_embedding.ngram_heads_vocab_sizes"), &[7]);
+            add_i64(&mut add, &format!("{ple}.ple_embedding.ngram_heads_offsets"), &[0]);
+            let tbl: Vec<f32> = (0..7 * 64).map(|i| ((i * 5 + 1) % 13) as f32 * 0.015 - 0.09).collect();
+            add_f32(&mut add, &format!("{ple}.ple_embedding.ngram_embedding.shards.0.weight"), &[7, 64], &tbl);
+            for (pname, rows, seed) in [("key_proj", 1024usize, 3usize), ("value_proj", 256usize, 7usize)] {
+                let base = format!("{ple}.{pname}");
+                let codes: Vec<u8> = (0..rows * 32).map(|i| (i * 11 + i / 17 + seed * 29) as u8).collect();
+                add(&format!("{base}.weight"), "U32", &[rows, 8], &codes);
+                add(&format!("{base}.scales"), "BF16", &[rows, 1], &0x3a80_u16.to_le_bytes().repeat(rows));
+                add(&format!("{base}.biases"), "BF16", &[rows, 1], &0xbc40_u16.to_le_bytes().repeat(rows));
+            }
+            for nm in ["key", "query", "conv"] {
+                add_f32(&mut add, &format!("{ple}.norm_{nm}.weight"), &[1024], &[0.0; 1024]);
+            }
+            add_f32(&mut add, &format!("{ple}.conv1d.weight"), &[1024, 2, 1], &[0.005, 0.01].repeat(1024));
+        } else {
+            let b = format!("{layer}.linear_attn");
+            add_f32(&mut add, &format!("{b}.conv1d.weight"), &[12, 4, 1], &[0.1, 0.2, 0.3, 0.4].repeat(12));
+            add_f32(&mut add, &format!("{b}.norm.weight"), &[4], &[1.0; 4]);
+            add_f32(&mut add, &format!("{b}.dt_bias"), &[1], &[0.0]);
+            add_f32(&mut add, &format!("{b}.A_log"), &[1], &[-1.0]);
+            for (p, r, k) in [("in_proj_qkv", 12, 256), ("in_proj_z", 4, 256), ("in_proj_b", 1, 256),
+                              ("in_proj_a", 1, 256), ("out_proj", 256, 4)] {
+                let vals: Vec<f32> = (0..r * k).map(|i| (((i * 7 + r) % 11) as f32 - 5.0) * 0.003).collect();
+                add_f32(&mut add, &format!("{b}.{p}.weight"), &[r, k], &vals);
+            }
+        }
+        let gates = [vec![0.02; 256], vec![-0.02; 256], vec![0.01; 256], vec![-0.01; 256]].concat();
+        add_f32(&mut add, &format!("{layer}.mlp.gate.weight"), &[4, 256], &gates);
+        add_f32(&mut add, &format!("{layer}.mlp.shared_expert_gate.weight"), &[1, 256], &[0.002; 256]);
+        for (prefix, n) in [("switch_mlp", 4usize), ("shared_expert", 1)] {
+            for (pi, name) in ["gate", "up", "down"].into_iter().enumerate() {
+                let base = format!("{layer}.mlp.{prefix}.{name}_proj");
+                let shape = |cols| if n == 4 { vec![n, 256, cols] } else { vec![256, cols] };
+                let codes: Vec<u8> = (0..n * 32768).map(|i| (i * 13 + i / 27 + pi * 19 + li * 7) as u8).collect();
+                add(&format!("{base}.weight"), "U32", &shape(32), &codes);
+                add(&format!("{base}.scales"), "BF16", &shape(4), &0x3b80_u16.to_le_bytes().repeat(n * 1024));
+                add(&format!("{base}.biases"), "BF16", &shape(4), &0xbcc0_u16.to_le_bytes().repeat(n * 1024));
+            }
+        }
+    }
+    let mut hdr = Value::Object(header).to_string();
+    while !hdr.len().is_multiple_of(8) { hdr.push(' '); }
+    let mut st = (hdr.len() as u64).to_le_bytes().to_vec();
+    st.extend_from_slice(hdr.as_bytes());
+    st.extend_from_slice(&data);
+    fs::write(f.0.join("model.safetensors"), &st).unwrap();
+    f
+}
+
+fn greedy_cont(dec: &mut inferrax::Decoder<'_>, first_logits: Vec<f32>, steps: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(steps);
+    let mut logits = first_logits;
+    for i in 0..steps {
+        let tok = greedy_token(&logits).unwrap();
+        out.push(tok);
+        if i + 1 < steps {
+            logits = dec.step(tok).unwrap();
+        }
+    }
+    out
+}
+
+#[test]
+fn qwen4_ssd_prefix_roundtrip_ple_hybrid_qsa_and_mtp() {
+    use inferrax::kv_store::{KvStore, KvStoreConfig};
+
+    // 1) PLE-enabled Qwen4 (GQA + PLE n-grams + ShortConv + GPU ring), FP16 and INT8 KV.
+    //    Test both GPU-resident PLE (`shared_cache > 0` => ring + gpu_pos > 0) and CPU-fallback
+    //    PLE (`shared_cache == 0` => ShortConv history).
+    let f_ple = Fixture::with_bad_token(true, false, 0.5);
+    let prompt_ple: Vec<u32> = vec![0, 1, 2, 0, 1, 3, 2, 1, 0, 2, 1, 0, 1, 2];
+    let p_ple = 9usize;
+    for (shared_bytes, tag) in [(64 << 20, "gpu-ple"), (0, "cpu-ple")] {
+        for kv_mode in [inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
+            let mut ckpt = f_ple.open();
+            ckpt.set_kv_cache(kv_mode);
+            ckpt.set_shared_cache_bytes(shared_bytes);
+            let dir = temp_ssd_dir(&format!("{tag}-{kv_mode:?}"));
+            let mut cold = ckpt.decoder().unwrap();
+            let cold_l = cold.prefill(&prompt_ple).unwrap();
+            let expected = greedy_cont(&mut cold, cold_l, 6);
+
+            let fp = ckpt.kv_fingerprint(cold.context_limit(), tag);
+            {
+                let store = KvStore::open(KvStoreConfig::new(dir.clone(), 64 << 20), fp).unwrap();
+                let mut a = ckpt.decoder().unwrap();
+                a.prefill(&prompt_ple[..p_ple]).unwrap();
+                a.persist_prefix(&store, &prompt_ple[..p_ple], &[]).unwrap();
+                assert_eq!(store.stats().entries, 1);
+                assert!(store.stats().bytes > 0);
+                eprintln!("qwen4 {tag} kv={kv_mode:?} pos={p_ple} exported_bytes={}", store.stats().bytes);
+            }
+            // Brand-new KvStore::open on the same dir + fresh decoder B.
+            let store2 = KvStore::open(KvStoreConfig::new(dir.clone(), 64 << 20), fp).unwrap();
+            let mut b = ckpt.decoder().unwrap();
+            let restored = b.restore_prefix(&store2, &prompt_ple, &[]).unwrap();
+            assert_eq!(restored, p_ple, "{tag} {kv_mode:?}: restored pos mismatch");
+            let b_l = b.prefill(&prompt_ple[p_ple..]).unwrap();
+            let got = greedy_cont(&mut b, b_l, 6);
+            assert_eq!(got, expected, "{tag} {kv_mode:?}: continuation diverged from cold");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    // 2) Hybrid QSA + DeltaNet Qwen4:
+    //    - pos = 27 (past sparse QSA budget=16, trims KV, qsa_raw_k, and qsa_block_k)
+    //    - pos = 3  (< compress_ratio=4, so qsa_block_k has 0 complete blocks / copy=0)
+    let f_qsa = make_qwen4_qsa_fixture();
+    let prompt_qsa: Vec<u32> = (0..38).map(|i| ((i * 5 + i / 3 + (i % 7)) % 4) as u32).collect();
+    for p_qsa in [3usize, 27usize] {
+        for kv_mode in [inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
+            let mut ckpt = f_qsa.open();
+            ckpt.set_kv_cache(kv_mode);
+            ckpt.set_shared_cache_bytes(64 << 20);
+            ckpt.set_expert_cache_bytes(64 << 20).unwrap();
+            let dir = temp_ssd_dir(&format!("qsa-p{p_qsa}-{kv_mode:?}"));
+            let mut cold = ckpt.decoder().unwrap();
+            let cold_l = cold.prefill(&prompt_qsa).unwrap();
+            let expected = greedy_cont(&mut cold, cold_l, 6);
+
+            let fp = ckpt.kv_fingerprint(cold.context_limit(), "");
+            let exported_bytes: u64;
+            {
+                let store = KvStore::open(KvStoreConfig::new(dir.clone(), 64 << 20), fp).unwrap();
+                let mut a = ckpt.decoder().unwrap();
+                a.prefill(&prompt_qsa[..p_qsa]).unwrap();
+                a.persist_prefix(&store, &prompt_qsa[..p_qsa], &[]).unwrap();
+                exported_bytes = store.stats().bytes;
+                eprintln!("qwen4 qsa+delta kv={kv_mode:?} pos={p_qsa} exported_bytes={exported_bytes}");
+            }
+            assert!(exported_bytes > 0);
+            let store2 = KvStore::open(KvStoreConfig::new(dir.clone(), 64 << 20), fp).unwrap();
+            let mut b = ckpt.decoder().unwrap();
+            let restored = b.restore_prefix(&store2, &prompt_qsa, &[]).unwrap();
+            assert_eq!(restored, p_qsa, "QSA p={p_qsa} {kv_mode:?}: restored pos mismatch");
+            let b_l = b.prefill(&prompt_qsa[p_qsa..]).unwrap();
+            let got = greedy_cont(&mut b, b_l, 6);
+            assert_eq!(got, expected, "QSA p={p_qsa} {kv_mode:?}: continuation diverged from cold");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    // 3) Hybrid Qwen4 with native MTP enabled:
+    //    (a) Persist after prefill (`committed_pos == 0`, `pending_tokens` + `last_target_hc` populated)
+    //    (b) Persist mid-generation after `propose_mtp` + `verify_greedy` (`committed_pos > 0` + `last_target_hc`)
+    //    Verify both greedy continuation and MTP draft proposals match cold bit-for-bit.
+    let f_mtp = Fixture::packed(true, false);
+    attach_qwen4_mtp(&f_mtp);
+    let prompt_mtp: Vec<u32> = vec![0, 1, 2, 0, 1, 2, 1, 0, 2, 1, 0, 1];
+    let p_mtp = 7usize;
+    for kv_mode in [inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
+        let mut ckpt = f_mtp.open();
+        ckpt.set_kv_cache(kv_mode);
+
+        // Cold reference with MTP enabled for both greedy tokens and first-step draft parity.
+        let mut cold = ckpt.decoder().unwrap();
+        assert!(cold.has_builtin_mtp());
+        cold.enable_mtp().unwrap();
+        let cold_l = cold.prefill(&prompt_mtp).unwrap();
+        let cold_first = greedy_token(&cold_l).unwrap();
+        let cold_drafts = cold.propose_mtp(cold_first, 3).unwrap();
+        assert!(!cold_drafts.is_empty(), "expected Qwen4 MTP to propose drafts");
+        let mut expected = vec![cold_first];
+        let mut cold_cur = cold_first;
+        let mut cold_l2 = cold.step(cold_cur).unwrap();
+        for _ in 1..8 {
+            cold_cur = greedy_token(&cold_l2).unwrap();
+            expected.push(cold_cur);
+            cold_l2 = cold.step(cold_cur).unwrap();
+        }
+
+        // (a) Persist right after prefill(&prompt_mtp[..p_mtp]).
+        let dir_a = temp_ssd_dir(&format!("mtp-a-{kv_mode:?}"));
+        let fp = ckpt.kv_fingerprint(cold.context_limit(), "mtp");
+        {
+            let store = KvStore::open(KvStoreConfig::new(dir_a.clone(), 64 << 20), fp).unwrap();
+            let mut a = ckpt.decoder().unwrap();
+            a.enable_mtp().unwrap();
+            a.prefill(&prompt_mtp[..p_mtp]).unwrap();
+            a.persist_prefix(&store, &prompt_mtp[..p_mtp], &[]).unwrap();
+            eprintln!("qwen4 mtp(prefill) kv={kv_mode:?} pos={p_mtp} exported_bytes={}", store.stats().bytes);
+        }
+        let store2 = KvStore::open(KvStoreConfig::new(dir_a.clone(), 64 << 20), fp).unwrap();
+        let mut b = ckpt.decoder().unwrap();
+        b.enable_mtp().unwrap();
+        assert_eq!(b.restore_prefix(&store2, &prompt_mtp, &[]).unwrap(), p_mtp);
+        let b_l = b.prefill(&prompt_mtp[p_mtp..]).unwrap();
+        let mut cur = greedy_token(&b_l).unwrap();
+        assert_eq!(cur, cold_first);
+        let first_drafts = b.propose_mtp(cur, 3).unwrap();
+        assert_eq!(first_drafts, cold_drafts, "MTP {kv_mode:?}: restored drafts diverged from cold");
+        let mut got = vec![cur];
+        let verified = b.verify_greedy(cur, &first_drafts).unwrap();
+        for t in verified {
+            if got.len() < expected.len() { got.push(t); cur = t; }
+        }
+        while got.len() < expected.len() {
+            let drafts = b.propose_mtp(cur, 3).unwrap();
+            for t in b.verify_greedy(cur, &drafts).unwrap() {
+                if got.len() < expected.len() { got.push(t); cur = t; }
+            }
+        }
+        assert_eq!(got, expected, "MTP(a) {kv_mode:?}: restored MTP+verify diverged from cold");
+
+        // (b) Persist after an MTP propose + verify cycle (`committed_pos > 0` in MTP KV!).
+        let dir_b = temp_ssd_dir(&format!("mtp-b-{kv_mode:?}"));
+        let mut history = prompt_mtp.clone();
+        let persisted_len: usize;
+        let expected_after: Vec<u32>;
+        let expected_drafts_after: Vec<u32>;
+        {
+            let store = KvStore::open(KvStoreConfig::new(dir_b.clone(), 64 << 20), fp).unwrap();
+            let mut a = ckpt.decoder().unwrap();
+            a.enable_mtp().unwrap();
+            let a_l = a.prefill(&prompt_mtp).unwrap();
+            let first = greedy_token(&a_l).unwrap();
+            let d0 = a.propose_mtp(first, 3).unwrap();
+            let v0 = a.verify_greedy(first, &d0).unwrap();
+            // `a` consumed `first` and any accepted drafts (`v0.len()` tokens total); last of `v0` is pending.
+            history.push(first);
+            history.extend_from_slice(&v0[..v0.len() - 1]);
+            persisted_len = history.len();
+            assert_eq!(a.position(), Some(persisted_len));
+            a.persist_prefix(&store, &history, &[]).unwrap();
+            eprintln!("qwen4 mtp(committed) kv={kv_mode:?} pos={persisted_len} exported_bytes={}", store.stats().bytes);
+            // Continue `a` itself as ground truth for post-persist drafts + tokens.
+            let next_in = *v0.last().unwrap();
+            expected_drafts_after = a.propose_mtp(next_in, 3).unwrap();
+            let mut ea = vec![next_in];
+            let mut cur_a = next_in;
+            for t in a.verify_greedy(cur_a, &expected_drafts_after).unwrap() {
+                ea.push(t); cur_a = t;
+            }
+            while ea.len() < 6 {
+                let da = a.propose_mtp(cur_a, 3).unwrap();
+                for t in a.verify_greedy(cur_a, &da).unwrap() {
+                    if ea.len() < 6 { ea.push(t); cur_a = t; }
+                }
+            }
+            expected_after = ea;
+        }
+        let store_b2 = KvStore::open(KvStoreConfig::new(dir_b.clone(), 64 << 20), fp).unwrap();
+        let mut b2 = ckpt.decoder().unwrap();
+        b2.enable_mtp().unwrap();
+        let mut query = history.clone();
+        query.push(expected_after[0]);
+        assert_eq!(b2.restore_prefix(&store_b2, &query, &[]).unwrap(), persisted_len);
+        let b2_drafts = b2.propose_mtp(expected_after[0], 3).unwrap();
+        assert_eq!(b2_drafts, expected_drafts_after, "MTP(b) {kv_mode:?}: committed MTP drafts diverged");
+        let mut got_b2 = vec![expected_after[0]];
+        let mut cur_b2 = expected_after[0];
+        for t in b2.verify_greedy(cur_b2, &b2_drafts).unwrap() {
+            if got_b2.len() < expected_after.len() { got_b2.push(t); cur_b2 = t; }
+        }
+        while got_b2.len() < expected_after.len() {
+            let db = b2.propose_mtp(cur_b2, 3).unwrap();
+            for t in b2.verify_greedy(cur_b2, &db).unwrap() {
+                if got_b2.len() < expected_after.len() { got_b2.push(t); cur_b2 = t; }
+            }
+        }
+        assert_eq!(got_b2, expected_after, "MTP(b) {kv_mode:?}: committed MTP continuation diverged");
+
+        // Negative checks:
+        // (1) Mismatched context_limit rejected cleanly.
+        let mut bad_lim = ckpt.decoder_with_max_model_len(Some(cold.context_limit() - 1)).unwrap();
+        bad_lim.enable_mtp().unwrap();
+        assert!(bad_lim.restore_prefix(&store2, &prompt_mtp, &[]).is_err());
+
+        // (2) Snapshot saved WITHOUT enable_mtp() must be rejected by an MTP-enabled fresh decoder.
+        let dir_nomtp = temp_ssd_dir(&format!("nomtp-{kv_mode:?}"));
+        {
+            let store_nm = KvStore::open(KvStoreConfig::new(dir_nomtp.clone(), 64 << 20), fp).unwrap();
+            let mut a_nm = ckpt.decoder().unwrap();
+            a_nm.prefill(&prompt_mtp[..p_mtp]).unwrap();
+            a_nm.persist_prefix(&store_nm, &prompt_mtp[..p_mtp], &[]).unwrap();
+            let mut b_mtp = ckpt.decoder().unwrap();
+            b_mtp.enable_mtp().unwrap();
+            assert!(b_mtp.restore_prefix(&store_nm, &prompt_mtp, &[]).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        let _ = fs::remove_dir_all(&dir_nomtp);
+    }
+
+    // 4) Malicious / corrupted metadata must never panic or over-allocate.
+    {
+        let ckpt = f_ple.open();
+        let d0 = ckpt.decoder().unwrap();
+        let fp = ckpt.kv_fingerprint(d0.context_limit(), "malicious");
+        let crafted: &[(&str, Vec<u8>, Vec<Vec<u8>>)] = &[
+            ("empty", vec![], vec![]),
+            ("bad-version", vec![99, 0, 0, 0], vec![]),
+            ("huge-layer-count", {
+                let mut m = vec![1u8];
+                m.extend_from_slice(&(d0.context_limit() as u64).to_le_bytes());
+                m.extend_from_slice(&0i32.to_le_bytes());
+                m.extend_from_slice(&u64::MAX.to_le_bytes());
+                m
+            }, vec![]),
+            ("truncated-with-payload", vec![1u8, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0], vec![vec![0u8; 16]]),
+        ];
+        for (name, meta, payload) in crafted {
+            let dir = temp_ssd_dir(&format!("bad-{name}"));
+            let store = KvStore::open(KvStoreConfig::new(dir.clone(), 16 << 20), fp).unwrap();
+            assert!(store.submit(prompt_ple[..4].to_vec(), vec![], 5, meta.clone(), Box::new(payload.clone()), false));
+            store.flush();
+            let mut dec = ckpt.decoder().unwrap();
+            assert!(dec.restore_prefix(&store, &prompt_ple, &[]).is_err(), "malicious meta {name} should fail");
+            assert_eq!(dec.position(), None);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Regression: out-of-range `rope_delta` (+1 and i32::MIN) must be rejected cleanly.
+        let dir_rd = temp_ssd_dir("qwen4-bad-rope-delta");
+        let st_rd = KvStore::open(KvStoreConfig::new(dir_rd.clone(), 64 << 20), fp).unwrap();
+        let mut a = ckpt.decoder().unwrap();
+        a.prefill(&prompt_ple[..4]).unwrap();
+        a.persist_prefix(&st_rd, &prompt_ple[..4], &[]).unwrap();
+        let hit = st_rd.lookup(&prompt_ple, &[]).unwrap();
+        let (hdr, raw_bufs): (_, Vec<Vec<u8>>) = st_rd
+            .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+        for bad_delta in [1i32, -5i32, i32::MIN] {
+            let mut m = hdr.meta.clone();
+            // Layout: [v1:1][limit:8][rope_delta:4]...
+            m[9..13].copy_from_slice(&bad_delta.to_le_bytes());
+            let dir_b = temp_ssd_dir(&format!("qwen4-rd-{bad_delta}"));
+            let st_b = KvStore::open(KvStoreConfig::new(dir_b.clone(), 64 << 20), fp).unwrap();
+            assert!(st_b.submit(prompt_ple[..4].to_vec(), vec![], hdr.kind, m, Box::new(raw_bufs.clone()), false));
+            st_b.flush();
+            let mut dec = ckpt.decoder().unwrap();
+            assert!(
+                dec.restore_prefix(&st_b, &prompt_ple, &[]).is_err(),
+                "Qwen4 invalid rope_delta={bad_delta} must be rejected"
+            );
+            let _ = fs::remove_dir_all(&dir_b);
+        }
+        let _ = fs::remove_dir_all(&dir_rd);
+    }
+
+    // 5) Regression: Qwen4 QSA mid-block 3D MRoPE boundary across SSD persist -> restore.
+    //    Image occupies tokens [2..6) (2x2 merged grid, compress_ratio=4), so QSA block 1
+    //    covers tokens [4..8) where token 4 has non-scalar 3D MRoPE [2, 3, 2]. Restoring at
+    //    pos=6 and prefilling trailing text [6..24) must pool block 1 with token 4's exact 3D MRoPE!
+    {
+        use inferrax::vision::{ImageSpan, PromptMultimodal};
+        use std::sync::Arc;
+
+        let mut ckpt = f_qsa.open();
+        ckpt.set_kv_cache(inferrax::KvCacheMode::Fp16);
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_expert_cache_bytes(64 << 20).unwrap();
+        let prompt_mm: Vec<u32> = (0..24).map(|i| ((i * 3 + 1) % 4) as u32).collect();
+        let embeds: Vec<f32> = (0..4 * 256).map(|i| ((i as f32) * 0.13).sin() * 0.2).collect();
+        let span = ImageSpan {
+            start: 2,
+            grid_thw: [1, 4, 4], // merged 2x2 = 4 image tokens at positions [2..6)
+            n_tokens: 4,
+            out_hidden: 256,
+            hash: 0xfeed_beef,
+            embeds: Arc::new(embeds),
+        };
+        let mm = Arc::new(PromptMultimodal::build(prompt_mm.len(), vec![span], 2, [11, 11, 10], true, 32));
+        let keys = mm.keys();
+
+        let mut cold = ckpt.decoder().unwrap();
+        cold.set_multimodal(Some(Arc::clone(&mm)));
+        let cold_l = cold.prefill(&prompt_mm).unwrap();
+        let want = greedy_cont(&mut cold, cold_l.clone(), 4);
+
+        let dir_mm = temp_ssd_dir("qwen4-qsa-mrope-midblock");
+        let fp_mm = ckpt.kv_fingerprint(cold.context_limit(), "qsa-mm");
+        {
+            let store = KvStore::open(KvStoreConfig::new(dir_mm.clone(), 64 << 20), fp_mm).unwrap();
+            let mut a = ckpt.decoder().unwrap();
+            a.set_multimodal(Some(Arc::clone(&mm)));
+            a.prefill(&prompt_mm[..6]).unwrap();
+            a.persist_prefix(&store, &prompt_mm[..6], &keys).unwrap();
+        }
+        let store2 = KvStore::open(KvStoreConfig::new(dir_mm.clone(), 64 << 20), fp_mm).unwrap();
+        let mut b = ckpt.decoder().unwrap();
+        assert_eq!(b.restore_prefix(&store2, &prompt_mm, &keys).unwrap(), 6);
+        b.set_multimodal(Some(Arc::clone(&mm)));
+        let bl = b.prefill(&prompt_mm[6..]).unwrap();
+        let max_diff = bl.iter().zip(&cold_l).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-3, "Qwen4 QSA mid-block 3D MRoPE logits diverged: max_diff={max_diff}");
+        let got = greedy_cont(&mut b, bl, 4);
+        assert_eq!(got, want, "Qwen4 QSA mid-block 3D MRoPE SSD restore must match cold decode bit-exact");
+        let _ = fs::remove_dir_all(&dir_mm);
+    }
+}

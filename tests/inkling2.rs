@@ -1476,3 +1476,567 @@ fn inkling2_branching_tree_verify_conv_kv_bit_exact_parity() {
         );
     }
 }
+
+#[test]
+fn inkling2_tree_verify_across_kv_doubling_boundary_bit_exact() {
+    // Regression: Inkling2 non-sliding KV caches start at cap=128 and double on ensure_cap.
+    // A deferred pending_tree_accept (need_kv_compact == true) MUST flush BEFORE ensure_cap
+    // grows the KV buffer, otherwise kv_compact reads from the wrong/uninitialized cap.
+    let (dir, oracle) = build_fixture(true, 0x1357_2468);
+    let vocab = oracle.unpadded_vocab as u32;
+    let prompt: Vec<u32> = (0..124).map(|i| ((i * 7 + 3) as u32) % vocab).collect();
+    let gen_steps = 16usize;
+
+    for mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(mode);
+
+        let mut dec_ref = ckpt.decoder().unwrap();
+        let mut ref_toks = Vec::with_capacity(gen_steps);
+        let mut cur = dec_ref.greedy(&prompt).unwrap();
+        ref_toks.push(cur);
+        while ref_toks.len() < gen_steps {
+            cur = dec_ref.greedy(&[cur]).unwrap();
+            ref_toks.push(cur);
+        }
+
+        let mut dec_tree = ckpt.decoder().unwrap();
+        let mut got = Vec::with_capacity(gen_steps);
+        let mut anchor = dec_tree.greedy(&prompt).unwrap();
+        got.push(anchor);
+
+        let wrong = |t: u32, delta: u32| (t + delta) % vocab;
+        // At pos=124 (4 tokens below initial kv_cap=128), submit an 8-node branching tree
+        // whose accepted non-trunk branch [0 -> 5 -> 6 -> 7] forces need_kv_compact=true AND
+        // pushes next step past kv_cap=128 (forcing ensure_cap doubling on the very next call!).
+        let r0 = ref_toks[1];
+        let r1 = ref_toks[2];
+        let r2 = ref_toks[3];
+        let toks = vec![
+            anchor,
+            wrong(r0, 1), wrong(r1, 2), wrong(r2, 3), wrong(r2, 4),
+            r0, r1, r2,
+        ];
+        let parents = vec![-1, 0, 1, 2, 1, 0, 5, 6];
+        let em1 = dec_tree.verify_tree_greedy(&toks, &parents).unwrap();
+        assert_eq!(em1.len(), 4, "expected 3 accepted drafts + bonus token");
+        for &t in &em1 {
+            anchor = t;
+            got.push(t);
+        }
+        // Next tree verify crosses 128 -> triggers KV doubling while pending_tree_accept is armed!
+        let p = got.len();
+        let toks2 = vec![
+            anchor,
+            wrong(ref_toks[p], 1), wrong(ref_toks[p + 1], 2),
+            ref_toks[p], ref_toks[p + 1],
+        ];
+        let parents2 = vec![-1, 0, 1, 0, 3];
+        let em2 = dec_tree.verify_tree_greedy(&toks2, &parents2).unwrap();
+        for &t in &em2 {
+            anchor = t;
+            got.push(t);
+        }
+        while got.len() < gen_steps {
+            anchor = dec_tree.greedy(&[anchor]).unwrap();
+            got.push(anchor);
+        }
+        assert_eq!(
+            got, ref_toks,
+            "Tree verify across KV cap=128 doubling diverged (mode={mode:?})"
+        );
+    }
+}
+
+#[test]
+fn inkling2_dflash2_external_capture_grows_taps_without_clobber() {
+    // Regression:
+    // 1. ensure_external_taps must reallocate when scratch.cap grows across chunks.
+    // 2. Final post-norm hidden must NOT clobber the last external tap slot when
+    //    capture_layers does not include n_visits.
+    // 3. verify_greedy_capturing must not arm DSpark pending_mtp_commit when capturing
+    //    external DFlash2 taps.
+    let (dir, oracle) = build_fixture(true, 0x2468_ace0);
+    let h = oracle.hidden;
+    let nq = oracle.nq;
+    let nk = oracle.nk;
+    let hd = oracle.hd;
+    let vocab = oracle.vocab;
+    let inter = 128usize;
+    let rank = 16usize;
+    let top_k = 8usize;
+    let gs = 16usize;
+    let ks = 2usize;
+    let mask_id = (oracle.unpadded_vocab - 1) as u32;
+
+    // Build a minimal 1-layer DFlash2 draft checkpoint targeting ONLY non-final visits [0, 2]
+    // (explicitly excluding n_visits so final hidden write must NOT overwrite tap slot 1).
+    let draft_dir = TempDir(dir.0.join("dflash2_draft"));
+    fs::create_dir_all(&draft_dir.0).unwrap();
+    fs::write(
+        draft_dir.0.join("config.json"),
+        json!({
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "block_size": 4,
+            "sliding_window": 32,
+            "is_causal": true,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10_000.0,
+            "dflash_config": {
+                "block_size": 4,
+                "target_layer_ids": [0, 2],
+                "mask_token_id": mask_id,
+                "conv_kernel_size": ks,
+                "conv_group_size": gs,
+                "selector_rank": rank,
+                "selector_top_k": top_k
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut rng = Rng(0xd00d_cafe);
+    let mut tb = TensorBuilder::new();
+    let mut push = |tb: &mut TensorBuilder, name: &str, shape: &[usize], scale: f32| {
+        let n: usize = shape.iter().product();
+        let v: Vec<f32> = (0..n).map(|_| rng.f32(scale)).collect();
+        tb.push_bf16(name, shape, &v);
+    };
+    push(&mut tb, "fc.weight", &[h, 2 * h], 0.15);
+    push(&mut tb, "hidden_norm.weight", &[h], 0.8);
+    push(&mut tb, "norm.weight", &[h], 0.8);
+    push(&mut tb, "candidate_selector.hidden_projection.weight", &[rank, h], 0.15);
+    push(&mut tb, "candidate_selector.predecessor_codebook", &[vocab, rank], 0.2);
+    push(&mut tb, "candidate_selector.successor_codebook", &[vocab, rank], 0.2);
+    push(&mut tb, "layers.0.input_layernorm.weight", &[h], 0.8);
+    push(&mut tb, "layers.0.post_attention_layernorm.weight", &[h], 0.8);
+    push(&mut tb, "layers.0.attention_conv.base_kernel", &[2, ks, h], 0.1);
+    push(&mut tb, "layers.0.attention_conv.kernel_projection.weight", &[2 * ks * (h / gs), h], 0.1);
+    push(&mut tb, "layers.0.mlp_conv.base_kernel", &[2, ks, h], 0.1);
+    push(&mut tb, "layers.0.mlp_conv.kernel_projection.weight", &[2 * ks * (h / gs), h], 0.1);
+    push(&mut tb, "layers.0.self_attn.q_proj.weight", &[nq * hd, h], 0.15);
+    push(&mut tb, "layers.0.self_attn.k_proj.weight", &[nk * hd, h], 0.15);
+    push(&mut tb, "layers.0.self_attn.v_proj.weight", &[nk * hd, h], 0.15);
+    push(&mut tb, "layers.0.self_attn.o_proj.weight", &[h, nq * hd], 0.15);
+    push(&mut tb, "layers.0.self_attn.q_norm.weight", &[hd], 0.8);
+    push(&mut tb, "layers.0.self_attn.k_norm.weight", &[hd], 0.8);
+    push(&mut tb, "layers.0.mlp.gate_proj.weight", &[inter, h], 0.15);
+    push(&mut tb, "layers.0.mlp.up_proj.weight", &[inter, h], 0.15);
+    push(&mut tb, "layers.0.mlp.down_proj.weight", &[h, inter], 0.15);
+    tb.write_to(&draft_dir.0.join("model.safetensors"));
+
+    let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+    ckpt.set_shared_cache_bytes(64 << 20);
+    let draft = unsafe { inferrax::dflash2::DFlash2::open(&draft_dir.0, &ckpt) }.unwrap();
+
+    let uv = oracle.unpadded_vocab as u32;
+    // Prompt of 20 tokens forces scratch.cap to grow beyond initial cap during external tap capture!
+    let prompt: Vec<u32> = (0..20).map(|i| ((i * 5 + 1) as u32) % uv).collect();
+    let gen_steps = 12usize;
+
+    let mut dec_ref = ckpt.decoder().unwrap();
+    let mut ref_toks = Vec::with_capacity(gen_steps);
+    let mut tok = dec_ref.greedy(&prompt).unwrap();
+    ref_toks.push(tok);
+    while ref_toks.len() < gen_steps {
+        tok = dec_ref.greedy(&[tok]).unwrap();
+        ref_toks.push(tok);
+    }
+
+    let mut sched = inferrax::scheduler::Scheduler::with_dflash2(&ckpt, &draft, 2, 64, 3).unwrap();
+    sched.submit("r0", prompt, gen_steps).unwrap();
+    let mut got = Vec::new();
+    while !sched.is_empty() {
+        for ev in sched.tick().unwrap() {
+            assert!(ev.error.is_none(), "Inkling2+DFlash2 error: {:?}", ev.error);
+            if let Some(t) = ev.token {
+                got.push(t);
+            }
+        }
+    }
+    assert_eq!(got, ref_toks, "Inkling2+DFlash2 speculative output diverged from greedy reference");
+}
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (`IRXKV001`): persist -> drop -> reopen -> restore.
+// ---------------------------------------------------------------------------
+
+/// Attach the synthetic DSpark `mtp.safetensors` + `mtp_config` (same as the
+/// DSpark parity test) and return its `block_size`.
+fn ssd_attach_dspark(dir: &std::path::Path, oracle: &OracleModel) -> usize {
+    // Attach a valid synthetic mtp.safetensors + mtp_config onto the looped Inkling-2 fixture.
+    let h = oracle.hidden;
+    let nq = oracle.nq;
+    let nk = oracle.nk;
+    let hd = oracle.hd;
+    let inter = 128usize;
+    let num_mtp_layers = 2usize;
+    let block_size = 4usize;
+    let rank = 16usize;
+    let n_visits = oracle.layer_indices.len();
+    let target_layer_ids = vec![0usize, 2, 4, n_visits];
+
+    let mut cfg_val: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    cfg_val.as_object_mut().unwrap().insert(
+        "mtp_config".into(),
+        json!({
+            "hidden_size": h,
+            "num_hidden_layers": num_mtp_layers,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "intermediate_size": inter,
+            "max_position_embeddings": 1024,
+            "torch_dtype": "bfloat16",
+            "q_bias": false,
+            "o_bias": false,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0,
+            "local_layer_ids": [0],
+            "sliding_window_size": 4,
+            "block_size": block_size,
+            "markov_rank": rank,
+            "markov_head_type": "rnn_hidden",
+            "target_layer_ids": target_layer_ids,
+        }),
+    );
+    fs::write(dir.join("config.json"), cfg_val.to_string()).unwrap();
+
+    let mut rng = Rng(0xabc1_2345);
+    let mut tb = TensorBuilder::new();
+    let mut rand_bf16 = |tb: &mut TensorBuilder, name: &str, shape: &[usize], scale: f32| {
+        let n: usize = shape.iter().product();
+        let v: Vec<f32> = (0..n).map(|_| rng.f32(scale)).collect();
+        tb.push_bf16(name, shape, &v);
+    };
+    rand_bf16(&mut tb, "fuse_weight", &[num_mtp_layers + 1, target_layer_ids.len()], 0.4);
+    rand_bf16(&mut tb, "mask_embed", &[h], 0.2);
+    rand_bf16(&mut tb, "norm.weight", &[h], 1.0);
+    for i in 0..num_mtp_layers {
+        let lp = format!("layers.{i}");
+        let ap = format!("{lp}.self_attn");
+        let mp = format!("{lp}.mlp");
+        rand_bf16(&mut tb, &format!("{lp}.dflare_norm.weight"), &[h], 0.9);
+        rand_bf16(&mut tb, &format!("{lp}.input_layernorm.weight"), &[h], 0.9);
+        rand_bf16(&mut tb, &format!("{lp}.post_attention_layernorm.weight"), &[h], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.q_norm.weight"), &[hd], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.k_norm.weight"), &[hd], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.k_norm_ctx.weight"), &[hd], 0.9);
+        rand_bf16(&mut tb, &format!("{ap}.q_proj.weight"), &[nq * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.k_proj.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.v_proj.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.o_proj.weight"), &[h, nq * hd], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.k_proj_ctx.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{ap}.v_proj_ctx.weight"), &[nk * hd, h], 0.2);
+        rand_bf16(&mut tb, &format!("{mp}.gate_proj.weight"), &[inter, h], 0.2);
+        rand_bf16(&mut tb, &format!("{mp}.up_proj.weight"), &[inter, h], 0.2);
+        rand_bf16(&mut tb, &format!("{mp}.down_proj.weight"), &[h, inter], 0.2);
+    }
+    rand_bf16(&mut tb, "markov_head.dflare_norm.weight", &[h], 0.9);
+    rand_bf16(&mut tb, "markov_head.markov_w1.weight", &[oracle.vocab, rank], 0.2);
+    rand_bf16(&mut tb, "markov_head.rnn_proj.weight", &[3 * rank, 2 * rank + 2 * h], 0.2);
+    rand_bf16(&mut tb, "markov_head.rnn_proj.bias", &[3 * rank], 0.1);
+    rand_bf16(&mut tb, "markov_head.hidden_out.weight", &[h, rank], 0.2);
+    rand_bf16(&mut tb, "markov_head.hidden_out.bias", &[h], 0.1);
+    tb.write_to(&dir.join("mtp.safetensors"));
+    block_size
+}
+
+fn ssd_open(dir: &std::path::Path, fp: inferrax::kv_store::Fingerprint) -> inferrax::kv_store::KvStore {
+    use inferrax::kv_store::{KvStore, KvStoreConfig};
+    KvStore::open(KvStoreConfig::new(dir.to_path_buf(), 1 << 30), fp).expect("open kv store")
+}
+
+fn ink_greedy_run(dec: &mut inferrax::Decoder<'_>, prompt: &[u32], n: usize) -> Vec<u32> {
+    let mut out = vec![dec.greedy(prompt).unwrap()];
+    while out.len() < n {
+        let t = dec.greedy(&[*out.last().unwrap()]).unwrap();
+        out.push(t);
+    }
+    out
+}
+
+/// Speculative DSpark rounds from `out` (last = pending anchor); returns the fed tokens.
+fn ink_mtp_continue(dec: &mut inferrax::Decoder<'_>, out: &mut Vec<u32>, n: usize, max_drafts: usize, rounds: usize) -> Vec<u32> {
+    let mut fed = Vec::new();
+    for _ in 0..rounds {
+        if out.len() >= n {
+            break;
+        }
+        let anchor = *out.last().unwrap();
+        let drafts = dec.propose_mtp(anchor, max_drafts).unwrap();
+        let emitted = if drafts.is_empty() {
+            vec![dec.greedy(&[anchor]).unwrap()]
+        } else {
+            dec.verify_greedy(anchor, &drafts).unwrap()
+        };
+        fed.push(anchor);
+        fed.extend_from_slice(&emitted[..emitted.len() - 1]);
+        out.extend_from_slice(&emitted);
+    }
+    fed
+}
+
+type InkPrep<'f> = &'f dyn Fn(&mut inferrax::Decoder<'_>) -> (usize, Vec<u32>);
+
+/// `prep` drives a fresh decoder (DSpark enabled first if `a_mtp`) and returns
+/// `(fed_len, full)`. A live twin and decoder A both run `prep`; A persists, is
+/// dropped, the store is reopened and a fresh decoder from `b_ckpt` (DSpark enabled
+/// first if `b_mtp`) restores. Both continue over `full[fed_len..]` (speculatively
+/// if `drafts > 0`). Returns (file bytes, restore result, B tokens, live tokens).
+#[allow(clippy::too_many_arguments)]
+fn ink_ssd_roundtrip(
+    a_ckpt: &Checkpoint,
+    b_ckpt: &Checkpoint,
+    a_mtp: bool,
+    b_mtp: bool,
+    prep: InkPrep<'_>,
+    n: usize,
+    drafts: usize,
+) -> (u64, Result<usize, String>, Vec<u32>, Vec<u32>) {
+    let cont = |d: &mut inferrax::Decoder<'_>, rest: &[u32]| {
+        let mut out = vec![d.greedy(rest).unwrap()];
+        if drafts > 0 {
+            ink_mtp_continue(d, &mut out, n, drafts, 64);
+            out.truncate(n);
+        } else {
+            while out.len() < n {
+                let t = d.greedy(&[*out.last().unwrap()]).unwrap();
+                out.push(t);
+            }
+        }
+        out
+    };
+    fn mk_dec(c: &Checkpoint, mtp: bool) -> inferrax::Decoder<'_> {
+        let mut d = c.decoder().unwrap();
+        if mtp {
+            d.enable_mtp().unwrap();
+        }
+        d
+    }
+    let mut live = mk_dec(a_ckpt, a_mtp);
+    let (fed_len, full) = prep(&mut live);
+    let want = cont(&mut live, &full[fed_len..]);
+    drop(live);
+
+    let store_dir = TempDir::new("ink2-ssd-store");
+    let mut a = mk_dec(a_ckpt, a_mtp);
+    assert_eq!(prep(&mut a), (fed_len, full.clone()), "deterministic prep");
+    let fp = a_ckpt.kv_fingerprint(a.context_limit(), "");
+    let bytes = {
+        let store = ssd_open(&store_dir.0, fp);
+        a.persist_prefix(&store, &full[..fed_len], &[]).expect("persist");
+        drop(a);
+        store.stats().bytes
+    };
+    let store = ssd_open(&store_dir.0, fp);
+    assert_eq!(store.stats().entries, 1, "reopened store must index the snapshot");
+    let mut b = mk_dec(b_ckpt, b_mtp);
+    let res = b.restore_prefix(&store, &full, &[]);
+    let Ok(pos) = res else { return (bytes, res, Vec::new(), want) };
+    let got = cont(&mut b, &full[pos..]);
+    (bytes, Ok(pos), got, want)
+}
+
+/// SSD prefix snapshots (every visit's K/V/scales/conv states, global KV trimmed to
+/// `pos` rows incl. grown caps, DSpark draft KV + `f_rnn` + `ctx_pos`) restore into a
+/// brand-new decoder bit-exactly vs the live decoder (and vs cold decoding), with and
+/// without DSpark, incl. right after a deferred speculative commit.
+#[test]
+fn inkling2_ssd_prefix_persist_restore_bit_exact() {
+    let (dir, oracle) = build_fixture(true, 0x55d0_0042);
+    let vocab = oracle.unpadded_vocab as u32;
+    let prompt: Vec<u32> = (0..270).map(|i| ((i * 7 + 3) as u32) % vocab).collect();
+    let n_gen = 12usize;
+    let prefill_prep = |p: usize| {
+        let prompt = prompt.clone();
+        move |d: &mut inferrax::Decoder<'_>| {
+            let _ = d.greedy(&prompt[..p]).unwrap();
+            (p, prompt.clone())
+        }
+    };
+
+    // Plain target (no DSpark).
+    for mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(mode);
+        let mut cold = ckpt.decoder().unwrap();
+        let cold_toks = ink_greedy_run(&mut cold, &prompt, n_gen);
+        drop(cold);
+        let mut sizes = Vec::new();
+        for p in [9usize, 130, 262] {
+            let prep = prefill_prep(p);
+            let (bytes, res, got, live) = ink_ssd_roundtrip(&ckpt, &ckpt, false, false, &prep, n_gen, 0);
+            assert_eq!(res, Ok(p), "restore p={p} ({mode:?})");
+            assert_eq!(got, live, "SSD-restored Inkling2 diverged from live decoder at p={p} ({mode:?})");
+            assert_eq!(got, cold_toks, "SSD-restored Inkling2 diverged from cold decoder at p={p} ({mode:?})");
+            eprintln!("[ssd] inkling2 {mode:?} p={p}: snapshot file {bytes} B");
+            sizes.push(bytes);
+        }
+        assert!(sizes[0] < sizes[1], "global KV must be trimmed to pos rows");
+    }
+
+    // KV precision mismatch under a forged identical fingerprint must be rejected cleanly.
+    {
+        let mut c16 = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        c16.set_shared_cache_bytes(64 << 20);
+        c16.set_kv_cache(KvCacheMode::Fp16);
+        let mut c8 = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        c8.set_shared_cache_bytes(64 << 20);
+        c8.set_kv_cache(KvCacheMode::Int8);
+        let prep = prefill_prep(40);
+        let (_, res, _, _) = ink_ssd_roundtrip(&c16, &c8, false, false, &prep, 1, 0);
+        assert!(res.is_err(), "KV precision mismatch must be rejected");
+    }
+
+    // DSpark on.
+    let block_size = ssd_attach_dspark(&dir.0, &oracle);
+    for mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(mode);
+        assert!(ckpt.has_inkling2_mtp());
+        let mut cold = ckpt.decoder().unwrap();
+        let cold_toks = ink_greedy_run(&mut cold, &prompt, n_gen);
+        drop(cold);
+        for p in [9usize, 262] {
+            for b_mtp in [false, true] {
+                let prep = prefill_prep(p);
+                let (bytes, res, got, live) = ink_ssd_roundtrip(&ckpt, &ckpt, true, b_mtp, &prep, n_gen, block_size - 1);
+                assert_eq!(res, Ok(p), "dspark restore p={p} b_mtp={b_mtp} ({mode:?})");
+                assert_eq!(got, live, "SSD-restored DSpark decoder diverged at p={p} b_mtp={b_mtp} ({mode:?})");
+                assert_eq!(got, cold_toks, "SSD-restored DSpark decoder diverged from cold decoder at p={p} ({mode:?})");
+                eprintln!("[ssd] inkling2+dspark {mode:?} p={p} b_mtp={b_mtp}: snapshot file {bytes} B");
+            }
+        }
+
+        // Small max_model_len (< initial DraftLayerKv cap=256) must still round-trip cleanly.
+        {
+            let short = &prompt[..40];
+            let mut cold_s = ckpt.decoder_with_max_model_len(Some(64)).unwrap();
+            let expect_s = ink_greedy_run(&mut cold_s, short, 8);
+            drop(cold_s);
+            let store_dir = TempDir::new("ink2-ssd-small-lim");
+            let mut a = ckpt.decoder_with_max_model_len(Some(64)).unwrap();
+            a.enable_mtp().unwrap();
+            let _ = a.greedy(&short[..20]).unwrap();
+            let fp = ckpt.kv_fingerprint(a.context_limit(), "");
+            {
+                let store = ssd_open(&store_dir.0, fp);
+                a.persist_prefix(&store, &short[..20], &[]).unwrap();
+                drop(a);
+            }
+            let store = ssd_open(&store_dir.0, fp);
+            let mut b = ckpt.decoder_with_max_model_len(Some(64)).unwrap();
+            b.enable_mtp().unwrap();
+            assert_eq!(b.restore_prefix(&store, short, &[]).unwrap(), 20);
+            let mut got_s = vec![b.greedy(&short[20..]).unwrap()];
+            ink_mtp_continue(&mut b, &mut got_s, 8, block_size - 1, 32);
+            got_s.truncate(8);
+            assert_eq!(got_s, expect_s, "small max_model_len DSpark SSD restore diverged ({mode:?})");
+        }
+
+        // Persist right after speculative verify (deferred `pending_mtp_commit` ingest).
+        let prep = |d: &mut inferrax::Decoder<'_>| {
+            let base = &prompt[..60];
+            let mut out = vec![d.greedy(base).unwrap()];
+            let extra = ink_mtp_continue(d, &mut out, 12, block_size - 1, 3);
+            let mut full: Vec<u32> = base.iter().chain(&extra).copied().collect();
+            let fed_len = full.len();
+            full.push(*out.last().unwrap());
+            (fed_len, full)
+        };
+        let (_, res, got, live) = ink_ssd_roundtrip(&ckpt, &ckpt, true, true, &prep, n_gen, block_size - 1);
+        assert!(res.is_ok(), "post-speculation restore: {res:?}");
+        assert_eq!(got, live, "post-speculation DSpark SSD restore diverged ({mode:?})");
+
+        // A DSpark-enabled decoder must reject a snapshot without DSpark state.
+        let prep = prefill_prep(30);
+        let (_, res, _, _) = ink_ssd_roundtrip(&ckpt, &ckpt, false, true, &prep, 1, 0);
+        assert!(res.is_err(), "missing DSpark state must be rejected by a DSpark decoder");
+    }
+
+    // Adversarial metadata (empty, wrong tag, huge counts/caps, wrong buffer count) must fail cleanly.
+    let mut ckpt_mal = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+    ckpt_mal.set_shared_cache_bytes(64 << 20);
+    ckpt_mal.set_kv_cache(KvCacheMode::Fp16);
+    let mal_cases: Vec<(Vec<u8>, Vec<Vec<u8>>)> = vec![
+        (vec![], vec![]),
+        (vec![99, 1, 0], vec![]),
+        ([1u8, 1, 0].into_iter().chain([0xffu8; 64]).collect(), vec![vec![0u8; 16]]),
+        // Valid header (tag=1, ver=1, int8=false, n_visits) with bogus huge cap on visit 0.
+        {
+            let mut m = vec![1u8, 1, 0];
+            m.extend_from_slice(&(oracle.layer_indices.len() as u64).to_le_bytes());
+            m.push(0); // is_sliding=false
+            m.extend_from_slice(&(oracle.nk as u64).to_le_bytes());
+            m.extend_from_slice(&(oracle.hd as u64).to_le_bytes());
+            m.extend_from_slice(&(1u64 << 40).to_le_bytes()); // malicious huge cap
+            (m, vec![vec![0u8; 8]; oracle.layer_indices.len() * 6])
+        },
+    ];
+    for (ci, (meta, bufs)) in mal_cases.into_iter().enumerate() {
+        let store_dir = TempDir::new("ink2-ssd-mal");
+        let mut b = ckpt_mal.decoder().unwrap();
+        let fp = ckpt_mal.kv_fingerprint(b.context_limit(), "");
+        let store = ssd_open(&store_dir.0, fp);
+        assert!(store.submit(prompt[..8].to_vec(), vec![], 4, meta, Box::new(bufs), false));
+        store.flush();
+        assert!(b.restore_prefix(&store, &prompt, &[]).is_err(), "malicious Inkling2 meta #{ci} must be rejected");
+        assert!(b.position().is_none());
+    }
+
+    // Regression: DSpark upfront validation rejects corrupted f_rnn buffer length BEFORE
+    // mutating visits / enabling DSpark, and a legal-but-huge global cap restores safely without OOM.
+    {
+        let store_dir = TempDir::new("ink2-ssd-ds-adv");
+        let mut a = ckpt_mal.decoder().unwrap();
+        a.enable_mtp().unwrap();
+        let _ = a.greedy(&prompt[..8]).unwrap();
+        let fp = ckpt_mal.kv_fingerprint(a.context_limit(), "");
+        let store = ssd_open(&store_dir.0, fp);
+        a.persist_prefix(&store, &prompt[..8], &[]).unwrap();
+        let hit = store.lookup(&prompt, &[]).unwrap();
+        let (hdr, raw_bufs): (_, Vec<Vec<u8>>) = store
+            .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+            .unwrap();
+
+        // Corrupt last staged buffer (`f_rnn`) to wrong length -> rejected upfront!
+        let mut bad_bufs = raw_bufs.clone();
+        *bad_bufs.last_mut().unwrap() = vec![0u8; 4];
+        let bad_dir = TempDir::new("ink2-ssd-ds-bad-frnn");
+        let bad_store = ssd_open(&bad_dir.0, fp);
+        assert!(bad_store.submit(prompt[..8].to_vec(), vec![], hdr.kind, hdr.meta.clone(), Box::new(bad_bufs), false));
+        bad_store.flush();
+        let mut b_bad = ckpt_mal.decoder().unwrap();
+        assert!(b_bad.restore_prefix(&bad_store, &prompt, &[]).is_err(), "corrupt DSpark f_rnn len must fail");
+        assert!(b_bad.position().is_none());
+
+        // Patch last (global) DSpark layer's cap to a large legal power-of-2 (4096) -> restores safely & bit-exact!
+        let mut big_meta = hdr.meta.clone();
+        let ml = big_meta.len();
+        big_meta[ml - 8..ml].copy_from_slice(&4096u64.to_le_bytes());
+        let big_dir = TempDir::new("ink2-ssd-ds-big-cap");
+        let big_store = ssd_open(&big_dir.0, fp);
+        assert!(big_store.submit(prompt[..8].to_vec(), vec![], hdr.kind, big_meta, Box::new(raw_bufs), false));
+        big_store.flush();
+        let mut b_ok = ckpt_mal.decoder().unwrap();
+        b_ok.enable_mtp().unwrap();
+        assert_eq!(b_ok.restore_prefix(&big_store, &prompt, &[]).unwrap(), 8);
+        let mut got = vec![b_ok.greedy(&prompt[8..]).unwrap()];
+        ink_mtp_continue(&mut b_ok, &mut got, n_gen, block_size - 1, 64);
+        got.truncate(n_gen);
+        let mut cold = ckpt_mal.decoder().unwrap();
+        let want = ink_greedy_run(&mut cold, &prompt, n_gen);
+        assert_eq!(got, want, "cap-bounded Inkling2+DSpark restore must remain bit-exact");
+    }
+}

@@ -1594,10 +1594,11 @@ inline void quant_nax_int8_i32_impl(device int8_t *A, device const float *SA,
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint total_v4 = uint(m_rem) * (BN / 4);
+    bool c_aligned4 = ((N & 3) == 0);
     for (uint idx = tid; idx < total_v4; idx += 128) {
         uint r = idx / (BN / 4);
         uint c4 = (idx % (BN / 4)) * 4;
-        if (int(c4) + 3 < n_rem) {
+        if (c_aligned4 && int(c4) + 3 < n_rem) {
             int4 iv = *reinterpret_cast<threadgroup const int4 *>(C_tg + r * BN + c4);
             float4 sw = *reinterpret_cast<device const float4 *>(SW + n0 + c4);
             *reinterpret_cast<device float4 *>(C + ulong(m0 + r) * N + n0 + c4) = float4(iv) * (SA[m0 + r] * sw);
@@ -1646,10 +1647,11 @@ inline void quant_nax_int8_int4_i32_impl(device int8_t *A, device const float *S
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint total_v4 = uint(m_rem) * (BN / 4);
+    bool c_aligned4 = ((N & 3) == 0);
     for (uint idx = tid; idx < total_v4; idx += 128) {
         uint r = idx / (BN / 4);
         uint c4 = (idx % (BN / 4)) * 4;
-        if (int(c4) + 3 < n_rem) {
+        if (c_aligned4 && int(c4) + 3 < n_rem) {
             int4 iv = *reinterpret_cast<threadgroup const int4 *>(C_tg + r * BN + c4);
             float4 sw = *reinterpret_cast<device const float4 *>(SW + n0 + c4);
             *reinterpret_cast<device float4 *>(C + ulong(m0 + r) * N + n0 + c4) = float4(iv) * (SA[m0 + r] * sw);

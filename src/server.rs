@@ -20,7 +20,7 @@ use crate::{
         HarnessToolCall, resolve_harness,
     },
     scheduler::{CacheLookup, DraftStats, PrefixCacheStats, Scheduler, SchedulerOptions},
-    ui::{self, CompletedReqView, DashboardSample, LiveReqView, RequestLog, log_server_request},
+    ui::{self, CompletedReqView, DashboardSample, LiveReqView, RequestLog, log_server_request_with_disk},
     vision::{
         EncodedImage, ImageInput, ImageSpan, PromptMultimodal, VisionConfig, VisionEncoder,
         decode_and_resize_rgb, smart_resize,
@@ -72,6 +72,12 @@ pub struct ServerConfig {
     pub default_thinking: String,
     /// Number of finished GPU decoder states kept warm for multi-turn prefix cache hits (`0` disables).
     pub prefix_cache_entries: usize,
+    /// Persistent SSD prefix-cache root (`None` = `kv_store::default_cache_dir()`).
+    pub prefix_cache_dir: Option<PathBuf>,
+    /// Hard disk cap for the SSD prefix cache in bytes (`0` disables the SSD tier).
+    pub prefix_cache_disk_bytes: u64,
+    /// Minimum prefix length in tokens before persisting to SSD.
+    pub prefix_cache_min_tokens: usize,
     /// KV cache storage precision (`Fp16`, `Int8`, or `Fp32`).
     pub kv_cache: crate::KvCacheMode,
     /// Optional target-model weight quantization format (`--quant` / `--model-format`).
@@ -111,6 +117,69 @@ pub fn total_memory_bytes() -> u64 {
         };
         if rc == 0 && mem > 0 {
             return mem;
+        }
+    }
+    0
+}
+
+/// Query live available (immediately allocatable without swapping anonymous RAM) memory
+/// bytes on macOS via Mach `host_statistics64(HOST_VM_INFO64)`.
+/// Note: `os_proc_available_memory()` returns `0` for non-Jetsam macOS CLI processes, so
+/// Mach VM statistics are required to reflect real-time RAM pressure when other apps are open.
+pub fn available_memory_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn mach_host_self() -> u32;
+            fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+            fn host_statistics64(
+                host: u32,
+                flavor: i32,
+                host_info_out: *mut u32,
+                host_info_out_cnt: *mut u32,
+            ) -> i32;
+            fn os_proc_available_memory() -> usize;
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        const HOST_VM_INFO64_COUNT: u32 = 104;
+        // Exact `vm_statistics64_data_t` u32 word indices on macOS arm64/x86_64:
+        // free=0, wire=3, purgeable=22, speculative=23, compressor=32, external=34, internal=35
+        let mut info = [0u32; HOST_VM_INFO64_COUNT as usize];
+        let mut count = HOST_VM_INFO64_COUNT;
+        let mut page_size: usize = 0;
+        let host = unsafe { mach_host_self() };
+        let kr_ps = unsafe { host_page_size(host, &mut page_size) };
+        let kr_vm = unsafe { host_statistics64(host, HOST_VM_INFO64, info.as_mut_ptr(), &mut count) };
+        if kr_ps == 0 && kr_vm == 0 && page_size > 0 && count >= 36 {
+            let ps = page_size as u64;
+            let free = info[0] as u64;
+            let wire = info[3] as u64;
+            let purgeable = info[22] as u64;
+            let speculative = info[23] as u64;
+            let compressor = info[32] as u64;
+            let external = info[34] as u64;
+            let internal = info[35] as u64;
+            let reclaimable = free
+                .saturating_add(speculative)
+                .saturating_add(external)
+                .saturating_add(purgeable)
+                .saturating_mul(ps);
+            let total = total_memory_bytes();
+            let non_reclaimable = wire
+                .saturating_add(internal.saturating_sub(purgeable))
+                .saturating_add(compressor)
+                .saturating_mul(ps);
+            let avail = if total > 0 {
+                reclaimable.min(total.saturating_sub(non_reclaimable))
+            } else {
+                reclaimable
+            };
+            let jetsam = unsafe { os_proc_available_memory() } as u64;
+            return if jetsam > 0 { avail.min(jetsam) } else { avail };
+        }
+        let avail = unsafe { os_proc_available_memory() };
+        if avail > 0 {
+            return avail as u64;
         }
     }
     0
@@ -165,9 +234,43 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
                     || m.quant.is_some_and(|(f, _)| f.nominal_bits() > 4)
             })
         });
-    let host_gib = total_memory_bytes() >> 30;
+    let host_bytes = total_memory_bytes();
+    let host_gib = host_bytes >> 30;
     let low_ram = host_gib > 0 && host_gib < 40;
-    let shared_bytes = if model_type == "mistral_large5" {
+    let shared_bytes = if matches!(model_type, "muse_glimmer" | "muse_glimmer_text") {
+        // Dense transformer: size shared cache from actual non-vision, non-embedding weight bytes
+        // (+16% for BF16 g64 scale/bias expansion & alignment) bounded to <= 78% of host RAM (`0 B` swap).
+        let mut raw_bytes: u64 = 0;
+        for (name, dtype, shape) in model.tensors() {
+            if name.contains("vision") || name.contains("embed_tokens") || name.contains("perception") {
+                continue;
+            }
+            let elems: u64 = shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d as u64)).unwrap_or(0);
+            raw_bytes = raw_bytes.saturating_add(elems.saturating_mul(dtype.bitsize() as u64).div_ceil(8));
+        }
+        let needed = (raw_bytes.saturating_mul(116) / 100).max(2048 << 20);
+        let ram_cap = if host_bytes > 0 {
+            let pct = host_bytes.saturating_mul(78) / 100;
+            let headroom = host_bytes.saturating_sub(6 << 30);
+            pct.max(headroom).min(host_bytes.saturating_sub(2 << 30)).max(2048 << 20)
+        } else {
+            needed
+        };
+        usize::try_from(needed.min(ram_cap)).unwrap_or(2048 << 20)
+    } else if matches!(model_type, "deepseek_v41" | "deepseek_v41_text") {
+        if model.is_janght_deepseek_v41() {
+            if low_ram { 7168 << 20 } else { 8192 << 20 }
+        } else if low_ram {
+            10240 << 20
+        } else {
+            12288 << 20
+        }
+    } else if matches!(
+        model_type,
+        "deepseek_v3" | "deepseek_v3_text" | "deepseek_v32" | "deepseek_v4" | "deepseek_v2"
+    ) {
+        if low_ram { 4096 << 20 } else { 6144 << 20 }
+    } else if model_type == "mistral_large5" {
         let wide_m5 = model.text().get("hidden_size").and_then(Value::as_u64).unwrap_or(0) > 3072;
         if wide_m5 {
             20480 << 20
@@ -187,8 +290,42 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     } else {
         2048 << 20
     };
-    let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5") {
+    let expert_bytes = if matches!(model_type, "qwen3_5_text" | "qwen3_5" | "muse_glimmer" | "muse_glimmer_text") {
         0
+    } else if matches!(model_type, "deepseek_v41" | "deepseek_v41_text") {
+        // Dynamically size the expert slab cache from both physical RAM and live Mach
+        // `host_statistics64` reclaimable headroom so we maximize Zipf hit rate while
+        // guaranteeing 0 B swap growth!
+        // - 1.4-bit JANGHT (~7.8 GiB shared + 2.6 GiB resident DSpark MTP): ~32-36 GiB (~40-44% of all 384 experts)
+        // - 3-bit affine (~10.7 GiB shared, or ~8.7 GiB under `--quant mxfp8`): ~28-31 GiB.
+        if host_bytes >= (48 << 30) {
+            let m3_mode = std::env::var("EMLX_METAL_VERSION").ok().as_deref() == Some("3");
+            let avail = available_memory_bytes();
+            let (host_cap, reserve) = if model.is_janght_deepseek_v41() {
+                (
+                    host_bytes.saturating_sub(34 << 30),
+                    if m3_mode { 23u64 << 30 } else { 20u64 << 30 },
+                )
+            } else {
+                let quant_bonus: u64 = if model.target_quant().is_some() { 2 << 30 } else { 0 };
+                (
+                    host_bytes.saturating_sub(35 << 30).saturating_add(quant_bonus),
+                    if m3_mode { 22u64 << 30 } else { (19u64 << 30).saturating_sub(quant_bonus) },
+                )
+            };
+            let dyn_cap = if avail > 0 {
+                avail.saturating_sub(reserve).min(host_cap)
+            } else {
+                host_bytes.saturating_sub(reserve.saturating_add(14 << 30)).min(host_cap)
+            };
+            let aligned = dyn_cap & !((256u64 << 20) - 1);
+            usize::try_from(aligned.max(8 << 30)).unwrap_or(default_expert_cache_bytes())
+        } else if host_bytes > 0 {
+            let cap = host_bytes.saturating_sub(18 << 30).max(4 << 30);
+            usize::try_from(cap).unwrap_or(default_expert_cache_bytes())
+        } else {
+            default_expert_cache_bytes()
+        }
     } else {
         default_expert_cache_bytes()
     };
@@ -222,7 +359,10 @@ impl ServerConfig {
             draft_format_explicit: false,
             draft_clip: None,
             default_thinking: "high".to_owned(),
-            prefix_cache_entries: 4,
+            prefix_cache_entries: 1,
+            prefix_cache_dir: None,
+            prefix_cache_disk_bytes: crate::kv_store::DEFAULT_DISK_CAP,
+            prefix_cache_min_tokens: crate::scheduler::DEFAULT_DISK_MIN_TOKENS,
             kv_cache: crate::KvCacheMode::Fp16,
             target_quant: None,
             act_quant: ActQuantMode::Auto,
@@ -280,6 +420,8 @@ impl ChatFormatter {
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
+            TemplateKind::MuseGlimmer => "muse_glimmer",
+            TemplateKind::DeepSeekV41 => "deepseek_v41",
             TemplateKind::Raw => "raw",
         }
     }
@@ -293,6 +435,15 @@ impl ChatFormatter {
     }
 
     pub fn render(&self, turns: &[ChatTurn], effort: &str) -> Result<(Vec<u32>, ChatStream), String> {
+        let (ids, stream, _) = self.render_with_checkpoints(turns, effort)?;
+        Ok((ids, stream))
+    }
+
+    pub fn render_with_checkpoints(
+        &self,
+        turns: &[ChatTurn],
+        effort: &str,
+    ) -> Result<(Vec<u32>, ChatStream, Vec<usize>), String> {
         let msgs: Vec<ChatMessage> = turns
             .iter()
             .map(|t| ChatMessage {
@@ -300,10 +451,17 @@ impl ChatFormatter {
                 content: t.content.clone(),
                 reasoning: t.reasoning.clone(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             })
             .collect();
-        let (ids, think_close, _) = self.0.render_chat(&msgs, &[], effort, &RenderOptions::default())?;
-        Ok((ids, ChatStream(StreamParser::new("cli".into(), Vec::new(), think_close, true))))
+        let (ids, think_close, bounds) =
+            self.0.render_chat(&msgs, &[], effort, &RenderOptions::default())?;
+        Ok((
+            ids,
+            ChatStream(StreamParser::new("cli".into(), Vec::new(), think_close, true)),
+            bounds,
+        ))
     }
 }
 
@@ -348,6 +506,8 @@ enum TemplateKind {
     ChatMl,
     Mistral,
     Inkling2,
+    MuseGlimmer,
+    DeepSeekV41,
     Raw,
 }
 
@@ -387,6 +547,16 @@ struct ChatTokenizer {
     ink_content_thinking: Option<u32>,
     ink_content_xml: Option<u32>,
     ink_content_tool_json: Option<u32>,
+    muse_start: Option<u32>,
+    muse_message: Option<u32>,
+    muse_eom: Option<u32>,
+    muse_eot: Option<u32>,
+    muse_end_of_text: Option<u32>,
+    ds_bos: Option<u32>,
+    ds_eos: Option<u32>,
+    ds_system: Option<u32>,
+    ds_user: Option<u32>,
+    ds_assistant: Option<u32>,
 }
 
 impl ChatTokenizer {
@@ -442,8 +612,29 @@ impl ChatTokenizer {
         let ink_content_thinking = tokenizer.token_to_id("<|content_thinking|>");
         let ink_content_xml = tokenizer.token_to_id("<|content_xml|>");
         let ink_content_tool_json = tokenizer.token_to_id("<|content_invoke_tool_json|>");
+        let muse_start = tokenizer.token_to_id("<|start|>");
+        let muse_message = tokenizer.token_to_id("<|message|>");
+        let muse_eom = tokenizer.token_to_id("<|eom|>");
+        let muse_eot = tokenizer.token_to_id("<|eot|>");
+        let muse_end_of_text = tokenizer.token_to_id("<|end_of_text|>");
+        let ds_bos = tokenizer.token_to_id("<｜begin▁of▁sentence｜>");
+        let ds_eos = tokenizer.token_to_id("<｜end▁of▁sentence｜>");
+        let ds_system = tokenizer.token_to_id("<｜System｜>");
+        let ds_user = tokenizer.token_to_id("<｜User｜>");
+        let ds_assistant = tokenizer.token_to_id("<｜Assistant｜>");
 
-        let kind = if model_type.starts_with("inkling2")
+        let kind = if model_type.starts_with("deepseek_")
+            && ds_user.is_some()
+            && ds_assistant.is_some()
+        {
+            TemplateKind::DeepSeekV41
+        } else if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text")
+            && muse_start.is_some()
+            && muse_message.is_some()
+            && muse_eot.is_some()
+        {
+            TemplateKind::MuseGlimmer
+        } else if model_type.starts_with("inkling2")
             && ink_msg_sys.is_some()
             && ink_msg_user.is_some()
             && ink_msg_model.is_some()
@@ -469,6 +660,14 @@ impl ChatTokenizer {
             TemplateKind::ChatMl
         } else if inst_open.is_some() && inst_close.is_some() {
             TemplateKind::Mistral
+        } else if muse_start.is_some()
+            && muse_message.is_some()
+            && muse_eom.is_some()
+            && muse_eot.is_some()
+        {
+            TemplateKind::MuseGlimmer
+        } else if ds_user.is_some() && ds_assistant.is_some() {
+            TemplateKind::DeepSeekV41
         } else {
             TemplateKind::Raw
         };
@@ -509,6 +708,16 @@ impl ChatTokenizer {
             ink_content_thinking,
             ink_content_xml,
             ink_content_tool_json,
+            muse_start,
+            muse_message,
+            muse_eom,
+            muse_eot,
+            muse_end_of_text,
+            ds_bos,
+            ds_eos,
+            ds_system,
+            ds_user,
+            ds_assistant,
         })
     }
 
@@ -522,19 +731,46 @@ impl ChatTokenizer {
             .map_err(|e| format!("encoding text: {e}"))
     }
 
+    #[cfg(test)]
     fn decode_ids(&self, ids: &[u32]) -> Result<String, String> {
+        self.decode_ids_mode(ids, true)
+    }
+
+    fn decode_ids_mode(&self, ids: &[u32], strip_inkling_headers: bool) -> Result<String, String> {
         let mut s = self
             .tokenizer
             .decode(ids, false)
             .map_err(|e| format!("decoding tokens: {e}"))?;
         if self.kind == TemplateKind::Inkling2 {
-            for marker in [
-                "<|message_model|>",
-                "<|content_text|>",
-                "<|content_model_end_sampling|>",
-            ] {
-                if s.contains(marker) {
-                    s = s.replace(marker, "");
+            if s.contains("<|content_model_end_sampling|>") {
+                s = s.replace("<|content_model_end_sampling|>", "");
+            }
+            if strip_inkling_headers {
+                for marker in ["<|message_model|>", "<|content_text|>"] {
+                    if s.contains(marker) {
+                        s = s.replace(marker, "");
+                    }
+                }
+            }
+        }
+        if self.kind == TemplateKind::MuseGlimmer {
+            for stop_tok in ["<|eot|>", "<|end_of_text|>"] {
+                if s.contains(stop_tok) {
+                    s = s.replace(stop_tok, "");
+                }
+            }
+            if strip_inkling_headers {
+                for marker in ["<|start|>", "<|message|>", "<|eom|>"] {
+                    if s.contains(marker) {
+                        s = s.replace(marker, "");
+                    }
+                }
+            }
+        }
+        if self.kind == TemplateKind::DeepSeekV41 {
+            for tok in ["<｜end▁of▁sentence｜>", "<｜begin▁of▁sentence｜>"] {
+                if s.contains(tok) {
+                    s = s.replace(tok, "");
                 }
             }
         }
@@ -547,6 +783,36 @@ impl ChatTokenizer {
             || self.im_start == Some(id)
             || self.eos == Some(id)
             || self.ink_end_sampling == Some(id)
+            || (self.kind == TemplateKind::MuseGlimmer
+                && (self.muse_eot == Some(id) || self.muse_end_of_text == Some(id)))
+            || (self.kind == TemplateKind::DeepSeekV41 && self.ds_eos == Some(id))
+    }
+
+    fn extra_eos_ids(&self) -> Vec<u32> {
+        let mut out = self.eos_ids.clone();
+        for id in [self.im_end, self.im_start, self.eos, self.ink_end_sampling]
+            .into_iter()
+            .flatten()
+        {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        if self.kind == TemplateKind::MuseGlimmer {
+            for id in [self.muse_eot, self.muse_end_of_text].into_iter().flatten() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        if self.kind == TemplateKind::DeepSeekV41 {
+            if let Some(id) = self.ds_eos {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
     }
 
     fn render_chat(
@@ -646,9 +912,11 @@ impl ChatTokenizer {
                 extra_sys.push_str("\nRespond with a single valid JSON object and no surrounding markdown or commentary.");
             }
             ResponseFormat::JsonSchema { name, schema } => {
-                extra_sys.push_str(&format!(
-                    "\nRespond with a single valid JSON object conforming to schema `{name}`: {schema}"
-                ));
+                if self.kind != TemplateKind::MuseGlimmer {
+                    extra_sys.push_str(&format!(
+                        "\nRespond with a single valid JSON object conforming to schema `{name}`: {schema}"
+                    ));
+                }
             }
         }
 
@@ -663,10 +931,22 @@ impl ChatTokenizer {
                 let th_s = self.think_open.unwrap();
                 let th_e = self.think_close.unwrap();
                 let nl = self.encode_plain("\n")?;
+                // Qwen4 supports `xhigh`, `high`, `low`, and `off`.
+                let qwen4_effort = match effort {
+                    "medium" => "high",
+                    other => other,
+                };
+                let preserve_thinking = opts.preserve_thinking.unwrap_or(true);
+                let ordered = order_qwen4_chat_messages(messages);
+                let last_user = if preserve_thinking {
+                    None
+                } else {
+                    ordered.iter().rposition(|m| m.role == "user")
+                };
 
                 // Qwen4 control system block (matches tokenizer_config.json chat_template).
                 ids.push(im_s);
-                let mut sys_head = format!("system\nReasoning effort is set to {effort}.");
+                let mut sys_head = format!("system\nReasoning effort is set to {qwen4_effort}.");
                 if !effective_tools.is_empty() {
                     sys_head.push_str("\n\n");
                     sys_head.push_str(&render_qwen_tools(effective_tools));
@@ -677,9 +957,11 @@ impl ChatTokenizer {
                 ids.extend(self.encode_plain(&sys_head)?);
                 ids.push(im_e);
                 ids.extend(&nl);
-                boundaries.push(ids.len());
+                if !effective_tools.is_empty() || !extra_sys.is_empty() {
+                    boundaries.push(ids.len());
+                }
 
-                for msg in messages {
+                for (idx, msg) in ordered.iter().enumerate() {
                     match msg.role.as_str() {
                         "system" | "developer" => {
                             ids.push(im_s);
@@ -696,15 +978,27 @@ impl ChatTokenizer {
                             ids.extend(&nl);
                         }
                         "assistant" => {
+                            let (raw_reasoning, raw_content) = if msg.reasoning.is_empty() {
+                                if let Some((r, c)) = split_inline_think(&msg.content) {
+                                    (r, c)
+                                } else {
+                                    ("", msg.content.as_str())
+                                }
+                            } else {
+                                (msg.reasoning.as_str(), msg.content.as_str())
+                            };
+                            let keep_reasoning = preserve_thinking
+                                || last_user.is_none_or(|lu| idx >= lu);
+                            let reasoning = if keep_reasoning { raw_reasoning } else { "" };
                             ids.push(im_s);
                             ids.extend(self.encode_plain("assistant\n")?);
                             ids.push(th_s);
-                            if !msg.reasoning.is_empty() {
-                                ids.extend(self.encode_plain(&msg.reasoning)?);
+                            if !reasoning.is_empty() {
+                                ids.extend(self.encode_plain(reasoning)?);
                             }
                             ids.push(th_e);
-                            if !msg.content.is_empty() {
-                                ids.extend(self.encode_plain(&msg.content)?);
+                            if !raw_content.is_empty() {
+                                ids.extend(self.encode_plain(raw_content)?);
                             }
                             if !msg.tool_calls.is_empty() {
                                 ids.extend(self.encode_plain(&render_qwen_tool_calls(&msg.tool_calls))?);
@@ -729,7 +1023,7 @@ impl ChatTokenizer {
                 ids.push(im_s);
                 ids.extend(self.encode_plain("assistant\n")?);
                 ids.push(th_s);
-                if effort == "off" {
+                if qwen4_effort == "off" {
                     ids.push(th_e);
                     initial_think_close = None;
                 } else {
@@ -744,63 +1038,94 @@ impl ChatTokenizer {
                 let nl = self.encode_plain("\n")?;
                 let nl2 = self.encode_plain("\n\n")?;
 
-                // Qwen3.5 chat_template.jinja does not emit Qwen4's "Reasoning effort is set to ..." block.
-                // Only emit a synthetic system block if tools or extra_sys are present.
-                if !effective_tools.is_empty() || !extra_sys.is_empty() {
+                // Match Qwen3.5 `chat_template.jinja`: merge tools, extra_sys, and leading
+                // system/developer message into one `<|im_start|>system` block.
+                let first_is_sys = messages
+                    .first()
+                    .is_some_and(|m| m.role == "system" || m.role == "developer");
+                let has_sys_prefix = !effective_tools.is_empty() || !extra_sys.is_empty();
+                let start_idx = if first_is_sys { 1 } else { 0 };
+                if has_sys_prefix || first_is_sys {
                     ids.push(im_s);
-                    let mut sys_head = String::from("system\n");
+                    ids.extend(self.encode_plain("system\n")?);
+                    let mut wrote_any = false;
                     if !effective_tools.is_empty() {
-                        sys_head.push_str(&render_qwen_tools(effective_tools));
+                        ids.extend(self.encode_plain(&render_qwen35_tools(effective_tools))?);
+                        wrote_any = true;
                     }
-                    sys_head.push_str(extra_sys.trim_start_matches('\n'));
-                    ids.extend(self.encode_plain(&sys_head)?);
+                    let extra_trimmed = extra_sys.trim_start_matches('\n');
+                    if !extra_trimmed.is_empty() {
+                        if wrote_any {
+                            ids.extend(&nl2);
+                        }
+                        ids.extend(self.encode_plain(extra_trimmed)?);
+                        wrote_any = true;
+                    }
+                    if first_is_sys {
+                        let sys0 = messages[0].content.trim();
+                        if !sys0.is_empty() {
+                            if wrote_any {
+                                ids.extend(&nl2);
+                            }
+                            self.encode_content_with_images(sys0, vcfg, images, &mut ids, &mut spans)?;
+                        }
+                    }
                     ids.push(im_e);
                     ids.extend(&nl);
                     boundaries.push(ids.len());
                 }
 
-                // Qwen3.5 keeps reasoning within the current query. A wrapped tool
-                // response continues that query even when its role is "user".
-                let last_query = messages.iter().rposition(|msg| {
-                    let text = msg.content.trim();
-                    msg.role == "user"
-                        && !(text.starts_with("<tool_response>")
-                            && text.ends_with("</tool_response>"))
+                // Match Qwen3.5 `last_query_index`: reasoning is kept only for assistant turns
+                // strictly after the latest non-tool-response user message (unless `preserve_thinking`
+                // is explicitly enabled).
+                let preserve_thinking = opts.preserve_thinking.unwrap_or(false);
+                let last_query_index = messages.iter().enumerate().rev().find_map(|(idx, m)| {
+                    if m.role == "user" {
+                        let trimmed = m.content.trim();
+                        if !(trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>")) {
+                            return Some(idx);
+                        }
+                    }
+                    None
                 });
-                for (index, msg) in messages.iter().enumerate() {
+
+                for idx in start_idx..messages.len() {
+                    let msg = &messages[idx];
                     match msg.role.as_str() {
                         "system" | "developer" => {
                             ids.push(im_s);
                             ids.extend(self.encode_plain("system\n")?);
-                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
+                            self.encode_content_with_images(msg.content.trim(), vcfg, images, &mut ids, &mut spans)?;
                             ids.push(im_e);
                             ids.extend(&nl);
+                            boundaries.push(ids.len());
                         }
                         "user" => {
                             ids.push(im_s);
                             ids.extend(self.encode_plain("user\n")?);
-                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
+                            self.encode_content_with_images(msg.content.trim(), vcfg, images, &mut ids, &mut spans)?;
                             ids.push(im_e);
                             ids.extend(&nl);
+                            boundaries.push(ids.len());
                         }
                         "assistant" => {
+                            let (reasoning, content) = if !msg.reasoning.is_empty() {
+                                (msg.reasoning.trim(), msg.content.trim())
+                            } else if let Some((r, c)) = split_inline_think(&msg.content) {
+                                (r, c)
+                            } else {
+                                ("", msg.content.trim())
+                            };
+                            let keep_reasoning = preserve_thinking
+                                || last_query_index.is_some_and(|lqi| idx > lqi);
                             ids.push(im_s);
                             ids.extend(self.encode_plain("assistant\n")?);
-                            let mut content = msg.content.as_str();
-                            if last_query.is_some_and(|last| index < last) {
-                                content = content.trim();
-                                if msg.reasoning.is_empty() {
-                                    content = content
-                                        .strip_prefix("<think>")
-                                        .and_then(|s| s.split_once("</think>"))
-                                        .map_or(content, |(_, answer)| {
-                                            answer.trim_start_matches('\n')
-                                        });
-                                }
-                            } else if !msg.reasoning.is_empty() {
+                            if keep_reasoning {
                                 ids.push(th_s);
                                 ids.extend(&nl);
-                                ids.extend(self.encode_plain(&msg.reasoning)?);
+                                if !reasoning.is_empty() {
+                                    ids.extend(self.encode_plain(reasoning)?);
+                                }
                                 ids.extend(&nl);
                                 ids.push(th_e);
                                 ids.extend(&nl2);
@@ -809,24 +1134,35 @@ impl ChatTokenizer {
                                 ids.extend(self.encode_plain(content)?);
                             }
                             if !msg.tool_calls.is_empty() {
-                                ids.extend(self.encode_plain(&render_qwen_tool_calls(&msg.tool_calls))?);
+                                ids.extend(self.encode_plain(&render_qwen35_tool_calls(
+                                    !content.is_empty(),
+                                    &msg.tool_calls,
+                                ))?);
                             }
                             ids.push(im_e);
                             ids.extend(&nl);
+                            boundaries.push(ids.len());
                         }
                         "tool" => {
-                            ids.push(im_s);
-                            ids.extend(self.encode_plain("user\n<tool_response>\n")?);
-                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
+                            let prev_is_tool = idx > start_idx && messages[idx - 1].role == "tool";
+                            let next_is_tool = idx + 1 < messages.len() && messages[idx + 1].role == "tool";
+                            if !prev_is_tool {
+                                ids.push(im_s);
+                                ids.extend(self.encode_plain("user")?);
+                            }
+                            ids.extend(self.encode_plain("\n<tool_response>\n")?);
+                            self.encode_content_with_images(msg.content.trim(), vcfg, images, &mut ids, &mut spans)?;
                             ids.extend(self.encode_plain("\n</tool_response>")?);
-                            ids.push(im_e);
-                            ids.extend(&nl);
+                            if !next_is_tool {
+                                ids.push(im_e);
+                                ids.extend(&nl);
+                                boundaries.push(ids.len());
+                            }
                         }
                         other => {
                             return Err(format!("unsupported message role: {other}"));
                         }
                     }
-                    boundaries.push(ids.len());
                 }
                 ids.push(im_s);
                 ids.extend(self.encode_plain("assistant\n")?);
@@ -956,7 +1292,7 @@ impl ChatTokenizer {
                                 ids.extend(self.encode_plain("\n\n")?);
                                 system_buf.clear();
                             }
-                            ids.extend(self.encode_plain(&msg.content)?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                             ids.push(ic);
                             boundaries.push(ids.len());
                         }
@@ -965,11 +1301,11 @@ impl ChatTokenizer {
                                 (self.mistral_tool_results_open, self.mistral_tool_results_close)
                             {
                                 ids.push(tro);
-                                ids.extend(self.encode_plain(&msg.content)?);
+                                self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                                 ids.push(trc);
                             } else {
                                 ids.push(io);
-                                ids.extend(self.encode_plain(&msg.content)?);
+                                self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                                 ids.push(ic);
                             }
                             boundaries.push(ids.len());
@@ -1111,14 +1447,29 @@ impl ChatTokenizer {
                         "user" => {
                             ids.push(m_user);
                             ids.push(c_text);
-                            ids.extend(self.encode_plain(&msg.content)?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                             ids.push(end_msg);
                             boundaries.push(ids.len());
                         }
                         "tool" => {
                             ids.push(m_tool);
+                            let tool_name = msg
+                                .name
+                                .as_deref()
+                                .filter(|n| !n.is_empty())
+                                .or_else(|| {
+                                    let tid = msg.tool_call_id.as_deref()?;
+                                    messages.iter().rev().find_map(|prev| {
+                                        (prev.role == "assistant").then_some(&prev.tool_calls)?.iter().find_map(|tc| {
+                                            (tc.id == tid && !tc.name.is_empty()).then_some(tc.name.as_str())
+                                        })
+                                    })
+                                });
+                            if let Some(tn) = tool_name {
+                                ids.extend(self.encode_plain(tn)?);
+                            }
                             ids.push(c_text);
-                            ids.extend(self.encode_plain(&msg.content)?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                             ids.push(end_msg);
                             boundaries.push(ids.len());
                         }
@@ -1147,10 +1498,16 @@ impl ChatTokenizer {
                                 } else {
                                     ids.push(c_text);
                                 }
-                                let args_val: Value =
-                                    serde_json::from_str(&tc.arguments_json).unwrap_or_else(|_| json!({}));
-                                let payload = json!({ "name": tc.name, "args": args_val });
-                                ids.extend(self.encode_plain(&serde_json::to_string(&payload).unwrap_or_default())?);
+                                // Match Inkling-2 `chat_template.jinja` exact key order:
+                                // `{"name":...,"args":{...}}` with `args` keys sorted.
+                                let args_val: Value = match serde_json::from_str::<Value>(&tc.arguments_json) {
+                                    Ok(Value::Object(map)) => Value::Object(map),
+                                    _ => json!({}),
+                                };
+                                let name_json = serde_json::to_string(&tc.name).unwrap_or_else(|_| "\"\"".into());
+                                let args_json = serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".into());
+                                let payload = format!("{{\"name\":{name_json},\"args\":{args_json}}}");
+                                ids.extend(self.encode_plain(&payload)?);
                                 ids.push(end_msg);
                             }
                             if let Some(es) = end_samp {
@@ -1169,6 +1526,399 @@ impl ChatTokenizer {
                     ids.push(c_text);
                 }
                 initial_think_close = None;
+            }
+            TemplateKind::MuseGlimmer => {
+                if let Some(bos) = self.ink_bos {
+                    ids.push(bos);
+                }
+                let t_start = self.muse_start.unwrap();
+                let t_msg = self.muse_message.unwrap();
+                let t_eot = self.muse_eot.unwrap();
+                let t_eom = self.muse_eom.unwrap_or(t_eot);
+
+                let (mut instructions, rest) = if let Some(first) = messages.first() {
+                    if first.role == "system" || first.role == "developer" {
+                        let norm = muse_esc(&first.content)
+                            .replace("Reasoning effort", "Reasoning strength")
+                            .replace("Reasoning Effort", "Reasoning Strength")
+                            .replace("reasoning effort", "reasoning strength")
+                            .replace("REASONING EFFORT", "REASONING STRENGTH");
+                        (norm, &messages[1..])
+                    } else {
+                        (String::new(), messages)
+                    }
+                } else {
+                    (String::new(), messages)
+                };
+                if !extra_sys.is_empty() {
+                    if !instructions.is_empty() {
+                        instructions.push('\n');
+                    }
+                    instructions.push_str(&muse_esc(extra_sys.trim()));
+                }
+
+                let mut sys_parts: Vec<String> = vec![
+                    "You are an open source large language model trained by Meta Superintelligence Labs".to_owned(),
+                    "Knowledge cutoff: 2026-02-28.".to_owned(),
+                ];
+                if !instructions.is_empty() {
+                    sys_parts.push(instructions.clone());
+                }
+                if !effective_tools.is_empty() {
+                    sys_parts.push(render_muse_tool_defs(effective_tools));
+                }
+                if let ResponseFormat::JsonSchema { schema, .. } = &opts.response_format {
+                    sys_parts.push(format!(
+                        "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                        muse_esc(schema)
+                    ));
+                }
+                if !instructions.to_ascii_lowercase().contains("reasoning strength:") {
+                    let strength = match effort {
+                        "low" | "minimal" | "off" | "none" => 8,
+                        "medium" => 32,
+                        "high" => 256,
+                        "xhigh" | "max" => 512,
+                        _ => 512,
+                    };
+                    sys_parts.push(format!("Reasoning strength: {strength}."));
+                }
+                sys_parts.push(render_muse_valid_recipients(effective_tools));
+
+                ids.push(t_start);
+                ids.extend(self.encode_plain("system")?);
+                ids.push(t_msg);
+                ids.extend(self.encode_plain(&sys_parts.join("\n\n"))?);
+                ids.push(t_eot);
+                boundaries.push(ids.len());
+
+                for (idx, msg) in rest.iter().enumerate() {
+                    let same_next = rest.get(idx + 1).is_some_and(|n| n.role == msg.role);
+                    let end_tok = if same_next { t_eom } else { t_eot };
+                    match msg.role.as_str() {
+                        "system" | "developer" => {
+                            ids.push(t_start);
+                            ids.extend(self.encode_plain(&msg.role)?);
+                            ids.push(t_msg);
+                            ids.extend(self.encode_plain(&muse_esc(&msg.content))?);
+                            ids.push(t_eot);
+                            boundaries.push(ids.len());
+                        }
+                        "user" => {
+                            ids.push(t_start);
+                            ids.extend(self.encode_plain("user")?);
+                            ids.push(t_msg);
+                            let esc_body = muse_esc(&msg.content);
+                            self.encode_content_with_images(&esc_body, vcfg, images, &mut ids, &mut spans)?;
+                            ids.push(t_eot);
+                            boundaries.push(ids.len());
+                        }
+                        "tool" => {
+                            let tname = msg
+                                .name
+                                .as_deref()
+                                .filter(|n| !n.is_empty())
+                                .or_else(|| {
+                                    let tid = msg.tool_call_id.as_deref()?;
+                                    messages.iter().rev().find_map(|prev| {
+                                        (prev.role == "assistant")
+                                            .then_some(&prev.tool_calls)?
+                                            .iter()
+                                            .find_map(|tc| {
+                                                (tc.id == tid && !tc.name.is_empty())
+                                                    .then_some(tc.name.as_str())
+                                            })
+                                    })
+                                })
+                                .or_else(|| msg.tool_call_id.as_deref().filter(|s| !s.is_empty()))
+                                .unwrap_or("tool");
+                            ids.push(t_start);
+                            ids.extend(self.encode_plain(&format!("tool {}", muse_esc_header(tname)))?);
+                            ids.push(t_msg);
+                            ids.extend(self.encode_plain(&format!(
+                                "<tool_output name=\"{}\">\n{}\n</tool_output>",
+                                muse_esc_attr(tname),
+                                muse_esc(&msg.content)
+                            ))?);
+                            ids.push(t_eot);
+                            boundaries.push(ids.len());
+                        }
+                        "assistant" => {
+                            let body = muse_esc(&msg.content);
+                            let has_follow = !msg.tool_calls.is_empty() || !body.is_empty();
+                            if !msg.reasoning.is_empty() {
+                                ids.push(t_start);
+                                ids.extend(self.encode_plain("assistant to=self")?);
+                                ids.push(t_msg);
+                                ids.extend(self.encode_plain(&muse_esc(&msg.reasoning))?);
+                                ids.push(if has_follow { t_eom } else { end_tok });
+                            }
+                            if !msg.tool_calls.is_empty() {
+                                if !body.is_empty() {
+                                    ids.push(t_start);
+                                    ids.extend(self.encode_plain("assistant to=commentary")?);
+                                    ids.push(t_msg);
+                                    ids.extend(self.encode_plain(&body)?);
+                                    ids.push(t_eom);
+                                }
+                                for (tc_i, tc) in msg.tool_calls.iter().enumerate() {
+                                    ids.push(t_start);
+                                    ids.extend(self.encode_plain(&format!(
+                                        "assistant to={}",
+                                        muse_esc_header(&tc.name)
+                                    ))?);
+                                    ids.push(t_msg);
+                                    ids.extend(self.encode_plain(&render_muse_atem(tc))?);
+                                    ids.push(if tc_i + 1 == msg.tool_calls.len() { end_tok } else { t_eom });
+                                }
+                            } else if !body.is_empty() || msg.reasoning.is_empty() {
+                                ids.push(t_start);
+                                ids.extend(self.encode_plain("assistant to=user")?);
+                                ids.push(t_msg);
+                                ids.extend(self.encode_plain(&body)?);
+                                ids.push(end_tok);
+                            }
+                            boundaries.push(ids.len());
+                        }
+                        other => return Err(format!("unsupported message role: {other}")),
+                    }
+                }
+
+                ids.push(t_start);
+                ids.extend(self.encode_plain("assistant")?);
+                initial_think_close = Some(MUSE_HEADER_SENTINEL);
+            }
+            TemplateKind::DeepSeekV41 => {
+                // Exact DeepSeek-V4.1 chat_template.jinja implementation
+                let thinking = !matches!(effort, "off" | "none");
+                let budget: u32 = match effort {
+                    "minimal" | "low" => 50,
+                    "max" => 100,
+                    _ => 75,
+                };
+                if let Some(bos) = self.ds_bos {
+                    ids.push(bos);
+                }
+                let t_sys = self.ds_system;
+                let t_user = self.ds_user.unwrap();
+                let t_asst = self.ds_assistant.unwrap();
+                let t_eos = self.ds_eos;
+                let t_think_open = self.think_open;
+                let t_think_close = self.think_close;
+
+                #[derive(Clone)]
+                enum DsBlock {
+                    Text(String),
+                    ToolResult { id: String, content: String },
+                }
+                #[derive(Clone)]
+                struct DsMsg {
+                    role: String,
+                    content: String,
+                    blocks: Vec<DsBlock>,
+                    reasoning: String,
+                    tool_calls: Vec<ToolCall>,
+                }
+                let mut merged: Vec<DsMsg> = Vec::new();
+                for msg in messages {
+                    match msg.role.as_str() {
+                        "tool" => {
+                            let tb = DsBlock::ToolResult {
+                                id: msg.tool_call_id.clone().unwrap_or_default(),
+                                content: msg.content.clone(),
+                            };
+                            if let Some(last) = merged.last_mut().filter(|m| m.role == "user") {
+                                last.blocks.push(tb);
+                            } else {
+                                merged.push(DsMsg {
+                                    role: "user".into(),
+                                    content: String::new(),
+                                    blocks: vec![tb],
+                                    reasoning: String::new(),
+                                    tool_calls: Vec::new(),
+                                });
+                            }
+                        }
+                        "user" => {
+                            let tb = DsBlock::Text(msg.content.clone());
+                            if let Some(last) = merged.last_mut().filter(|m| m.role == "user") {
+                                last.blocks.push(tb);
+                            } else {
+                                merged.push(DsMsg {
+                                    role: "user".into(),
+                                    content: String::new(),
+                                    blocks: vec![tb],
+                                    reasoning: String::new(),
+                                    tool_calls: Vec::new(),
+                                });
+                            }
+                        }
+                        _ => {
+                            merged.push(DsMsg {
+                                role: msg.role.clone(),
+                                content: msg.content.clone(),
+                                blocks: Vec::new(),
+                                reasoning: msg.reasoning.clone(),
+                                tool_calls: msg.tool_calls.clone(),
+                            });
+                        }
+                    }
+                }
+                let mut prev_tc_ids: Vec<String> = Vec::new();
+                for m in &mut merged {
+                    if m.role == "assistant" && !m.tool_calls.is_empty() {
+                        prev_tc_ids = m.tool_calls.iter().map(|tc| tc.id.clone()).collect();
+                    } else if m.role == "user" && !prev_tc_ids.is_empty() {
+                        let mut tr_indices = Vec::new();
+                        let mut tr_blocks = Vec::new();
+                        for (i, b) in m.blocks.iter().enumerate() {
+                            if let DsBlock::ToolResult { id, .. } = b {
+                                let ord = prev_tc_ids
+                                    .iter()
+                                    .position(|tc_id| !tc_id.is_empty() && tc_id == id)
+                                    .unwrap_or(0);
+                                tr_indices.push(i);
+                                tr_blocks.push((ord, b.clone()));
+                            }
+                        }
+                        if tr_blocks.len() > 1 {
+                            tr_blocks.sort_by_key(|(ord, _)| *ord);
+                            for (slot, (_, blk)) in tr_indices.into_iter().zip(tr_blocks) {
+                                m.blocks[slot] = blk;
+                            }
+                        }
+                    }
+                }
+                let has_tools = !effective_tools.is_empty();
+                let need_sys_head = has_tools || !extra_sys.is_empty();
+                if need_sys_head && merged.first().is_none_or(|m| m.role != "system" && m.role != "developer") {
+                    merged.insert(0, DsMsg {
+                        role: "system".into(),
+                        content: String::new(),
+                        blocks: Vec::new(),
+                        reasoning: String::new(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+
+                let mut last_user_idx: isize = -1;
+                for (i, m) in merged.iter().enumerate() {
+                    let starts_turn = (matches!(m.role.as_str(), "system" | "developer") && i > 0)
+                        || (m.role == "user"
+                            && (m.blocks.is_empty()
+                                || m.blocks.iter().any(|b| matches!(b, DsBlock::Text(_)))));
+                    if starts_turn {
+                        last_user_idx = i as isize;
+                    }
+                }
+                let effective_drop = !opts.preserve_thinking.unwrap_or(false) && !has_tools;
+
+                for (idx, m) in merged.iter().enumerate() {
+                    if idx == 0 {
+                        if thinking || matches!(m.role.as_str(), "system" | "developer") {
+                            if let Some(sys_tok) = t_sys {
+                                ids.push(sys_tok);
+                            }
+                        }
+                        if thinking && t_sys.is_some() {
+                            ids.extend(self.encode_plain(&format!(
+                                "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                            ))?);
+                        }
+                    }
+                    match m.role.as_str() {
+                        "system" | "developer" => {
+                            if idx > 0 {
+                                if let Some(sys_tok) = t_sys {
+                                    ids.push(sys_tok);
+                                }
+                            }
+                            let mut body = m.content.clone();
+                            if idx == 0 && !extra_sys.is_empty() {
+                                if !body.is_empty() {
+                                    body.push_str("\n\n");
+                                }
+                                body.push_str(extra_sys.trim());
+                            }
+                            if idx == 0 && has_tools {
+                                body.push_str("\n\n");
+                                body.push_str(&render_deepseek_v41_tools(effective_tools));
+                            }
+                            if idx == 0 {
+                                if let ResponseFormat::JsonSchema { schema, .. } = &opts.response_format {
+                                    body.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                                    body.push_str(schema);
+                                }
+                            }
+                            ids.extend(self.encode_plain(&body)?);
+                            boundaries.push(ids.len());
+                        }
+                        "user" => {
+                            ids.push(t_user);
+                            let mut parts = Vec::new();
+                            for b in &m.blocks {
+                                match b {
+                                    DsBlock::Text(t) => parts.push(t.clone()),
+                                    DsBlock::ToolResult { content, .. } => {
+                                        parts.push(format!("<tool_result>{content}</tool_result>"));
+                                    }
+                                }
+                            }
+                            let joined = parts.join("\n\n");
+                            self.encode_content_with_images(&joined, vcfg, images, &mut ids, &mut spans)?;
+                            boundaries.push(ids.len());
+                        }
+                        "assistant" => {
+                            if thinking && (!effective_drop || (idx as isize) > last_user_idx) {
+                                ids.extend(self.encode_plain(&m.reasoning)?);
+                                if let Some(tc) = t_think_close {
+                                    ids.push(tc);
+                                } else {
+                                    ids.extend(self.encode_plain("</think>")?);
+                                }
+                            }
+                            ids.extend(self.encode_plain(&m.content)?);
+                            if !m.tool_calls.is_empty() {
+                                ids.extend(self.encode_plain(&render_deepseek_v41_tool_calls(&m.tool_calls))?);
+                            }
+                            if let Some(eos) = t_eos {
+                                ids.push(eos);
+                            }
+                            boundaries.push(ids.len());
+                        }
+                        other => return Err(format!("unsupported message role: {other}")),
+                    }
+                    let is_last = idx + 1 == merged.len();
+                    let next_is_asst = merged
+                        .get(idx + 1)
+                        .is_some_and(|n| n.role == "assistant");
+                    if (is_last || next_is_asst)
+                        && (m.role == "user" || (matches!(m.role.as_str(), "system" | "developer") && idx > 0))
+                    {
+                        ids.push(t_asst);
+                        let open_think = thinking && (!effective_drop || (idx as isize) >= last_user_idx);
+                        if open_think {
+                            if let Some(to) = t_think_open {
+                                ids.push(to);
+                            } else {
+                                ids.extend(self.encode_plain("<think>")?);
+                            }
+                        } else if let Some(tc) = t_think_close {
+                            ids.push(tc);
+                        } else {
+                            ids.extend(self.encode_plain("</think>")?);
+                        }
+                    }
+                }
+                if merged.is_empty() {
+                    ids.push(t_asst);
+                    if thinking {
+                        if let Some(to) = t_think_open { ids.push(to); }
+                    } else if let Some(tc) = t_think_close {
+                        ids.push(tc);
+                    }
+                }
+                initial_think_close = if thinking { Some("</think>") } else { None };
             }
             TemplateKind::Raw => {
                 let mut text = String::new();
@@ -1213,6 +1963,8 @@ struct ChatMessage {
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
+    name: Option<String>,
+    tool_call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1251,6 +2003,46 @@ struct RenderOptions {
     tool_choice: ToolChoice,
     response_format: ResponseFormat,
     parallel_tool_calls: Option<bool>,
+    preserve_thinking: Option<bool>,
+}
+
+fn split_inline_think(content: &str) -> Option<(&str, &str)> {
+    let (before_close, after_close) = content.split_once("</think>")?;
+    let trimmed_before = before_close.trim_end_matches('\n');
+    let reasoning = trimmed_before
+        .rsplit_once("<think>")
+        .map_or(trimmed_before, |(_, rhs)| rhs)
+        .trim_start_matches('\n')
+        .trim();
+    let rest = after_close.trim_start_matches('\n').trim();
+    Some((reasoning, rest))
+}
+
+fn order_qwen4_chat_messages<'a>(messages: &'a [ChatMessage]) -> Vec<&'a ChatMessage> {
+    let mut out: Vec<&'a ChatMessage> = messages.iter().collect();
+    let mut positions: HashMap<&str, usize> = HashMap::new();
+    for run in out.chunk_by_mut(|a, b| a.role == "tool" && b.role == "tool") {
+        let first = run[0];
+        if first.role == "assistant" {
+            positions.clear();
+            for (i, tc) in first.tool_calls.iter().enumerate() {
+                if !tc.id.is_empty() {
+                    positions.entry(tc.id.as_str()).or_insert(i);
+                }
+            }
+        } else if first.role == "tool" && run.len() > 1 {
+            let pos = |m: &&ChatMessage| {
+                m.tool_call_id
+                    .as_deref()
+                    .and_then(|id| positions.get(id).copied())
+            };
+            let text_only = |m: &&ChatMessage| !m.content.contains("\u{E000}IMG_");
+            if run.iter().all(|m| text_only(m) && pos(m).is_some()) {
+                run.sort_by_key(pos);
+            }
+        }
+    }
+    out
 }
 
 fn render_mistral_tools_json(tools: &[ToolSpec]) -> String {
@@ -1308,6 +2100,67 @@ fn render_qwen_tools(tools: &[ToolSpec]) -> String {
          <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
          {parameter-value}\n</parameter>\n</function>\n</tool_call>",
     );
+    out
+}
+
+fn render_qwen35_tools(tools: &[ToolSpec]) -> String {
+    let mut out = String::from(
+        "# Tools\n\nYou have access to the following functions:\n\n<tools>",
+    );
+    for t in tools {
+        let obj = json!({
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            }
+        });
+        out.push('\n');
+        out.push_str(&obj.to_string());
+    }
+    out.push_str(
+        "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+         <tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n\
+         <parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n\
+         </function>\n</tool_call>\n\n\
+         <IMPORTANT>\nReminder:\n\
+         - Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n\
+         - Required parameters MUST be specified\n\
+         - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
+         - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n\
+         </IMPORTANT>",
+    );
+    out
+}
+
+fn render_qwen35_tool_calls(has_content: bool, calls: &[ToolCall]) -> String {
+    let mut out = String::new();
+    for (i, call) in calls.iter().enumerate() {
+        if i == 0 {
+            if has_content {
+                out.push_str("\n\n");
+            }
+        } else {
+            out.push('\n');
+        }
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(&call.name);
+        out.push_str(">\n");
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&call.arguments_json) {
+            for (k, v) in map {
+                out.push_str("<parameter=");
+                out.push_str(&k);
+                out.push_str(">\n");
+                match v {
+                    Value::String(s) => out.push_str(&s),
+                    other => out.push_str(&other.to_string()),
+                }
+                out.push_str("\n</parameter>\n");
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
     out
 }
 
@@ -1376,20 +2229,26 @@ fn parse_tool_call_body_typed(
     mut next_id: impl FnMut() -> String,
 ) -> Vec<ToolCall> {
     let trimmed = body.trim();
-    // 1. Qwen4 XML format: one or more <function=NAME><parameter=K>V</parameter></function> blocks.
+    // 1. Qwen4 / Qwen3.5 XML format: one or more complete
+    //    `<function=NAME><parameter=K>V</parameter></function>` blocks.
+    //    Truncated blocks (missing `</function>` or `</parameter>`) return empty
+    //    so max_tokens truncation falls back to plain text instead of firing a
+    //    corrupted tool call.
     if trimmed.contains("<function=") {
         let mut out = Vec::new();
         let mut rest = trimmed;
         while let Some(fstart) = rest.find("<function=") {
             rest = &rest[fstart + "<function=".len()..];
-            let Some(gt) = rest.find('>') else { break };
+            let Some(gt) = rest.find('>') else {
+                return Vec::new();
+            };
             let name = rest[..gt].trim().to_owned();
             rest = &rest[gt + 1..];
-            let (inner, after) = match rest.find("</function>") {
-                Some(end) => (&rest[..end], &rest[end + "</function>".len()..]),
-                None => (rest, ""),
+            let Some(fend) = rest.find("</function>") else {
+                return Vec::new();
             };
-            rest = after;
+            let inner = &rest[..fend];
+            rest = &rest[fend + "</function>".len()..];
             if name.is_empty() {
                 continue;
             }
@@ -1398,10 +2257,14 @@ fn parse_tool_call_body_typed(
             let mut pre = inner;
             while let Some(pstart) = pre.find("<parameter=") {
                 pre = &pre[pstart + "<parameter=".len()..];
-                let Some(pgt) = pre.find('>') else { break };
+                let Some(pgt) = pre.find('>') else {
+                    return Vec::new();
+                };
                 let key = pre[..pgt].trim().to_owned();
                 pre = &pre[pgt + 1..];
-                let pend = pre.find("</parameter>").unwrap_or(pre.len());
+                let Some(pend) = pre.find("</parameter>") else {
+                    return Vec::new();
+                };
                 // Preserve leading indentation and trailing code whitespace; strip at most the
                 // single template newline immediately inside `<parameter=K>\n...\n</parameter>`.
                 let raw_val = strip_single_enclosing_newline(&pre[..pend]);
@@ -1413,11 +2276,7 @@ fn parse_tool_call_body_typed(
                         .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
                 };
                 args.insert(key, val);
-                pre = if pend + "</parameter>".len() <= pre.len() {
-                    &pre[pend + "</parameter>".len()..]
-                } else {
-                    ""
-                };
+                pre = &pre[pend + "</parameter>".len()..];
             }
             out.push(ToolCall {
                 id: next_id(),
@@ -1436,12 +2295,98 @@ fn parse_tool_call_body_typed(
     Vec::new()
 }
 
+fn find_unquoted_tag(s: &str, tag: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let tbytes = tag.as_bytes();
+    if tbytes.is_empty() || bytes.len() < tbytes.len() {
+        return None;
+    }
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else {
+            if b == b'"' {
+                in_str = true;
+                i += 1;
+            } else if bytes[i..].starts_with(tbytes) {
+                return Some(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn find_xml_tool_call_end(buf: &str) -> Option<usize> {
+    let trimmed = buf.trim_start();
+    let lead = buf.len() - trimmed.len();
+    if trimmed.starts_with("<function=") {
+        let mut i = lead;
+        let mut in_param = false;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if in_param {
+                let pe = rest.find("</parameter>")?;
+                i += pe + "</parameter>".len();
+                in_param = false;
+            } else {
+                let next_close = rest.find("</tool_call>");
+                let next_param = rest.find("<parameter=");
+                match (next_close, next_param) {
+                    (Some(c), None) => return Some(i + c),
+                    (Some(c), Some(p)) if c < p => return Some(i + c),
+                    (_, Some(p)) => {
+                        let after_open = i + p + "<parameter=".len();
+                        let after_rest = &buf[after_open..];
+                        let next_gt = after_rest.find('>');
+                        let close_in_tag = after_rest.find("</tool_call>");
+                        match (next_gt, close_in_tag) {
+                            (Some(gt), Some(c)) if c < gt => return Some(after_open + c),
+                            (Some(gt), _) => {
+                                i = after_open + gt + 1;
+                                in_param = true;
+                            }
+                            (None, Some(c)) => return Some(after_open + c),
+                            (None, None) => return None,
+                        }
+                    }
+                    (None, None) => return None,
+                }
+            }
+        }
+        None
+    } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Some(end) = find_balanced_json_end(trimmed) {
+            let after_json = lead + end;
+            buf[after_json..].find("</tool_call>").map(|p| after_json + p)
+        } else {
+            find_unquoted_tag(trimmed, "</tool_call>").map(|p| lead + p)
+        }
+    } else {
+        buf.find("</tool_call>")
+    }
+}
+
 fn tool_calls_from_json_value(val: &Value, mut next_id: impl FnMut() -> String) -> Vec<ToolCall> {
     let parse_obj = |map: &Map<String, Value>, id_fn: &mut dyn FnMut() -> String| -> Option<ToolCall> {
         let name = map
             .get("name")
             .and_then(Value::as_str)
-            .or_else(|| map.get("function").and_then(|f| f.get("name")).and_then(Value::as_str))?
+            .or_else(|| map.get("function").and_then(|f| f.get("name")).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
             .to_owned();
         let raw_args = map
             .get("arguments")
@@ -1449,9 +2394,9 @@ fn tool_calls_from_json_value(val: &Value, mut next_id: impl FnMut() -> String) 
             .or_else(|| map.get("input"))
             .or_else(|| map.get("function").and_then(|f| f.get("arguments")));
         let arguments_json = match raw_args {
-            Some(Value::String(s)) => s.clone(),
+            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(Value::String(_)) | Some(Value::Null) | None => "{}".to_owned(),
             Some(other) => other.to_string(),
-            None => "{}".to_owned(),
         };
         let id = map
             .get("id")
@@ -1533,6 +2478,8 @@ enum OutputChunk {
     ToolCall(ToolCall),
 }
 
+const MUSE_HEADER_SENTINEL: &str = "<|muse_header|>";
+
 struct StreamParser {
     all_ids: Vec<u32>,
     window_start: usize,
@@ -1541,6 +2488,7 @@ struct StreamParser {
     stop_sequences: Vec<String>,
     matched_stop: Option<String>,
     mode: ParseMode,
+    muse_channels: bool,
     think_close: &'static str,
     tool_buf: String,
     tool_string_params: HashMap<String, HashSet<String>>,
@@ -1555,7 +2503,11 @@ enum ParseMode {
     Text,
     XmlToolCall,
     MistralToolCall,
+    InklingHeader,
     InklingToolCall,
+    MuseHeader,
+    MuseToolCall,
+    DsmlToolCall,
 }
 
 impl StreamParser {
@@ -1565,6 +2517,14 @@ impl StreamParser {
         initial_think_close: Option<&'static str>,
         parse_tags: bool,
     ) -> Self {
+        let is_muse = parse_tags && initial_think_close == Some(MUSE_HEADER_SENTINEL);
+        let mode = if is_muse {
+            ParseMode::MuseHeader
+        } else if initial_think_close.is_some() {
+            ParseMode::Thinking
+        } else {
+            ParseMode::Text
+        };
         Self {
             all_ids: Vec::new(),
             window_start: 0,
@@ -1575,12 +2535,9 @@ impl StreamParser {
                 .filter(|s| !s.is_empty())
                 .collect(),
             matched_stop: None,
-            mode: if initial_think_close.is_some() {
-                ParseMode::Thinking
-            } else {
-                ParseMode::Text
-            },
-            think_close: initial_think_close.unwrap_or("</think>"),
+            mode,
+            muse_channels: is_muse,
+            think_close: if is_muse { "<|eom|>" } else { initial_think_close.unwrap_or("</think>") },
             tool_buf: String::new(),
             tool_string_params: HashMap::new(),
             parse_tags,
@@ -1604,8 +2561,9 @@ impl StreamParser {
         id: u32,
         out: &mut Vec<OutputChunk>,
     ) -> Result<bool, String> {
+        let strip_ink = !self.parse_tags;
         self.all_ids.push(id);
-        let decoded = tok.decode_ids(&self.all_ids[self.window_start..])?;
+        let decoded = tok.decode_ids_mode(&self.all_ids[self.window_start..], strip_ink)?;
         if self.emitted_bytes > decoded.len() {
             self.emitted_bytes = decoded.len();
         }
@@ -1635,9 +2593,11 @@ impl StreamParser {
         // once a clean UTF-8 boundary is reached with a 32-token overlap prefix.
         if !held_incomplete && self.all_ids.len().saturating_sub(self.window_start) >= 128 {
             let new_start = self.all_ids.len().saturating_sub(32);
-            if let Ok(rebased) = tok.decode_ids(&self.all_ids[new_start..]) {
-                self.window_start = new_start;
-                self.emitted_bytes = rebased.len();
+            if let Ok(rebased) = tok.decode_ids_mode(&self.all_ids[new_start..], strip_ink) {
+                if !rebased.is_empty() {
+                    self.window_start = new_start;
+                    self.emitted_bytes = rebased.len();
+                }
             }
         }
         Ok(self.drain(false, out))
@@ -1645,7 +2605,7 @@ impl StreamParser {
 
     fn finish(&mut self, tok: &ChatTokenizer, out: &mut Vec<OutputChunk>) -> Result<(), String> {
         if self.window_start < self.all_ids.len() {
-            let decoded = tok.decode_ids(&self.all_ids[self.window_start..])?;
+            let decoded = tok.decode_ids_mode(&self.all_ids[self.window_start..], !self.parse_tags)?;
             let start = decoded.floor_char_boundary(self.emitted_bytes.min(decoded.len()));
             if decoded.len() > start {
                 self.pending_text.push_str(&decoded[start..]);
@@ -1714,7 +2674,12 @@ impl StreamParser {
                             out.push(OutputChunk::Thinking(s[..pos].to_owned()));
                         }
                         cursor += pos + close.len();
-                        self.mode = ParseMode::Text;
+                        self.mode = if self.muse_channels && close == "<|eom|>" {
+                            self.tool_buf.clear();
+                            ParseMode::MuseHeader
+                        } else {
+                            ParseMode::Text
+                        };
                     } else {
                         let hold = if eof { 0 } else { suffix_prefix_overlap(s, close) };
                         let emit = s.len() - hold;
@@ -1737,7 +2702,11 @@ impl StreamParser {
                         Think(&'static str, usize),
                         XmlTool(usize),
                         MistralTool(usize),
+                        InklingHeader(usize),
                         InklingTool(usize),
+                        MuseHeader(usize),
+                        MuseTool(usize),
+                        DsmlTool(usize),
                         Skip(usize),
                     }
                     let mut earliest: Option<(usize, OpenTag)> = None;
@@ -1748,9 +2717,42 @@ impl StreamParser {
                             }
                         }
                     }
-                    if let Some(p) = s.find("<|end_message|>") {
+                    if let Some(p) = s.find("<|message_model|>") {
                         if earliest.is_none_or(|(best, _)| p < best) {
-                            earliest = Some((p, OpenTag::Skip("<|end_message|>".len())));
+                            earliest = Some((p, OpenTag::InklingHeader("<|message_model|>".len())));
+                        }
+                    }
+                    if self.muse_channels {
+                        for mtag in ["<|eom|>", "<|start|>"] {
+                            if let Some(p) = s.find(mtag) {
+                                if earliest.is_none_or(|(best, _)| p < best) {
+                                    earliest = Some((p, OpenTag::MuseHeader(mtag.len())));
+                                }
+                            }
+                        }
+                        for end_tag in ["<|eot|>", "<|end_of_text|>"] {
+                            if let Some(p) = s.find(end_tag) {
+                                if earliest.is_none_or(|(best, _)| p < best) {
+                                    earliest = Some((p, OpenTag::Skip(end_tag.len())));
+                                }
+                            }
+                        }
+                        if let Some(p) = s.find("<atem:function_calls>") {
+                            if earliest.is_none_or(|(best, _)| p < best) {
+                                earliest = Some((p, OpenTag::MuseTool("<atem:function_calls>".len())));
+                            }
+                        }
+                    }
+                    for skip_tag in [
+                        "<|content_text|>",
+                        "<|content_tool_error|>",
+                        "<|content_invoke_tool_text|>",
+                        "<|end_message|>",
+                    ] {
+                        if let Some(p) = s.find(skip_tag) {
+                            if earliest.is_none_or(|(best, _)| p < best) {
+                                earliest = Some((p, OpenTag::Skip(skip_tag.len())));
+                            }
                         }
                     }
                     if let Some(p) = s.find("<|content_invoke_tool_json|>") {
@@ -1766,6 +2768,11 @@ impl StreamParser {
                     if let Some(p) = s.find("[TOOL_CALLS]") {
                         if earliest.is_none_or(|(best, _)| p < best) {
                             earliest = Some((p, OpenTag::MistralTool("[TOOL_CALLS]".len())));
+                        }
+                    }
+                    if let Some(p) = s.find("<｜DSML｜ calls>") {
+                        if earliest.is_none_or(|(best, _)| p < best) {
+                            earliest = Some((p, OpenTag::DsmlTool("<｜DSML｜ calls>".len())));
                         }
                     }
 
@@ -1784,6 +2791,31 @@ impl StreamParser {
                             }
                             cursor += p + len;
                         }
+                        Some((p, OpenTag::InklingHeader(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::InklingHeader;
+                        }
+                        Some((p, OpenTag::MuseHeader(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::MuseHeader;
+                        }
+                        Some((p, OpenTag::MuseTool(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.tool_buf.push_str("<atem:function_calls>");
+                            self.mode = ParseMode::MuseToolCall;
+                        }
                         Some((p, OpenTag::XmlTool(len))) => {
                             if p > 0 {
                                 out.push(OutputChunk::Text(s[..p].to_owned()));
@@ -1799,6 +2831,14 @@ impl StreamParser {
                             cursor += p + len;
                             self.tool_buf.clear();
                             self.mode = ParseMode::MistralToolCall;
+                        }
+                        Some((p, OpenTag::DsmlTool(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::DsmlToolCall;
                         }
                         Some((p, OpenTag::InklingTool(len))) => {
                             if p > 0 {
@@ -1823,14 +2863,34 @@ impl StreamParser {
                             let hold = if eof {
                                 0
                             } else {
+                                let muse_hold = if self.muse_channels {
+                                    [
+                                        suffix_prefix_overlap(s, "<|eom|>"),
+                                        suffix_prefix_overlap(s, "<|start|>"),
+                                        suffix_prefix_overlap(s, "<|eot|>"),
+                                        suffix_prefix_overlap(s, "<|end_of_text|>"),
+                                        suffix_prefix_overlap(s, "<atem:function_calls>"),
+                                    ]
+                                    .into_iter()
+                                    .max()
+                                    .unwrap_or(0)
+                                } else {
+                                    0
+                                };
                                 REASONING_TAGS
                                     .iter()
                                     .map(|&(open, _)| suffix_prefix_overlap(s, open))
                                     .chain([
+                                        suffix_prefix_overlap(s, "<|message_model|>"),
+                                        suffix_prefix_overlap(s, "<|content_text|>"),
+                                        suffix_prefix_overlap(s, "<|content_tool_error|>"),
+                                        suffix_prefix_overlap(s, "<|content_invoke_tool_text|>"),
                                         suffix_prefix_overlap(s, "<|end_message|>"),
                                         suffix_prefix_overlap(s, "<|content_invoke_tool_json|>"),
                                         suffix_prefix_overlap(s, "<tool_call>"),
                                         suffix_prefix_overlap(s, "[TOOL_CALLS]"),
+                                        suffix_prefix_overlap(s, "<｜DSML｜ calls>"),
+                                        muse_hold,
                                     ])
                                     .max()
                                     .unwrap_or(0)
@@ -1846,11 +2906,71 @@ impl StreamParser {
                         }
                     }
                 }
+                ParseMode::InklingHeader => {
+                    // Buffer the short Inkling-2 header between `<|message_model|>` and the
+                    // content tag (`<|content_text|>`, `<|content_thinking|>`, or
+                    // `<|content_invoke_tool_json|>`) so tool names never leak into visible text.
+                    self.tool_buf.push_str(s);
+                    let h = self.tool_buf.as_str();
+                    #[derive(Clone, Copy)]
+                    enum HdrTag {
+                        Text(usize),
+                        Think(usize),
+                        Tool(usize),
+                        End(usize),
+                    }
+                    let mut best: Option<(usize, HdrTag)> = None;
+                    for (tag, kind) in [
+                        ("<|content_text|>", HdrTag::Text("<|content_text|>".len())),
+                        ("<|content_tool_error|>", HdrTag::Text("<|content_tool_error|>".len())),
+                        ("<|content_invoke_tool_text|>", HdrTag::Text("<|content_invoke_tool_text|>".len())),
+                        ("<|content_thinking|>", HdrTag::Think("<|content_thinking|>".len())),
+                        ("<|content_invoke_tool_json|>", HdrTag::Tool("<|content_invoke_tool_json|>".len())),
+                        ("<|end_message|>", HdrTag::End("<|end_message|>".len())),
+                    ] {
+                        if let Some(p) = h.find(tag) {
+                            if best.is_none_or(|(b, _)| p < b) {
+                                best = Some((p, kind));
+                            }
+                        }
+                    }
+                    if let Some((p, kind)) = best {
+                        let tag_len = match kind {
+                            HdrTag::Text(n) | HdrTag::Think(n) | HdrTag::Tool(n) | HdrTag::End(n) => n,
+                        };
+                        let remainder = h[p + tag_len..].to_owned();
+                        self.tool_buf.clear();
+                        match kind {
+                            HdrTag::Text(_) | HdrTag::End(_) => {
+                                self.mode = ParseMode::Text;
+                            }
+                            HdrTag::Think(_) => {
+                                self.think_close = "<|end_message|>";
+                                self.mode = ParseMode::Thinking;
+                            }
+                            HdrTag::Tool(_) => {
+                                self.mode = ParseMode::InklingToolCall;
+                            }
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof || self.tool_buf.len() > 160 {
+                        let fallback = std::mem::take(&mut self.tool_buf);
+                        self.mode = ParseMode::Text;
+                        if !fallback.is_empty() {
+                            out.push(OutputChunk::Text(fallback));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
                 ParseMode::XmlToolCall => {
                     // Append into `tool_buf` BEFORE searching for `</tool_call>` so closing tags
-                    // split across token boundaries (e.g. `</tool_` + `call>`) match reliably.
+                    // split across token boundaries (e.g. `</tool_` + `call>`) match reliably,
+                    // while ignoring literal `</tool_call>` inside XML parameter or JSON values.
                     self.tool_buf.push_str(s);
-                    if let Some(pos) = self.tool_buf.find("</tool_call>") {
+                    if let Some(pos) = find_xml_tool_call_end(&self.tool_buf) {
                         let body = self.tool_buf[..pos].to_owned();
                         let remainder = self.tool_buf[pos + "</tool_call>".len()..].to_owned();
                         self.tool_buf.clear();
@@ -1899,9 +3019,14 @@ impl StreamParser {
                     self.tool_buf.push_str(s);
                     let trimmed_start = self.tool_buf.len() - self.tool_buf.trim_start().len();
                     let body = &self.tool_buf[trimmed_start..];
-                    if let Some(end_tag) = body.find("<|end_message|>") {
-                        let payload = body[..end_tag].trim().to_owned();
-                        let remainder = body[end_tag + "<|end_message|>".len()..].to_owned();
+                    // Check balanced JSON FIRST when starting with `{`/`[` so a literal
+                    // `<|end_message|>` inside a JSON string argument does not split the call.
+                    if (body.starts_with('{') || body.starts_with('['))
+                        && find_balanced_json_end(body).is_some()
+                    {
+                        let end = find_balanced_json_end(body).unwrap();
+                        let payload = body[..end].to_owned();
+                        let remainder = body[end..].to_owned();
                         self.tool_buf.clear();
                         self.mode = ParseMode::Text;
                         if let Ok(val) = serde_json::from_str::<Value>(&payload) {
@@ -1918,12 +3043,9 @@ impl StreamParser {
                         }
                         owned = remainder;
                         cursor = 0;
-                    } else if (body.starts_with('{') || body.starts_with('['))
-                        && find_balanced_json_end(body).is_some()
-                    {
-                        let end = find_balanced_json_end(body).unwrap();
-                        let payload = body[..end].to_owned();
-                        let remainder = body[end..].to_owned();
+                    } else if let Some(end_tag) = find_unquoted_tag(body, "<|end_message|>") {
+                        let payload = body[..end_tag].trim().to_owned();
+                        let remainder = body[end_tag + "<|end_message|>".len()..].to_owned();
                         self.tool_buf.clear();
                         self.mode = ParseMode::Text;
                         if let Ok(val) = serde_json::from_str::<Value>(&payload) {
@@ -2012,14 +3134,17 @@ impl StreamParser {
                         if let Some(end) = find_balanced_json_end(after_args) {
                             let args_json = after_args[..end].to_owned();
                             let remainder = after_args[end..].to_owned();
+                            let raw_prefix = body[..args_pos + "[ARGS]".len()].to_owned();
                             self.tool_buf.clear();
                             self.mode = ParseMode::Text;
-                            if !name.is_empty() {
+                            if !name.is_empty() && serde_json::from_str::<Value>(&args_json).is_ok() {
                                 out.push(OutputChunk::ToolCall(ToolCall {
                                     id: self.next_call_id(),
                                     name,
                                     arguments_json: args_json,
                                 }));
+                            } else {
+                                out.push(OutputChunk::Text(format!("[TOOL_CALLS]{raw_prefix}{args_json}")));
                             }
                             if !remainder.is_empty() {
                                 owned = remainder;
@@ -2036,9 +3161,514 @@ impl StreamParser {
                     }
                     break;
                 }
+                ParseMode::MuseHeader => {
+                    // Muse Glimmer channel header: optional `<|eom|><|start|>assistant` +
+                    // ` to=<recipient><|message|>`.
+                    self.tool_buf.push_str(s);
+                    if let Some(pos) = self.tool_buf.find("<|message|>") {
+                        let hdr = self.tool_buf[..pos].to_owned();
+                        let remainder = self.tool_buf[pos + "<|message|>".len()..].to_owned();
+                        self.tool_buf.clear();
+                        let recipient = extract_muse_recipient(&hdr);
+                        match recipient {
+                            Some("self") => {
+                                self.think_close = "<|eom|>";
+                                self.mode = ParseMode::Thinking;
+                            }
+                            Some("user") | Some("commentary") | None => {
+                                self.mode = ParseMode::Text;
+                            }
+                            Some(_) => {
+                                self.mode = ParseMode::MuseToolCall;
+                            }
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof || self.tool_buf.len() > 160 {
+                        let raw = std::mem::take(&mut self.tool_buf);
+                        let cleaned = raw
+                            .replace("<|eom|>", "")
+                            .replace("<|eot|>", "")
+                            .replace("<|start|>", "")
+                            .replace("<|end_of_text|>", "");
+                        self.mode = ParseMode::Text;
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() && !(eof && is_incomplete_muse_header(trimmed)) {
+                            out.push(OutputChunk::Text(cleaned));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                ParseMode::MuseToolCall => {
+                    self.tool_buf.push_str(s);
+                    let close_end = self
+                        .tool_buf
+                        .find("</atem:function_calls>")
+                        .map(|p| (p + "</atem:function_calls>".len(), true))
+                        .or_else(|| self.tool_buf.find("<|eom|>").map(|p| (p, false)));
+                    if let Some((end_pos, is_atem_close)) = close_end {
+                        let body = self.tool_buf[..end_pos].to_owned();
+                        let skip = if is_atem_close { end_pos } else { end_pos + "<|eom|>".len() };
+                        let remainder = self.tool_buf[skip..].to_owned();
+                        self.tool_buf.clear();
+                        self.mode = ParseMode::MuseHeader;
+                        let str_params = &self.tool_string_params;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_atem_tool_calls(&body, Some(str_params), || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else if !body.trim().is_empty() {
+                            out.push(OutputChunk::Text(body));
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof && !self.tool_buf.is_empty() {
+                        let body = std::mem::take(&mut self.tool_buf);
+                        self.mode = ParseMode::Text;
+                        let str_params = &self.tool_string_params;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_atem_tool_calls(&body, Some(str_params), || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else if !body.trim().is_empty() {
+                            out.push(OutputChunk::Text(body));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                ParseMode::DsmlToolCall => {
+                    self.tool_buf.push_str(s);
+                    let close_tag = "</｜DSML｜ calls>";
+                    if let Some(end_pos) = self.tool_buf.find(close_tag) {
+                        let body = self.tool_buf[..end_pos].to_owned();
+                        let remainder = self.tool_buf[end_pos + close_tag.len()..].to_owned();
+                        self.tool_buf.clear();
+                        self.mode = ParseMode::Text;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_dsml_tool_calls(&body, || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else if !body.trim().is_empty() {
+                            out.push(OutputChunk::Text(format!("<｜DSML｜ calls>{body}{close_tag}")));
+                        }
+                        owned = remainder;
+                        cursor = 0;
+                    } else if eof && !self.tool_buf.is_empty() {
+                        let body = std::mem::take(&mut self.tool_buf);
+                        self.mode = ParseMode::Text;
+                        let mut seq = self.call_seq;
+                        let tag = &self.req_tag;
+                        let calls = parse_dsml_tool_calls(&body, || {
+                            seq += 1;
+                            format!("toolu_{tag}_{seq}")
+                        });
+                        self.call_seq = seq;
+                        if !calls.is_empty() {
+                            for tc in calls {
+                                out.push(OutputChunk::ToolCall(tc));
+                            }
+                        } else {
+                            out.push(OutputChunk::Text(format!("<｜DSML｜ calls>{body}")));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
     }
+}
+
+fn render_deepseek_v41_tools(tools: &[ToolSpec]) -> String {
+    let mut schemas = Vec::with_capacity(tools.len());
+    for t in tools {
+        let obj = json!({
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters,
+        });
+        schemas.push(obj.to_string());
+    }
+    format!(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. \
+         You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n\
+         <｜DSML｜ calls>\n\
+         <｜DSML｜ invoke name=\"$TOOL_NAME\">\n\
+         <｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n\
+         ...\n\
+         </｜DSML｜ invoke>\n\
+         <｜DSML｜ invoke name=\"$TOOL_NAME2\">\n\
+         ...\n\
+         </｜DSML｜ invoke>\n\
+         </｜DSML｜ calls>\n\n\
+         String parameters should be specified as is and set `string=\"true\"`. \
+         For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n\
+         If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n\
+         Otherwise, output directly after </think> with tool calls or final response.\n\n\
+         ### Available Tool Schemas\n\n{}\n\n\
+         You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
+        schemas.join("\n")
+    )
+}
+
+fn render_deepseek_v41_tool_calls(calls: &[ToolCall]) -> String {
+    let mut invokes = Vec::with_capacity(calls.len());
+    for tc in calls {
+        let mut params = Vec::new();
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tc.arguments_json) {
+            for (k, v) in map {
+                let (is_str, val_str) = match v {
+                    Value::String(s) => ("true", s),
+                    other => ("false", other.to_string()),
+                };
+                params.push(format!(
+                    "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{val_str}</｜DSML｜ parameter>"
+                ));
+            }
+        }
+        invokes.push(format!(
+            "<｜DSML｜ invoke name=\"{}\">\n{}\n</｜DSML｜ invoke>",
+            tc.name,
+            params.join("\n")
+        ));
+    }
+    format!("\n\n<｜DSML｜ calls>\n{}\n</｜DSML｜ calls>", invokes.join("\n"))
+}
+
+fn parse_dsml_tool_calls(body: &str, mut next_id: impl FnMut() -> String) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    let inv_open = "<｜DSML｜ invoke ";
+    let inv_close = "</｜DSML｜ invoke>";
+    let param_open = "<｜DSML｜ parameter ";
+    let param_close = "</｜DSML｜ parameter>";
+    let mut rest = body;
+    while let Some(s) = rest.find(inv_open) {
+        rest = &rest[s + inv_open.len()..];
+        let Some(gt) = rest.find('>') else { break };
+        let attrs = &rest[..gt];
+        rest = &rest[gt + 1..];
+        let Some(end) = rest.find(inv_close) else { break };
+        let inner = &rest[..end];
+        rest = &rest[end + inv_close.len()..];
+
+        let name = extract_xml_attr(attrs, "name").unwrap_or_default().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let mut args = Map::new();
+        let mut pre = inner;
+        while let Some(ps) = pre.find(param_open) {
+            pre = &pre[ps + param_open.len()..];
+            let Some(pgt) = pre.find('>') else { break };
+            let pattrs = &pre[..pgt];
+            pre = &pre[pgt + 1..];
+            let Some(pend) = pre.find(param_close) else { break };
+            let raw_val = &pre[..pend];
+            pre = &pre[pend + param_close.len()..];
+            let key = extract_xml_attr(pattrs, "name").unwrap_or_default().to_owned();
+            if key.is_empty() {
+                continue;
+            }
+            let is_str = extract_xml_attr(pattrs, "string")
+                .is_none_or(|v| v.eq_ignore_ascii_case("true"));
+            let val = if is_str {
+                Value::String(raw_val.to_owned())
+            } else {
+                serde_json::from_str::<Value>(raw_val.trim())
+                    .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+            };
+            args.insert(key, val);
+        }
+        out.push(ToolCall {
+            id: next_id(),
+            name,
+            arguments_json: Value::Object(args).to_string(),
+        });
+    }
+    out
+}
+
+fn muse_esc(value: &str) -> String {
+    value
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn muse_esc_header(value: &str) -> String {
+    muse_esc(value).replace(['\r', '\n'], " ")
+}
+
+fn muse_esc_attr(value: &str) -> String {
+    muse_esc_header(value)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn muse_unesc_attr(value: &str) -> String {
+    value
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+fn render_muse_atem(tc: &ToolCall) -> String {
+    let mut s = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        muse_esc_attr(&tc.name)
+    );
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tc.arguments_json) {
+        for (k, v) in map {
+            s.push_str(&format!("<atem:parameter name=\"{}\">", muse_esc_attr(&k)));
+            match v {
+                Value::Bool(b) => s.push_str(if b { "true" } else { "false" }),
+                Value::Null => s.push_str("null"),
+                Value::String(txt) => s.push_str(&muse_esc(&txt)),
+                Value::Number(n) => s.push_str(&muse_esc(&n.to_string())),
+                Value::Array(_) | Value::Object(_) => {
+                    s.push_str(&muse_esc(&serde_json::to_string(&v).unwrap_or_default()));
+                }
+            }
+            s.push_str("</atem:parameter>\n");
+        }
+    }
+    s.push_str("</atem:invoke>\n</atem:function_calls>");
+    s
+}
+
+fn render_muse_fn_line(tool: &ToolSpec) -> String {
+    let name_json = serde_json::to_string(&tool.name).unwrap_or_else(|_| "\"\"".to_owned());
+    let desc_json = serde_json::to_string(&tool.description).unwrap_or_else(|_| "\"\"".to_owned());
+    let p_str = match &tool.parameters {
+        Value::Object(map) if map.is_empty() => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_owned()
+        }
+        Value::Object(map) if !map.contains_key("additionalProperties") => {
+            let raw = serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_owned());
+            if let Some(prefix) = raw.strip_suffix('}') {
+                format!("{prefix}, \"additionalProperties\": false}}")
+            } else {
+                raw
+            }
+        }
+        Value::Null => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_owned()
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+    };
+    format!(
+        "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+        muse_esc(&name_json),
+        muse_esc(&desc_json),
+        muse_esc(&p_str)
+    )
+}
+
+fn render_muse_tool_defs(tools: &[ToolSpec]) -> String {
+    let mut out = String::from(
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+         You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+         <atem:function_calls>\n\
+         <atem:invoke name=\"$FUNCTION_NAME\">\n\
+         <atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n\
+         ...\n\
+         </atem:invoke>\n\
+         </atem:function_calls>\n\n\
+         String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
+         Here are the functions available in JSONSchema format:\n\
+         // Tool metadata\n\
+         {\"name\": \"\", \"description\": \"\"}\n\
+         // Function schemas",
+    );
+    for t in tools {
+        out.push_str(&render_muse_fn_line(t));
+    }
+    out.push_str(
+        "\n\n\
+         Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n\
+         (If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n\
+         to=example_tool_name_1.example_function_name_1\n\n\
+         <atem:function_calls>\n\
+         <atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n\
+         <atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n\
+         </atem:invoke>\n\
+         </atem:function_calls>\n\n\
+         to=example_tool_name_2.example_function_name_2\n\n\
+         <atem:function_calls>\n\
+         <atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n\
+         <atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n\
+         that can span\n\
+         \"multiple\" lines\n\
+         </atem:parameter>\n\
+         <atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n\
+         </atem:invoke>\n\
+         </atem:function_calls>\n\n\
+         Tool Use Constraints:\n\
+         You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+    );
+    out
+}
+
+fn render_muse_valid_recipients(tools: &[ToolSpec]) -> String {
+    let mut recipients: Vec<String> = vec!["\"self\"".to_owned(), "\"commentary\"".to_owned()];
+    let mut out = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    if let Some(first) = tools.first() {
+        let label = format!("[func_name] (e.g., {})", first.name);
+        recipients.push(format!("\"{}\"", muse_esc_header(&label)));
+        out.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recipients.push("\"user\"".to_owned());
+    out.push_str(
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+         # Valid recipients: ",
+    );
+    out.push_str(&recipients.join(", "));
+    out.push('.');
+    out
+}
+
+fn is_incomplete_muse_header(trimmed: &str) -> bool {
+    // Strip partial `<|...` tag tail left when `max_tokens` interrupts a header mid-token.
+    let head = trimmed.split("<|").next().unwrap_or(trimmed).trim();
+    if head.is_empty() {
+        return true;
+    }
+    // Partial or full role prefix (`assistant`, `tool`) before `to=...` / `<|message|>`.
+    if "assistant".starts_with(head) || "tool".starts_with(head) {
+        return true;
+    }
+    let after_role = head
+        .strip_prefix("assistant")
+        .or_else(|| head.strip_prefix("tool"))
+        .map(str::trim_start)
+        .unwrap_or(head);
+    if after_role.is_empty() || "to=".starts_with(after_role) {
+        return true;
+    }
+    if let Some(recip) = after_role.strip_prefix("to=") {
+        return !recip.contains('\n') && !recip.contains(char::is_whitespace);
+    }
+    false
+}
+
+fn extract_muse_recipient(header: &str) -> Option<&str> {
+    let pos = header.rfind("to=")?;
+    let rest = header[pos + 3..].trim();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '<')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn parse_atem_tool_calls<F: FnMut() -> String>(
+    body: &str,
+    tool_string_params: Option<&HashMap<String, HashSet<String>>>,
+    mut next_id: F,
+) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = body;
+    while let Some(inv_start) = rest.find("<atem:invoke") {
+        let after_tag = &rest[inv_start + "<atem:invoke".len()..];
+        let Some(gt) = after_tag.find('>') else { break };
+        let attrs = &after_tag[..gt];
+        let after_open = &after_tag[gt + 1..];
+        let inv_end = after_open.find("</atem:invoke>").unwrap_or(after_open.len());
+        let inner = &after_open[..inv_end];
+        rest = if inv_end + "</atem:invoke>".len() <= after_open.len() {
+            &after_open[inv_end + "</atem:invoke>".len()..]
+        } else {
+            ""
+        };
+        let Some(name_raw) = extract_xml_attr(attrs, "name") else { continue };
+        let name = muse_unesc_attr(name_raw).trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let str_set = tool_string_params.and_then(|m| m.get(&name));
+        let mut args = serde_json::Map::new();
+        let mut p_rest = inner;
+        while let Some(ps) = p_rest.find("<atem:parameter") {
+            let p_after = &p_rest[ps + "<atem:parameter".len()..];
+            let Some(pgt) = p_after.find('>') else { break };
+            let p_attrs = &p_after[..pgt];
+            let p_body_start = &p_after[pgt + 1..];
+            let Some(pe) = p_body_start.find("</atem:parameter>") else { break };
+            let raw_val = &p_body_start[..pe];
+            p_rest = &p_body_start[pe + "</atem:parameter>".len()..];
+            let Some(pname_raw) = extract_xml_attr(p_attrs, "name") else { continue };
+            let pname = muse_unesc_attr(pname_raw);
+            let is_str_schema = str_set.is_some_and(|s| s.contains(&pname));
+            let val = if is_str_schema {
+                Value::String(raw_val.to_owned())
+            } else {
+                let trimmed = raw_val.trim();
+                if trimmed.is_empty() {
+                    Value::String(raw_val.to_owned())
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(v @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_))) => v,
+                        _ => Value::String(raw_val.to_owned()),
+                    }
+                }
+            };
+            args.insert(pname, val);
+        }
+        calls.push(ToolCall {
+            id: next_id(),
+            name,
+            arguments_json: serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".to_owned()),
+        });
+    }
+    calls
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let pat = format!("{key}={quote}");
+        if let Some(pos) = attrs.find(&pat) {
+            let start = pos + pat.len();
+            if let Some(end) = attrs[start..].find(quote) {
+                return Some(&attrs[start..start + end]);
+            }
+        }
+    }
+    None
 }
 
 /// Largest suffix of `haystack` (in bytes, on a UTF-8 char boundary) that is a strict prefix of `needle`.
@@ -2078,6 +3708,10 @@ enum EngineMsg {
         images: Vec<Vec<u8>>,
         ack: mpsc::SyncSender<Result<Vec<EncodedImage>, String>>,
     },
+    /// Drop warm RAM prefix decoders and every persisted SSD prefix state.
+    ClearCache {
+        ack: mpsc::SyncSender<(usize, usize, u64)>,
+    },
     Cancel {
         id: String,
     },
@@ -2092,6 +3726,7 @@ struct InFlightTrack {
     stream: bool,
     prompt_tokens: usize,
     cached_tokens: usize,
+    disk_tokens: usize,
     output_tokens: usize,
     started: Instant,
     first_token_at: Option<Instant>,
@@ -2117,12 +3752,14 @@ struct LiveStats {
 pub struct ServerTelemetry {
     stats: Arc<Mutex<LiveStats>>,
     total_tokens_generated: Arc<AtomicU64>,
+    kv_store: Option<Arc<crate::kv_store::KvStore>>,
 }
 
 impl ServerTelemetry {
     pub fn dashboard_sample(&self) -> DashboardSample {
         let now = Instant::now();
         let st = self.stats.lock().map(|g| g.clone()).unwrap_or_default();
+        let disk = self.kv_store.as_ref().map(|k| k.stats()).or(st.prefix.disk);
         let in_flight = st
             .in_flight
             .iter()
@@ -2138,6 +3775,7 @@ impl ServerTelemetry {
                     stream: r.stream,
                     prompt_tokens: r.prompt_tokens,
                     cached_tokens: r.cached_tokens,
+                    disk_tokens: r.disk_tokens,
                     output_tokens: r.output_tokens,
                     elapsed_ms,
                     ttft_ms,
@@ -2154,6 +3792,13 @@ impl ServerTelemetry {
             prefix_hits: st.prefix.hits,
             prefix_misses: st.prefix.misses,
             prefix_cached_tokens: st.prefix.cached_tokens_read,
+            disk_enabled: disk.is_some(),
+            disk_entries: disk.map_or(0, |d| d.entries),
+            disk_bytes: disk.map_or(0, |d| d.bytes),
+            disk_cap_bytes: disk.map_or(0, |d| d.cap_bytes),
+            disk_hits: disk.map_or(0, |d| d.hits),
+            disk_misses: disk.map_or(0, |d| d.misses),
+            disk_tokens_restored: disk.map_or(0, |d| d.tokens_restored),
             draft_verified: st.draft.verified,
             draft_accepted: st.draft.accepted,
             draft_replayed: st.draft.replayed,
@@ -2201,6 +3846,9 @@ impl EngineQueue {
                 EngineMsg::EncodeImages { ack, .. } => {
                     let _ = ack.send(Err("inference engine stopped".to_owned()));
                 }
+                EngineMsg::ClearCache { ack } => {
+                    let _ = ack.send((0, 0, 0));
+                }
                 EngineMsg::Cancel { .. } | EngineMsg::Shutdown => {}
             }
         }
@@ -2216,6 +3864,9 @@ impl EngineQueue {
                 }
                 EngineMsg::EncodeImages { ack, .. } => {
                     let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
+                EngineMsg::ClearCache { ack } => {
+                    let _ = ack.send((0, 0, 0));
                 }
                 EngineMsg::Cancel { .. } | EngineMsg::Shutdown => {}
             }
@@ -2260,6 +3911,12 @@ struct SharedState {
     max_model_len: usize,
     vision_config: Option<VisionConfig>,
     lora_meta: Option<(usize, usize, usize)>,
+    /// Resolved SSD prefix-cache root when the disk tier is enabled.
+    disk_dir: Option<PathBuf>,
+    /// Live handle to the persistent SSD store (for non-stale `/health` & HUD telemetry).
+    kv_store: Option<Arc<crate::kv_store::KvStore>>,
+    /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
+    bound_loopback: bool,
 }
 
 impl SharedState {
@@ -2324,7 +3981,15 @@ impl SharedState {
         self.queue.push(EngineMsg::Cancel { id });
     }
 
-    fn finish_request(&self, id: &str, r: RequestLog<'_>) {
+    fn clear_cache(&self) -> Result<(usize, usize, u64), String> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.queue.push(EngineMsg::ClearCache { ack: ack_tx });
+        ack_rx
+            .recv()
+            .map_err(|_| "inference engine stopped".to_owned())
+    }
+
+    fn finish_request(&self, id: &str, disk_tokens: usize, r: RequestLog<'_>) {
         let tok_s = ui::compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
         if let Ok(mut st) = self.stats.lock() {
             st.in_flight.retain(|f| f.id != id);
@@ -2339,6 +4004,7 @@ impl SharedState {
                 stream: r.stream,
                 prompt_tokens: r.prompt_tokens,
                 cached_tokens: r.cached_tokens,
+                disk_tokens,
                 miss_lcp: r.miss_lcp,
                 miss_cached_len: r.miss_cached_len,
                 output_tokens: r.output_tokens,
@@ -2350,7 +4016,7 @@ impl SharedState {
             });
         }
         if self.config.log_requests {
-            log_server_request(&r);
+            log_server_request_with_disk(&r, disk_tokens);
         }
     }
 }
@@ -2388,8 +4054,18 @@ impl Server {
             .set_nonblocking(true)
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
-        let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>, Option<(usize, usize, usize)>), String>>(1);
+        type InitBundle = (
+            ChatTokenizer,
+            bool,
+            Option<String>,
+            usize,
+            Option<VisionConfig>,
+            Option<(usize, usize, usize)>,
+            usize,
+            Option<PathBuf>,
+            Option<Arc<crate::kv_store::KvStore>>,
+        );
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<InitBundle, String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
@@ -2405,13 +4081,15 @@ impl Server {
                 // SAFETY: caller upholds checkpoint immutability contract.
                 let init = (|| -> Result<(Checkpoint, Option<DFlash2>, ChatTokenizer), String> {
                     let mut model = unsafe { Checkpoint::open(&cfg_for_thread.model_dir) }?;
+                    model.set_target_quant(cfg_for_thread.target_quant);
+                    model.set_act_quant(cfg_for_thread.act_quant);
                     let model_type = model
                         .text()
                         .get("model_type")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
-                    let (rec_shared, _) = recommended_cache_budgets(&model);
+                    let (rec_shared, rec_expert) = recommended_cache_budgets(&model);
                     let shared_budget = if !cfg_for_thread.shared_cache_explicit
                         && cfg_for_thread.shared_cache_bytes == (2048 << 20)
                     {
@@ -2419,11 +4097,15 @@ impl Server {
                     } else {
                         cfg_for_thread.shared_cache_bytes
                     };
-                    model.set_target_quant(cfg_for_thread.target_quant);
-                    model.set_act_quant(cfg_for_thread.act_quant);
+                    let expert_budget = if cfg_for_thread.expert_cache_bytes == default_expert_cache_bytes() {
+                        rec_expert
+                    } else {
+                        cfg_for_thread.expert_cache_bytes
+                    };
                     model.set_shared_cache_bytes(shared_budget);
-                    model.set_expert_cache_bytes(cfg_for_thread.expert_cache_bytes)?;
-                    if model_type == "mistral_large5" {
+                    model.set_expert_cache_bytes(expert_budget)?;
+                    cfg_for_thread.expert_cache_bytes = expert_budget;
+                    if model_type == "mistral_large5" || model_type.starts_with("deepseek_") {
                         model.preflight_expert_slab()?;
                     }
                     model.set_kv_cache(cfg_for_thread.kv_cache);
@@ -2480,7 +4162,10 @@ impl Server {
                     Some(n) => Some(n),
                     None => {
                         let mtype = model.text().get("model_type").and_then(Value::as_str).unwrap_or("");
-                        if mtype == "qwen4_moe_text" || mtype == "mistral_large5" {
+                        if mtype == "qwen4_moe_text"
+                            || mtype == "mistral_large5"
+                            || mtype.starts_with("deepseek_")
+                        {
                             let model_max = model
                                 .text()
                                 .get("max_position_embeddings")
@@ -2552,7 +4237,36 @@ impl Server {
                 let mut vision_encoder = VisionConfig::from_checkpoint(&model).map(VisionEncoder::new);
                 let vision_cfg_public = vision_encoder.as_ref().map(|v| v.config().clone());
                 let mut sched = match sched_res {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        s.add_stop_ids(&chat_tok.extra_eos_ids());
+                        let mut resolved_disk_dir: Option<PathBuf> = None;
+                        let mut opened_kv_store: Option<Arc<crate::kv_store::KvStore>> = None;
+                        if cfg_for_thread.prefix_cache_disk_bytes > 0 {
+                            let explicit_dir = cfg_for_thread.prefix_cache_dir.is_some();
+                            let dir = cfg_for_thread
+                                .prefix_cache_dir
+                                .clone()
+                                .unwrap_or_else(crate::kv_store::default_cache_dir);
+                            let mut kv_cfg = crate::kv_store::KvStoreConfig::new(
+                                dir.clone(),
+                                cfg_for_thread.prefix_cache_disk_bytes,
+                            );
+                            kv_cfg.label = cfg_for_thread.model_name.clone();
+                            s.set_disk_min_tokens(cfg_for_thread.prefix_cache_min_tokens);
+                            match s.open_disk_cache(kv_cfg) {
+                                Ok(store) => {
+                                    resolved_disk_dir = Some(dir);
+                                    opened_kv_store = Some(store);
+                                }
+                                Err(err) if explicit_dir => {
+                                    let _ = init_tx.send(Err(format!("failed to open SSD prefix cache: {err}")));
+                                    return;
+                                }
+                                Err(err) => {
+                                    eprintln!("warning: disabling SSD prefix cache ({err})");
+                                }
+                            }
+                        }
                         let has_draft = draft.is_some() || builtin_mtp_depth > 0;
                         let spec_format = if draft.is_some() {
                             Some(cfg_for_thread.draft_format.name().to_owned())
@@ -2577,7 +4291,17 @@ impl Server {
                         let lora_meta = model
                             .lora()
                             .map(|l| (l.default_rank(), l.dense_count(), l.moe_count()));
-                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public, lora_meta)));
+                        let _ = init_tx.send(Ok((
+                            chat_tok,
+                            has_draft,
+                            spec_format,
+                            resolved_max_len,
+                            vision_cfg_public,
+                            lora_meta,
+                            cfg_for_thread.expert_cache_bytes,
+                            resolved_disk_dir,
+                            opened_kv_store,
+                        )));
                         s
                     }
                     Err(e) => {
@@ -2586,7 +4310,16 @@ impl Server {
                     }
                 };
 
+                struct PendingAck {
+                    ack: mpsc::SyncSender<Result<CacheLookup, String>>,
+                    method: &'static str,
+                    path: &'static str,
+                    stream: bool,
+                    prompt_tokens: usize,
+                    started: Instant,
+                }
                 let mut clients: HashMap<String, mpsc::Sender<TokenEvent>> = HashMap::new();
+                let mut pending_acks: HashMap<String, PendingAck> = HashMap::new();
                 let mut total_requests: u64 = 0;
                 let mut last_mem_sync = Instant::now();
                 let mut sync_stats = |sched: &Scheduler<'_>, model: &Checkpoint, active: usize, total: u64, force_mem: bool| {
@@ -2605,6 +4338,39 @@ impl Server {
                         }
                         st.active_requests = active;
                         st.total_requests = total;
+                    }
+                };
+                let flush_deferred_acks = |sched: &mut Scheduler<'_>,
+                                               clients: &mut HashMap<String, mpsc::Sender<TokenEvent>>,
+                                               pending_acks: &mut HashMap<String, PendingAck>,
+                                               total_requests: &mut u64| {
+                    for (id, res) in sched.take_deferred_results() {
+                        if let Some(pa) = pending_acks.remove(&id) {
+                            match res {
+                                Ok(lookup) => {
+                                    *total_requests += 1;
+                                    if let Ok(mut st) = stats_thread.lock() {
+                                        st.in_flight.push(InFlightTrack {
+                                            id,
+                                            method: pa.method,
+                                            path: pa.path,
+                                            stream: pa.stream,
+                                            prompt_tokens: pa.prompt_tokens,
+                                            cached_tokens: lookup.cached_tokens,
+                                            disk_tokens: lookup.disk_tokens,
+                                            output_tokens: 0,
+                                            started: pa.started,
+                                            first_token_at: None,
+                                        });
+                                    }
+                                    let _ = pa.ack.send(Ok(lookup));
+                                }
+                                Err(e) => {
+                                    clients.remove(&id);
+                                    let _ = pa.ack.send(Err(e));
+                                }
+                            }
+                        }
                     }
                 };
                 let mut prewarm_planes = model.prewarmable_expert_planes();
@@ -2637,22 +4403,38 @@ impl Server {
                                 let prompt_tokens = prompt.len();
                                 match sched.submit_multimodal(&id, prompt, max_tokens, &checkpoints, multimodal) {
                                     Ok(lookup) => {
-                                        total_requests += 1;
-                                        if let Ok(mut st) = stats_thread.lock() {
-                                            st.in_flight.push(InFlightTrack {
-                                                id: id.clone(),
-                                                method,
-                                                path,
-                                                stream,
-                                                prompt_tokens,
-                                                cached_tokens: lookup.cached_tokens,
-                                                output_tokens: 0,
-                                                started: Instant::now(),
-                                                first_token_at: None,
-                                            });
+                                        if sched.is_deferred(&id) {
+                                            clients.insert(id.clone(), tx);
+                                            pending_acks.insert(
+                                                id,
+                                                PendingAck {
+                                                    ack,
+                                                    method,
+                                                    path,
+                                                    stream,
+                                                    prompt_tokens,
+                                                    started: Instant::now(),
+                                                },
+                                            );
+                                        } else {
+                                            total_requests += 1;
+                                            if let Ok(mut st) = stats_thread.lock() {
+                                                st.in_flight.push(InFlightTrack {
+                                                    id: id.clone(),
+                                                    method,
+                                                    path,
+                                                    stream,
+                                                    prompt_tokens,
+                                                    cached_tokens: lookup.cached_tokens,
+                                                    disk_tokens: lookup.disk_tokens,
+                                                    output_tokens: 0,
+                                                    started: Instant::now(),
+                                                    first_token_at: None,
+                                                });
+                                            }
+                                            clients.insert(id, tx);
+                                            let _ = ack.send(Ok(lookup));
                                         }
-                                        clients.insert(id, tx);
-                                        let _ = ack.send(Ok(lookup));
                                         stats_dirty = true;
                                     }
                                     Err(e) => {
@@ -2672,12 +4454,28 @@ impl Server {
                             }
                             EngineMsg::Cancel { id } => {
                                 clients.remove(&id);
+                                if let Some(pa) = pending_acks.remove(&id) {
+                                    let _ = pa.ack.send(Err("cancelled".into()));
+                                }
                                 let _ = sched.cancel(&id);
+                                flush_deferred_acks(&mut sched, &mut clients, &mut pending_acks, &mut total_requests);
                                 stats_dirty = true;
+                            }
+                            EngineMsg::ClearCache { ack } => {
+                                let ram = sched.prefix_cache_stats().entries;
+                                sched.clear_prefix_cache();
+                                let (files, bytes) = sched.clear_disk_cache();
+                                sync_stats(&sched, &model, clients.len(), total_requests, true);
+                                let _ = ack.send((ram, files, bytes));
                             }
                         }
                     }
                     if stop {
+                        // Graceful drain: finish queued SSD snapshot writes before exit.
+                        sched.flush_disk_cache();
+                        for (_, pa) in pending_acks.drain() {
+                            let _ = pa.ack.send(Err("inference engine stopped".into()));
+                        }
                         break;
                     }
                     if stats_dirty {
@@ -2694,6 +4492,7 @@ impl Server {
                     }
                     match sched.tick() {
                         Ok(events) => {
+                            flush_deferred_acks(&mut sched, &mut clients, &mut pending_acks, &mut total_requests);
                             let mut disconnected = Vec::new();
                             let mut tok_bumps: Vec<(String, usize)> = Vec::new();
                             let mut finished_ids: Vec<String> = Vec::new();
@@ -2734,6 +4533,7 @@ impl Server {
                                 finished_ids.push(id.clone());
                                 let _ = sched.cancel(&id);
                             }
+                            flush_deferred_acks(&mut sched, &mut clients, &mut pending_acks, &mut total_requests);
                             if !tok_bumps.is_empty() || !finished_ids.is_empty() {
                                 if let Ok(mut st) = stats_thread.lock() {
                                     let now = Instant::now();
@@ -2753,6 +4553,9 @@ impl Server {
                             sync_stats(&sched, &model, clients.len(), total_requests, !finished_ids.is_empty());
                         }
                         Err(fatal) => {
+                            for (_, pa) in pending_acks.drain() {
+                                let _ = pa.ack.send(Err(fatal.clone()));
+                            }
                             for (_, tx) in clients.drain() {
                                 let _ = tx.send(TokenEvent {
                                     token: None,
@@ -2775,9 +4578,22 @@ impl Server {
             })
             .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
-        let (tokenizer, draft_active, spec_format, max_model_len, vision_config, lora_meta) = init_rx
+        let (
+            tokenizer,
+            draft_active,
+            spec_format,
+            max_model_len,
+            vision_config,
+            lora_meta,
+            resolved_expert_budget,
+            disk_dir,
+            kv_store,
+        ) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
+
+        let mut config = config;
+        config.expert_cache_bytes = resolved_expert_budget;
 
         let created_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2798,6 +4614,9 @@ impl Server {
             max_model_len,
             vision_config,
             lora_meta,
+            disk_dir,
+            kv_store,
+            bound_loopback: addr.ip().is_loopback(),
         });
 
         Ok(Self {
@@ -2837,16 +4656,28 @@ impl Server {
         self.shared.lora_meta
     }
 
+    pub fn expert_cache_bytes(&self) -> usize {
+        self.shared.config.expert_cache_bytes
+    }
+
+    pub fn disk_cache_dir(&self) -> Option<&Path> {
+        self.shared.disk_dir.as_deref()
+    }
+
     /// Cloneable live telemetry handle for polling charts/HUD while `run()` blocks.
     pub fn telemetry(&self) -> ServerTelemetry {
         ServerTelemetry {
             stats: Arc::clone(&self.shared.stats),
             total_tokens_generated: Arc::clone(&self.shared.total_tokens_generated),
+            kv_store: self.shared.kv_store.clone(),
         }
     }
 
     pub fn stats(&self) -> ServerStats {
-        let st = self.shared.stats.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut st = self.shared.stats.lock().map(|g| g.clone()).unwrap_or_default();
+        if let Some(kv) = &self.shared.kv_store {
+            st.prefix.disk = Some(kv.stats());
+        }
         ServerStats {
             prefix: st.prefix,
             draft: st.draft,
@@ -2867,6 +4698,8 @@ impl Server {
             TemplateKind::ChatMl => "chatml",
             TemplateKind::Mistral => "mistral",
             TemplateKind::Inkling2 => "inkling2",
+            TemplateKind::MuseGlimmer => "muse_glimmer",
+            TemplateKind::DeepSeekV41 => "deepseek_v41",
             TemplateKind::Raw => "raw",
         }
     }
@@ -2890,6 +4723,8 @@ impl Server {
                 | TemplateKind::Qwen35
                 | TemplateKind::Mistral
                 | TemplateKind::Inkling2
+                | TemplateKind::MuseGlimmer
+                | TemplateKind::DeepSeekV41
         )
     }
 
@@ -2917,6 +4752,8 @@ impl Server {
                     let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                     if prev >= max_conns {
                         active_conns.fetch_sub(1, Ordering::AcqRel);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         openai_error(
                             &mut stream,
                             503,
@@ -2989,14 +4826,47 @@ enum HttpReadErr {
     Io,
 }
 
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, HttpReadErr> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|_| HttpReadErr::Io)?;
+        if buf.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(line))
+            };
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if line.len() + take > max_bytes {
+                return Err(HttpReadErr::TooLarge("HTTP headers exceed 64 KiB".into()));
+            }
+            line.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(Some(line));
+        }
+        let avail = buf.len();
+        if line.len() + avail > max_bytes {
+            return Err(HttpReadErr::TooLarge("HTTP headers exceed 64 KiB".into()));
+        }
+        line.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|_| HttpReadErr::Io)?);
-    let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).map_err(|_| HttpReadErr::Io)?;
-    if n == 0 {
+    let Some(req_bytes) = read_bounded_line(&mut reader, MAX_HEADER_BYTES)? else {
         return Err(HttpReadErr::Closed);
-    }
-    let req_line = req_line.trim_end_matches(['\r', '\n']);
+    };
+    let mut header_bytes = req_bytes.len();
+    let req_line = std::str::from_utf8(&req_bytes)
+        .map_err(|_| HttpReadErr::BadRequest("invalid UTF-8 in HTTP request line".into()))?
+        .trim_end_matches(['\r', '\n']);
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
@@ -3007,21 +4877,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
         .ok_or_else(|| HttpReadErr::BadRequest("missing request path".into()))?;
     let path = raw_target.split('?').next().unwrap_or(raw_target).to_owned();
 
-    let mut header_bytes = req_line.len();
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut expect_continue = false;
 
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(|_| HttpReadErr::Io)?;
-        if read == 0 {
-            return Err(HttpReadErr::BadRequest("unexpected EOF in HTTP headers".into()));
-        }
-        header_bytes += read;
-        if header_bytes > MAX_HEADER_BYTES {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
             return Err(HttpReadErr::TooLarge("HTTP headers exceed 64 KiB".into()));
         }
+        let Some(raw_line) = read_bounded_line(&mut reader, remaining)? else {
+            return Err(HttpReadErr::BadRequest("unexpected EOF in HTTP headers".into()));
+        };
+        header_bytes += raw_line.len();
+        let line = String::from_utf8_lossy(&raw_line);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -3031,9 +4900,19 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
             let val = v.trim();
             match key.as_str() {
                 "content-length" => {
+                    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(HttpReadErr::BadRequest("invalid Content-Length".into()));
+                    }
                     let len = val
                         .parse::<usize>()
                         .map_err(|_| HttpReadErr::BadRequest("invalid Content-Length".into()))?;
+                    if let Some(prev) = content_length {
+                        if prev != len {
+                            return Err(HttpReadErr::BadRequest(
+                                "conflicting Content-Length headers".into(),
+                            ));
+                        }
+                    }
                     content_length = Some(len);
                 }
                 "transfer-encoding" => {
@@ -3051,6 +4930,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
         }
     }
 
+    if !chunked {
+        if let Some(len) = content_length {
+            if len > MAX_BODY_BYTES {
+                return Err(HttpReadErr::TooLarge("request body exceeds 32 MiB".into()));
+            }
+        }
+    }
+
     if expect_continue {
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
@@ -3059,23 +4946,39 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
     let mut body = Vec::new();
     if chunked {
         loop {
-            let mut size_line = String::new();
-            let r = reader.read_line(&mut size_line).map_err(|_| HttpReadErr::Io)?;
-            if r == 0 {
+            let Some(size_bytes) = read_bounded_line(&mut reader, 4096)? else {
                 return Err(HttpReadErr::BadRequest("unexpected EOF in chunked body".into()));
-            }
+            };
+            let size_line = std::str::from_utf8(&size_bytes)
+                .map_err(|_| HttpReadErr::BadRequest("invalid chunk length".into()))?;
             let size_hex = size_line
                 .trim_end_matches(['\r', '\n'])
                 .split(';')
                 .next()
                 .unwrap_or("")
                 .trim();
+            if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(HttpReadErr::BadRequest("invalid chunk length".into()));
+            }
             let chunk_len = usize::from_str_radix(size_hex, 16)
                 .map_err(|_| HttpReadErr::BadRequest("invalid chunk length".into()))?;
             if chunk_len == 0 {
-                // Consume trailing CRLF/trailers.
-                let mut trailer = String::new();
-                let _ = reader.read_line(&mut trailer);
+                // Consume all optional trailer headers until the terminating empty CRLF line.
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let rem = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                    if rem == 0 {
+                        return Err(HttpReadErr::TooLarge("HTTP chunked trailers exceed 64 KiB".into()));
+                    }
+                    let Some(tline) = read_bounded_line(&mut reader, rem)? else {
+                        break;
+                    };
+                    trailer_bytes += tline.len();
+                    let trimmed = String::from_utf8_lossy(&tline);
+                    if trimmed.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
                 break;
             }
             if body.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
@@ -3083,16 +4986,34 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
             }
             let start = body.len();
             body.resize(start + chunk_len, 0);
-            reader.read_exact(&mut body[start..]).map_err(|_| HttpReadErr::Io)?;
+            reader.read_exact(&mut body[start..]).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    HttpReadErr::BadRequest("unexpected EOF in chunked body".into())
+                } else {
+                    HttpReadErr::Io
+                }
+            })?;
             let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf).map_err(|_| HttpReadErr::Io)?;
+            reader.read_exact(&mut crlf).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    HttpReadErr::BadRequest("unexpected EOF after chunk data".into())
+                } else {
+                    HttpReadErr::Io
+                }
+            })?;
+            if crlf != *b"\r\n" {
+                return Err(HttpReadErr::BadRequest("invalid chunk terminator".into()));
+            }
         }
     } else if let Some(len) = content_length {
-        if len > MAX_BODY_BYTES {
-            return Err(HttpReadErr::TooLarge("request body exceeds 32 MiB".into()));
-        }
         body.resize(len, 0);
-        reader.read_exact(&mut body).map_err(|_| HttpReadErr::Io)?;
+        reader.read_exact(&mut body).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                HttpReadErr::BadRequest("unexpected EOF in request body".into())
+            } else {
+                HttpReadErr::Io
+            }
+        })?;
     }
 
     Ok(HttpRequest { method, path, body })
@@ -3194,7 +5115,12 @@ fn anthropic_error(stream: &mut TcpStream, status: u16, reason: &str, err_type: 
 fn model_card_json(state: &SharedState, id: &str) -> Value {
     let supports_thinking = matches!(
         state.tokenizer.kind,
-        TemplateKind::Qwen4 | TemplateKind::Qwen35 | TemplateKind::Mistral | TemplateKind::Inkling2
+        TemplateKind::Qwen4
+            | TemplateKind::Qwen35
+            | TemplateKind::Mistral
+            | TemplateKind::Inkling2
+            | TemplateKind::MuseGlimmer
+            | TemplateKind::DeepSeekV41
     );
     let mut card = build_model_card_with_vision(
         id,
@@ -3360,12 +5286,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") | ("GET", "/") => {
             let st = state.stats.lock().map(|g| g.clone()).unwrap_or_default();
+            let disk = state.kv_store.as_ref().map(|k| k.stats()).or(st.prefix.disk);
             let template = match state.tokenizer.kind {
                 TemplateKind::Qwen4 => "qwen4",
                 TemplateKind::Qwen35 => "qwen35",
                 TemplateKind::ChatMl => "chatml",
                 TemplateKind::Mistral => "mistral",
                 TemplateKind::Inkling2 => "inkling2",
+                TemplateKind::MuseGlimmer => "muse_glimmer",
+                TemplateKind::DeepSeekV41 => "deepseek_v41",
                 TemplateKind::Raw => "raw",
             };
             let mut health = json!({
@@ -3402,9 +5331,25 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     "prefix_cache": {
                         "capacity": st.prefix.capacity,
                         "entries": st.prefix.entries,
+                        "ram_entries": st.prefix.entries,
                         "hits": st.prefix.hits,
                         "misses": st.prefix.misses,
                         "cached_tokens_read": st.prefix.cached_tokens_read,
+                        "disk_enabled": disk.is_some(),
+                        "disk_dir": state.disk_dir.as_ref().map(|d| d.display().to_string()),
+                        "disk_entries": disk.map_or(0, |d| d.entries),
+                        "disk_bytes": disk.map_or(0, |d| d.bytes),
+                        "disk_cap_bytes": disk.map_or(0, |d| d.cap_bytes),
+                        "disk_hits": disk.map_or(0, |d| d.hits),
+                        "disk_misses": disk.map_or(0, |d| d.misses),
+                        "disk_tokens_restored": disk.map_or(0, |d| d.tokens_restored),
+                        "disk_bytes_read": disk.map_or(0, |d| d.bytes_read),
+                        "disk_bytes_written": disk.map_or(0, |d| d.bytes_written),
+                        "disk_writes": disk.map_or(0, |d| d.writes),
+                        "disk_write_skips": disk.map_or(0, |d| d.write_skips),
+                        "disk_evictions": disk.map_or(0, |d| d.evictions),
+                        "disk_corrupt": disk.map_or(0, |d| d.corrupt),
+                        "disk_pending_writes": disk.map_or(0, |d| d.pending_writes),
                     },
                     "expert_cache": {
                         "resident_bytes": st.expert_resident_bytes,
@@ -3480,6 +5425,43 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
         ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {
             handle_anthropic_count_tokens(&mut stream, &req.body, &state);
         }
+        ("POST", "/v1/cache/clear") => {
+            let peer_loopback = stream.peer_addr().is_ok_and(|a| match a.ip() {
+                std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            });
+            let is_loopback = state.bound_loopback && peer_loopback;
+            if !is_loopback {
+                openai_error(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "permission_error",
+                    "cache management is only permitted on loopback-bound servers from loopback clients",
+                );
+                return;
+            }
+            match state.clear_cache() {
+                Ok((ram, files, bytes)) => {
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "cleared": true,
+                            "ram_entries_cleared": ram,
+                            "disk_files_cleared": files,
+                            "disk_bytes_freed": bytes,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    openai_error(&mut stream, 500, "Internal Server Error", "server_error", &e);
+                }
+            }
+        }
         _ => {
             let meta = HarnessServerMeta {
                 model_name: state.config.model_name.clone(),
@@ -3489,6 +5471,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     TemplateKind::ChatMl => "chatml",
                     TemplateKind::Mistral => "mistral",
                     TemplateKind::Inkling2 => "inkling2",
+                    TemplateKind::MuseGlimmer => "muse_glimmer",
+                    TemplateKind::DeepSeekV41 => "deepseek_v41",
                     TemplateKind::Raw => "raw",
                 }
                 .to_owned(),
@@ -3868,11 +5852,23 @@ fn parse_openai_messages_with_images(
                 }
             }
         }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let tool_call_id = item
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         out.push(ChatMessage {
             role,
             content,
             reasoning,
             tool_calls,
+            name,
+            tool_call_id,
         });
     }
     Ok((out, raw_images))
@@ -3899,6 +5895,8 @@ fn parse_anthropic_messages_with_images(
                 content: text,
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             });
         }
     }
@@ -3921,6 +5919,8 @@ fn parse_anthropic_messages_with_images(
                     content: s.clone(),
                     reasoning: String::new(),
                     tool_calls: Vec::new(),
+                    name: None,
+                    tool_call_id: None,
                 });
             }
             Some(Value::Array(blocks)) => {
@@ -4050,24 +6050,30 @@ fn parse_anthropic_messages_with_images(
                         }
                     }
                 }
-                for (_, tr) in tool_results {
+                let had_tool_results = !tool_results.is_empty();
+                for (use_id, tr) in tool_results {
                     out.push(ChatMessage {
                         role: "tool".to_owned(),
                         content: tr,
                         reasoning: String::new(),
                         tool_calls: Vec::new(),
+                        name: None,
+                        tool_call_id: use_id,
                     });
                 }
                 if !text_buf.is_empty()
                     || !think_buf.is_empty()
                     || !tool_calls.is_empty()
                     || role == "assistant"
+                    || !had_tool_results
                 {
                     out.push(ChatMessage {
                         role: role.to_owned(),
                         content: text_buf,
                         reasoning: think_buf,
                         tool_calls,
+                        name: None,
+                        tool_call_id: None,
                     });
                 }
             }
@@ -4077,6 +6083,8 @@ fn parse_anthropic_messages_with_images(
                     content: String::new(),
                     reasoning: String::new(),
                     tool_calls: Vec::new(),
+                    name: None,
+                    tool_call_id: None,
                 });
             }
         }
@@ -4214,7 +6222,7 @@ fn parse_anthropic_tool_choice(val: Option<&Value>) -> ToolChoice {
     }
 }
 
-fn anthropic_render_options(tool_choice: Option<&Value>) -> RenderOptions {
+fn anthropic_render_options(tool_choice: Option<&Value>, body: &Value) -> RenderOptions {
     RenderOptions {
         tool_choice: parse_anthropic_tool_choice(tool_choice),
         response_format: ResponseFormat::Text,
@@ -4222,6 +6230,68 @@ fn anthropic_render_options(tool_choice: Option<&Value>) -> RenderOptions {
             .and_then(|tc| tc.get("disable_parallel_tool_use"))
             .and_then(Value::as_bool)
             .map(|disable| !disable),
+        preserve_thinking: parse_preserve_thinking(body),
+    }
+}
+
+fn parse_preserve_thinking(val: &Value) -> Option<bool> {
+    val.get("chat_template_kwargs")
+        .and_then(|k| k.get("preserve_thinking"))
+        .and_then(Value::as_bool)
+        .or_else(|| val.get("preserve_thinking").and_then(Value::as_bool))
+}
+
+fn parse_max_tokens(
+    val: &Value,
+    keys: &[&str],
+    default: usize,
+    cap: usize,
+) -> Result<usize, String> {
+    let limit = cap.max(1);
+    for &key in keys {
+        if let Some(v) = val.get(key) {
+            if v.is_null() {
+                continue;
+            }
+            let Some(n) = v.as_u64() else {
+                return Err(format!("'{key}' must be a positive integer"));
+            };
+            if n == 0 {
+                return Err(format!("'{key}' must be at least 1"));
+            }
+            return Ok(usize::try_from(n).unwrap_or(usize::MAX).min(limit));
+        }
+    }
+    Ok(default)
+}
+
+struct ActiveRequestGuard<'a> {
+    state: &'a SharedState,
+    id: Option<String>,
+}
+
+impl<'a> ActiveRequestGuard<'a> {
+    fn new(state: &'a SharedState, id: String) -> Self {
+        Self {
+            state,
+            id: Some(id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+
+    fn cancel_now(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.state.cancel(id);
+        }
+    }
+}
+
+impl Drop for ActiveRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel_now();
     }
 }
 
@@ -4310,27 +6380,32 @@ fn apply_harness_prepare(
     messages: &mut Vec<ChatMessage>,
     protocol: HarnessProtocol,
 ) {
+    let mut meta: Vec<(Option<String>, Option<String>)> = Vec::with_capacity(messages.len());
     let mut hmsgs: Vec<HarnessMessage> = messages
         .drain(..)
-        .map(|m| HarnessMessage {
-            role: m.role,
-            content: m.content,
-            reasoning: m.reasoning,
-            tool_calls: m
-                .tool_calls
-                .into_iter()
-                .map(|tc| HarnessToolCall {
-                    id: tc.id,
-                    name: tc.name,
-                    arguments_json: tc.arguments_json,
-                })
-                .collect(),
+        .map(|m| {
+            meta.push((m.name, m.tool_call_id));
+            HarnessMessage {
+                role: m.role,
+                content: m.content,
+                reasoning: m.reasoning,
+                tool_calls: m
+                    .tool_calls
+                    .into_iter()
+                    .map(|tc| HarnessToolCall {
+                        id: tc.id,
+                        name: tc.name,
+                        arguments_json: tc.arguments_json,
+                    })
+                    .collect(),
+            }
         })
         .collect();
     harness.prepare_messages(&mut hmsgs, protocol);
     *messages = hmsgs
         .into_iter()
-        .map(|m| ChatMessage {
+        .zip(meta)
+        .map(|(m, (name, tool_call_id))| ChatMessage {
             role: m.role,
             content: m.content,
             reasoning: m.reasoning,
@@ -4343,6 +6418,8 @@ fn apply_harness_prepare(
                     arguments_json: tc.arguments_json,
                 })
                 .collect(),
+            name,
+            tool_call_id,
         })
         .collect();
 }
@@ -4418,6 +6495,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         tool_choice: parse_openai_tool_choice(val.get("tool_choice")),
         response_format: parse_response_format(val.get("response_format")),
         parallel_tool_calls: val.get("parallel_tool_calls").and_then(Value::as_bool),
+        preserve_thinking: parse_preserve_thinking(&val),
     };
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
         .tokenizer
@@ -4441,12 +6519,18 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
-    let max_tokens = val
-        .get("max_completion_tokens")
-        .or_else(|| val.get("max_tokens"))
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, state.max_model_len.max(1)))
-        .unwrap_or(2048);
+    let max_tokens = match parse_max_tokens(
+        &val,
+        &["max_completion_tokens", "max_tokens"],
+        2048,
+        state.max_model_len,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let stop_seqs = parse_stop_strings(val.get("stop"));
     let do_stream = val.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = val
@@ -4479,6 +6563,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
             return;
         }
     };
+    let mut guard = ActiveRequestGuard::new(state, req_id.clone());
     let cached_tokens = cache_lookup.cached_tokens;
     let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
     parser.set_tools(&tools);
@@ -4486,7 +6571,6 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
 
     if do_stream {
         if write_sse_headers(stream).is_err() {
-            state.cancel(req_id);
             return;
         }
         // Emit opening assistant role delta per OpenAI SSE convention.
@@ -4498,7 +6582,6 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
         });
         if write_sse_data(stream, &first.to_string()).is_err() {
-            state.cancel(req_id);
             return;
         }
 
@@ -4508,14 +6591,13 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         let mut ttft_ms: Option<f64> = None;
         let mut saw_eos = false;
         let mut chunks = Vec::new();
-        let mut cancelled = false;
+        let mut stopped_by_seq = false;
 
         loop {
             let ev = match rx.recv_timeout(Duration::from_secs(15)) {
                 Ok(ev) => ev,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                        state.cancel(req_id);
                         return;
                     }
                     continue;
@@ -4524,15 +6606,16 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
                     let err_chunk = json!({"error": {"message": "inference engine closed stream unexpectedly", "type": "server_error"}});
                     let _ = write_sse_data(stream, &err_chunk.to_string());
                     let _ = write_sse_data(stream, "[DONE]");
-                    state.cancel(req_id);
                     return;
                 }
             };
+            if ev.finished {
+                guard.disarm();
+            }
             if let Some(err) = ev.error {
                 let err_chunk = json!({"error": {"message": err, "type": "server_error"}});
                 let _ = write_sse_data(stream, &err_chunk.to_string());
                 let _ = write_sse_data(stream, "[DONE]");
-                state.cancel(req_id);
                 return;
             }
             if let Some(tok) = ev.token {
@@ -4542,14 +6625,17 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
                 completion_tokens += 1;
                 if state.tokenizer.is_eos(tok) {
                     saw_eos = true;
+                    guard.cancel_now();
+                    break;
                 } else {
                     chunks.clear();
                     let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                         Ok(hit) => hit,
-                        Err(_) => {
-                            cancelled = true;
-                            state.cancel(req_id.clone());
-                            break;
+                        Err(e) => {
+                            let err_chunk = json!({"error": {"message": e, "type": "server_error"}});
+                            let _ = write_sse_data(stream, &err_chunk.to_string());
+                            let _ = write_sse_data(stream, "[DONE]");
+                            return;
                         }
                     };
                     if chunks.iter().any(|c| matches!(c, OutputChunk::Thinking(_))) {
@@ -4558,12 +6644,11 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
                     if !emit_openai_sse_chunks(
                         stream, &req_id, created, &model, &chunks, &mut tool_idx, state.harness.as_ref(),
                     ) {
-                        state.cancel(req_id);
                         return;
                     }
                     if stop_hit {
-                        cancelled = true;
-                        state.cancel(req_id.clone());
+                        stopped_by_seq = true;
+                        guard.cancel_now();
                         break;
                     }
                 }
@@ -4572,7 +6657,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
                 break;
             }
         }
-        if !cancelled {
+        if !stopped_by_seq {
             chunks.clear();
             let _ = parser.finish(&state.tokenizer, &mut chunks);
             if chunks.iter().any(|c| matches!(c, OutputChunk::Thinking(_))) {
@@ -4594,10 +6679,8 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
             "tool_calls"
         } else if saw_eos || parser.matched_stop.is_some() {
             "stop"
-        } else if completion_tokens >= max_tokens {
-            "length"
         } else {
-            "stop"
+            "length"
         };
         let end_chunk = json!({
             "id": req_id,
@@ -4621,6 +6704,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         let _ = write_sse_data(stream, "[DONE]");
         state.finish_request(
             &req_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/chat/completions",
@@ -4648,9 +6732,13 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     let mut think_out = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut chunks = Vec::new();
-    let mut cancelled = false;
+    let mut stopped_by_seq = false;
+    let mut completed = false;
 
     while let Ok(ev) = rx.recv() {
+        if ev.finished {
+            guard.disarm();
+        }
         if let Some(err) = ev.error {
             openai_error(stream, 500, "Internal Server Error", "server_error", &err);
             return;
@@ -4662,29 +6750,43 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
             completion_tokens += 1;
             if state.tokenizer.is_eos(tok) {
                 saw_eos = true;
+                completed = true;
+                guard.cancel_now();
+                break;
             } else {
                 chunks.clear();
                 let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                     Ok(hit) => hit,
                     Err(e) => {
-                        state.cancel(req_id);
                         openai_error(stream, 500, "Internal Server Error", "server_error", &e);
                         return;
                     }
                 };
                 collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
                 if stop_hit {
-                    cancelled = true;
-                    state.cancel(req_id.clone());
+                    stopped_by_seq = true;
+                    completed = true;
+                    guard.cancel_now();
                     break;
                 }
             }
         }
         if ev.finished {
+            completed = true;
             break;
         }
     }
-    if !cancelled {
+    if !completed {
+        openai_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "server_error",
+            "inference engine closed stream unexpectedly",
+        );
+        return;
+    }
+    if !stopped_by_seq {
         chunks.clear();
         let _ = parser.finish(&state.tokenizer, &mut chunks);
         collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
@@ -4700,10 +6802,8 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         "tool_calls"
     } else if saw_eos || parser.matched_stop.is_some() {
         "stop"
-    } else if completion_tokens >= max_tokens {
-        "length"
     } else {
-        "stop"
+        "length"
     };
 
     let mut msg = Map::new();
@@ -4754,6 +6854,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     );
     state.finish_request(
         &req_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/chat/completions",
@@ -4822,6 +6923,8 @@ fn parse_openai_responses_input(
                 content: inst.to_owned(),
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             });
         }
     }
@@ -4832,6 +6935,8 @@ fn parse_openai_responses_input(
                 content: s.clone(),
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
             });
         }
         Some(Value::Array(items)) => {
@@ -4842,6 +6947,8 @@ fn parse_openai_responses_input(
                         content: s.to_owned(),
                         reasoning: String::new(),
                         tool_calls: Vec::new(),
+                        name: None,
+                        tool_call_id: None,
                     });
                     continue;
                 }
@@ -4878,6 +6985,8 @@ fn parse_openai_responses_input(
                                     content: String::new(),
                                     reasoning: String::new(),
                                     tool_calls: vec![tc],
+                                    name: None,
+                                    tool_call_id: None,
                                 });
                             }
                         }
@@ -4889,11 +6998,18 @@ fn parse_openai_responses_input(
                             allow_local_files,
                             &mut raw_images,
                         )?;
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
                         out.push(ChatMessage {
                             role: "tool".to_owned(),
                             content,
                             reasoning: String::new(),
                             tool_calls: Vec::new(),
+                            name: None,
+                            tool_call_id: call_id,
                         });
                     }
                     "reasoning" => {
@@ -4919,6 +7035,8 @@ fn parse_openai_responses_input(
                                     content: String::new(),
                                     reasoning: summary,
                                     tool_calls: Vec::new(),
+                                    name: None,
+                                    tool_call_id: None,
                                 });
                             }
                         }
@@ -4935,11 +7053,31 @@ fn parse_openai_responses_input(
                             allow_local_files,
                             &mut raw_images,
                         )?;
+                        let reasoning = extract_thinking_parts(item.get("content"));
+                        // Merge an assistant message item right after a preceding `reasoning`
+                        // item from the same turn instead of emitting two assistant turns.
+                        if role == "assistant" {
+                            if let Some(last) = out
+                                .last_mut()
+                                .filter(|m| m.role == "assistant" && m.content.is_empty() && m.tool_calls.is_empty())
+                            {
+                                last.content = content;
+                                if !reasoning.is_empty() {
+                                    if !last.reasoning.is_empty() {
+                                        last.reasoning.push('\n');
+                                    }
+                                    last.reasoning.push_str(&reasoning);
+                                }
+                                continue;
+                            }
+                        }
                         out.push(ChatMessage {
                             role,
                             content,
-                            reasoning: String::new(),
+                            reasoning,
                             tool_calls: Vec::new(),
+                            name: None,
+                            tool_call_id: None,
                         });
                     }
                 }
@@ -5003,6 +7141,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         tool_choice: parse_openai_tool_choice(val.get("tool_choice")),
         response_format: parse_response_format(val.get("text").and_then(|t| t.get("format"))),
         parallel_tool_calls: val.get("parallel_tool_calls").and_then(Value::as_bool),
+        preserve_thinking: parse_preserve_thinking(&val),
     };
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
         .tokenizer
@@ -5026,12 +7165,18 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
-    let max_tokens = val
-        .get("max_output_tokens")
-        .or_else(|| val.get("max_tokens"))
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, state.max_model_len.max(1)))
-        .unwrap_or(4096);
+    let max_tokens = match parse_max_tokens(
+        &val,
+        &["max_output_tokens", "max_tokens"],
+        4096,
+        state.max_model_len,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let stop_seqs = parse_stop_strings(val.get("stop"));
     let do_stream = val.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
@@ -5059,6 +7204,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
             return;
         }
     };
+    let mut guard = ActiveRequestGuard::new(state, resp_id.clone());
     let cached_tokens = cache_lookup.cached_tokens;
     let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
     parser.set_tools(&tools);
@@ -5066,7 +7212,6 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
 
     if do_stream {
         if write_sse_headers(stream).is_err() {
-            state.cancel(resp_id);
             return;
         }
         let mut sse_seq = 0u64;
@@ -5101,14 +7246,13 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         if !send_ev(stream, "response.created", json!({"response": base_resp("in_progress", json!([]), None)}))
             || !send_ev(stream, "response.in_progress", json!({"response": base_resp("in_progress", json!([]), None)}))
         {
-            state.cancel(resp_id);
             return;
         }
 
         let mut output_tokens = 0usize;
         let mut ttft_ms: Option<f64> = None;
         let mut saw_eos = false;
-        let mut cancelled = false;
+        let mut stopped_by_seq = false;
         let mut chunks = Vec::new();
         let mut output_items: Vec<Value> = Vec::new();
         let mut next_output_idx = 0usize;
@@ -5300,20 +7444,20 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
                 Ok(ev) => ev,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                        state.cancel(resp_id);
                         return;
                     }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = send_ev(stream, "error", json!({"message": "inference engine closed stream unexpectedly"}));
-                    state.cancel(resp_id);
                     return;
                 }
             };
+            if ev.finished {
+                guard.disarm();
+            }
             if let Some(err) = ev.error {
                 let _ = send_ev(stream, "error", json!({"message": err}));
-                state.cancel(resp_id);
                 return;
             }
             if let Some(tok) = ev.token {
@@ -5323,23 +7467,23 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
                 output_tokens += 1;
                 if state.tokenizer.is_eos(tok) {
                     saw_eos = true;
+                    guard.cancel_now();
+                    break;
                 } else {
                     chunks.clear();
                     let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                         Ok(hit) => hit,
-                        Err(_) => {
-                            cancelled = true;
-                            state.cancel(resp_id.clone());
-                            break;
+                        Err(e) => {
+                            let _ = send_ev(stream, "error", json!({"message": e}));
+                            return;
                         }
                     };
                     if !emit_resp_chunks(stream, &chunks) {
-                        state.cancel(resp_id);
                         return;
                     }
                     if stop_hit {
-                        cancelled = true;
-                        state.cancel(resp_id.clone());
+                        stopped_by_seq = true;
+                        guard.cancel_now();
                         break;
                     }
                 }
@@ -5348,7 +7492,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
                 break;
             }
         }
-        if !cancelled {
+        if !stopped_by_seq {
             chunks.clear();
             let _ = parser.finish(&state.tokenizer, &mut chunks);
             if !emit_resp_chunks(stream, &chunks) {
@@ -5360,20 +7504,26 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         {
             return;
         }
-        let status = if !saw_tools && !saw_eos && parser.matched_stop.is_none() && output_tokens >= max_tokens {
+        let status = if !saw_tools && !saw_eos && parser.matched_stop.is_none() {
             "incomplete"
         } else {
             "completed"
+        };
+        let done_event = if status == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
         };
         let used_thinking = output_items.iter().any(|i| i["type"] == "reasoning");
         let usage = responses_usage_json(prompt_tokens, cached_tokens, output_tokens);
         let _ = send_ev(
             stream,
-            "response.completed",
+            done_event,
             json!({"response": base_resp(status, Value::Array(output_items), Some(usage))}),
         );
         state.finish_request(
             &resp_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/responses",
@@ -5401,12 +7551,15 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
     let mut text_out = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut chunks = Vec::new();
-    let mut cancelled = false;
+    let mut stopped_by_seq = false;
+    let mut completed = false;
 
     while let Ok(ev) = rx.recv() {
+        if ev.finished {
+            guard.disarm();
+        }
         if let Some(err) = ev.error {
             openai_error(stream, 500, "Internal Server Error", "server_error", &err);
-            state.cancel(resp_id);
             return;
         }
         if let Some(tok) = ev.token {
@@ -5416,29 +7569,43 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
             output_tokens += 1;
             if state.tokenizer.is_eos(tok) {
                 saw_eos = true;
+                completed = true;
+                guard.cancel_now();
+                break;
             } else {
                 chunks.clear();
                 let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                     Ok(hit) => hit,
                     Err(e) => {
-                        state.cancel(resp_id);
                         openai_error(stream, 500, "Internal Server Error", "server_error", &e);
                         return;
                     }
                 };
                 collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
                 if stop_hit {
-                    cancelled = true;
-                    state.cancel(resp_id.clone());
+                    stopped_by_seq = true;
+                    completed = true;
+                    guard.cancel_now();
                     break;
                 }
             }
         }
         if ev.finished {
+            completed = true;
             break;
         }
     }
-    if !cancelled {
+    if !completed {
+        openai_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "server_error",
+            "inference engine closed stream unexpectedly",
+        );
+        return;
+    }
+    if !stopped_by_seq {
         chunks.clear();
         let _ = parser.finish(&state.tokenizer, &mut chunks);
         collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
@@ -5480,7 +7647,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
             "arguments": tc.arguments_json
         }));
     }
-    let status = if !used_tools && !saw_eos && parser.matched_stop.is_none() && output_tokens >= max_tokens {
+    let status = if !used_tools && !saw_eos && parser.matched_stop.is_none() {
         "incomplete"
     } else {
         "completed"
@@ -5508,6 +7675,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
     );
     state.finish_request(
         &resp_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/responses",
@@ -5673,13 +7841,20 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
-    let max_tokens = val
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, state.max_model_len.max(1)))
-        .unwrap_or(256);
+    let max_tokens = match parse_max_tokens(&val, &["max_tokens"], 256, state.max_model_len) {
+        Ok(n) => n,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let stop_seqs = parse_stop_strings(val.get("stop"));
     let do_stream = val.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let include_usage = val
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| state.harness.always_include_stream_usage());
 
     let seq_num = state.next_id();
     let req_id = format!("cmpl-{seq_num}");
@@ -5705,35 +7880,65 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
             return;
         }
     };
+    let mut guard = ActiveRequestGuard::new(state, req_id.clone());
     let cached_tokens = cache_lookup.cached_tokens;
     let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, None, false);
     let created = unix_now();
 
     if do_stream {
         if write_sse_headers(stream).is_err() {
-            state.cancel(req_id);
             return;
         }
         let mut completion_tokens = 0usize;
+        let mut ttft_ms: Option<f64> = None;
         let mut saw_eos = false;
         let mut chunks = Vec::new();
-        let mut cancelled = false;
+        let mut stopped_by_seq = false;
 
-        while let Ok(ev) = rx.recv() {
+        loop {
+            let ev = match rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = write_sse_data(
+                        stream,
+                        &json!({"error": {"message": "inference engine closed stream unexpectedly", "type": "server_error"}}).to_string(),
+                    );
+                    let _ = write_sse_data(stream, "[DONE]");
+                    return;
+                }
+            };
+            if ev.finished {
+                guard.disarm();
+            }
             if let Some(err) = ev.error {
-                let _ = write_sse_data(stream, &json!({"error": {"message": err}}).to_string());
+                let _ = write_sse_data(stream, &json!({"error": {"message": err, "type": "server_error"}}).to_string());
                 let _ = write_sse_data(stream, "[DONE]");
                 return;
             }
             if let Some(tok) = ev.token {
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                }
                 completion_tokens += 1;
                 if state.tokenizer.is_eos(tok) {
                     saw_eos = true;
+                    guard.cancel_now();
+                    break;
                 } else {
                     chunks.clear();
                     let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                         Ok(hit) => hit,
-                        Err(_) => break,
+                        Err(e) => {
+                            let _ = write_sse_data(stream, &json!({"error": {"message": e, "type": "server_error"}}).to_string());
+                            let _ = write_sse_data(stream, "[DONE]");
+                            return;
+                        }
                     };
                     for ch in &chunks {
                         if let OutputChunk::Text(t) = ch {
@@ -5742,14 +7947,13 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
                                 "choices": [{"index": 0, "text": t, "finish_reason": null}]
                             });
                             if write_sse_data(stream, &p.to_string()).is_err() {
-                                state.cancel(req_id);
                                 return;
                             }
                         }
                     }
                     if stop_hit {
-                        cancelled = true;
-                        state.cancel(req_id.clone());
+                        stopped_by_seq = true;
+                        guard.cancel_now();
                         break;
                     }
                 }
@@ -5758,7 +7962,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
                 break;
             }
         }
-        if !cancelled {
+        if !stopped_by_seq {
             chunks.clear();
             let _ = parser.finish(&state.tokenizer, &mut chunks);
             for ch in &chunks {
@@ -5775,19 +7979,29 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         }
         let finish_reason = if saw_eos || parser.matched_stop.is_some() {
             "stop"
-        } else if completion_tokens >= max_tokens {
-            "length"
         } else {
-            "stop"
+            "length"
         };
         let end = json!({
             "id": req_id, "object": "text_completion", "created": created, "model": model,
             "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}]
         });
         let _ = write_sse_data(stream, &end.to_string());
+        if include_usage {
+            let usage_chunk = json!({
+                "id": req_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": openai_usage_json(prompt_tokens, cached_tokens, completion_tokens)
+            });
+            let _ = write_sse_data(stream, &usage_chunk.to_string());
+        }
         let _ = write_sse_data(stream, "[DONE]");
         state.finish_request(
             &req_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/completions",
@@ -5799,7 +8013,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
                 miss_cached_len: cache_lookup.miss_cached_len,
                 output_tokens: completion_tokens,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                ttft_ms: None,
+                ttft_ms,
                 used_thinking: false,
                 used_tools: false,
             },
@@ -5808,25 +8022,35 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
     }
 
     let mut completion_tokens = 0usize;
+    let mut ttft_ms: Option<f64> = None;
     let mut saw_eos = false;
     let mut text_out = String::new();
     let mut chunks = Vec::new();
-    let mut cancelled = false;
+    let mut stopped_by_seq = false;
+    let mut completed = false;
     while let Ok(ev) = rx.recv() {
+        if ev.finished {
+            guard.disarm();
+        }
         if let Some(err) = ev.error {
             openai_error(stream, 500, "Internal Server Error", "server_error", &err);
             return;
         }
         if let Some(tok) = ev.token {
+            if ttft_ms.is_none() {
+                ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+            }
             completion_tokens += 1;
             if state.tokenizer.is_eos(tok) {
                 saw_eos = true;
+                completed = true;
+                guard.cancel_now();
+                break;
             } else {
                 chunks.clear();
                 let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                     Ok(hit) => hit,
                     Err(e) => {
-                        state.cancel(req_id);
                         openai_error(stream, 500, "Internal Server Error", "server_error", &e);
                         return;
                     }
@@ -5837,17 +8061,29 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
                     }
                 }
                 if stop_hit {
-                    cancelled = true;
-                    state.cancel(req_id.clone());
+                    stopped_by_seq = true;
+                    completed = true;
+                    guard.cancel_now();
                     break;
                 }
             }
         }
         if ev.finished {
+            completed = true;
             break;
         }
     }
-    if !cancelled {
+    if !completed {
+        openai_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "server_error",
+            "inference engine closed stream unexpectedly",
+        );
+        return;
+    }
+    if !stopped_by_seq {
         chunks.clear();
         let _ = parser.finish(&state.tokenizer, &mut chunks);
         for ch in &chunks {
@@ -5858,10 +8094,8 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
     }
     let finish_reason = if saw_eos || parser.matched_stop.is_some() {
         "stop"
-    } else if completion_tokens >= max_tokens {
-        "length"
     } else {
-        "stop"
+        "length"
     };
     write_json_response(
         stream,
@@ -5882,6 +8116,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
     );
     state.finish_request(
         &req_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/completions",
@@ -5893,7 +8128,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
             miss_cached_len: cache_lookup.miss_cached_len,
             output_tokens: completion_tokens,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            ttft_ms: None,
+            ttft_ms,
             used_thinking: false,
             used_tools: false,
         },
@@ -5963,7 +8198,7 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, body: &[u8], state: &Sh
     };
     let tools = parse_anthropic_tools(val.get("tools"));
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
-    let opts = anthropic_render_options(val.get("tool_choice"));
+    let opts = anthropic_render_options(val.get("tool_choice"), &val);
     match state.tokenizer.render_chat_multimodal(
         &messages,
         &tools,
@@ -6151,6 +8386,7 @@ impl AnthropicSseState {
                     {
                         return false;
                     }
+                    let partial_json = normalize_anthropic_tool_input_json(&norm.arguments_json);
                     if write_anthropic_sse(
                         stream,
                         "content_block_delta",
@@ -6159,7 +8395,7 @@ impl AnthropicSseState {
                             "index": i,
                             "delta": {
                                 "type": "input_json_delta",
-                                "partial_json": norm.arguments_json
+                                "partial_json": partial_json
                             }
                         }),
                     )
@@ -6180,6 +8416,18 @@ impl AnthropicSseState {
             }
         }
         true
+    }
+}
+
+fn normalize_anthropic_tool_input_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_owned();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => Value::Object(map).to_string(),
+        Ok(other) => json!({"value": other}).to_string(),
+        Err(_) => json!({"raw": raw}).to_string(),
     }
 }
 
@@ -6219,9 +8467,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     };
     let tools = parse_anthropic_tools(val.get("tools"));
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
-    let opts = anthropic_render_options(val.get("tool_choice"));
+    let opts = anthropic_render_options(val.get("tool_choice"), &val);
     let has_cache_control = anthropic_has_cache_control(&val);
-    let cache_enabled = state.config.prefix_cache_entries > 0;
+    let cache_enabled = state.config.prefix_cache_entries > 0 || state.disk_dir.is_some();
     let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
         .tokenizer
         .render_chat_multimodal(
@@ -6244,11 +8492,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
-    let max_tokens = val
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, state.max_model_len.max(1)))
-        .unwrap_or(4096);
+    let max_tokens = match parse_max_tokens(&val, &["max_tokens"], 4096, state.max_model_len) {
+        Ok(n) => n,
+        Err(e) => {
+            anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let stop_seqs = parse_stop_strings(val.get("stop_sequences"));
     let do_stream = val.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
@@ -6276,13 +8526,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
             return;
         }
     };
+    let mut guard = ActiveRequestGuard::new(state, req_id.clone());
     let cached_tokens = cache_lookup.cached_tokens;
     let mut parser = StreamParser::new(format!("{seq_num}"), stop_seqs, initial_think_close, true);
     parser.set_tools(&tools);
 
     if do_stream {
         if write_sse_headers(stream).is_err() {
-            state.cancel(req_id);
             return;
         }
         let msg_start = json!({
@@ -6301,7 +8551,6 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         if write_anthropic_sse(stream, "message_start", &msg_start).is_err()
             || write_anthropic_sse(stream, "ping", &json!({"type": "ping"})).is_err()
         {
-            state.cancel(req_id);
             return;
         }
 
@@ -6311,14 +8560,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         let mut saw_thinking = false;
         let mut saw_eos = false;
         let mut chunks = Vec::new();
-        let mut cancelled = false;
+        let mut stopped_by_seq = false;
 
         loop {
             let ev = match rx.recv_timeout(Duration::from_secs(15)) {
                 Ok(ev) => ev,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if write_anthropic_sse(stream, "ping", &json!({"type": "ping"})).is_err() {
-                        state.cancel(req_id);
                         return;
                     }
                     continue;
@@ -6329,17 +8577,18 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
                         "error",
                         &json!({"type": "error", "error": {"type": "api_error", "message": "inference engine closed stream unexpectedly"}}),
                     );
-                    state.cancel(req_id);
                     return;
                 }
             };
+            if ev.finished {
+                guard.disarm();
+            }
             if let Some(err) = ev.error {
                 let _ = write_anthropic_sse(
                     stream,
                     "error",
                     &json!({"type": "error", "error": {"type": "api_error", "message": err}}),
                 );
-                state.cancel(req_id);
                 return;
             }
             if let Some(tok) = ev.token {
@@ -6349,26 +8598,30 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
                 output_tokens += 1;
                 if state.tokenizer.is_eos(tok) {
                     saw_eos = true;
+                    guard.cancel_now();
+                    break;
                 } else {
                     chunks.clear();
                     let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                         Ok(hit) => hit,
-                        Err(_) => {
-                            cancelled = true;
-                            state.cancel(req_id.clone());
-                            break;
+                        Err(e) => {
+                            let _ = write_anthropic_sse(
+                                stream,
+                                "error",
+                                &json!({"type": "error", "error": {"type": "api_error", "message": e}}),
+                            );
+                            return;
                         }
                     };
                     if chunks.iter().any(|c| matches!(c, OutputChunk::Thinking(_))) {
                         saw_thinking = true;
                     }
                     if !sse.emit(stream, &chunks, state.harness.as_ref()) {
-                        state.cancel(req_id);
                         return;
                     }
                     if stop_hit {
-                        cancelled = true;
-                        state.cancel(req_id.clone());
+                        stopped_by_seq = true;
+                        guard.cancel_now();
                         break;
                     }
                 }
@@ -6377,7 +8630,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
                 break;
             }
         }
-        if !cancelled {
+        if !stopped_by_seq {
             chunks.clear();
             let _ = parser.finish(&state.tokenizer, &mut chunks);
             if chunks.iter().any(|c| matches!(c, OutputChunk::Thinking(_))) {
@@ -6408,10 +8661,8 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
             ("stop_sequence", Value::String(seq))
         } else if saw_eos {
             ("end_turn", Value::Null)
-        } else if output_tokens >= max_tokens {
-            ("max_tokens", Value::Null)
         } else {
-            ("end_turn", Value::Null)
+            ("max_tokens", Value::Null)
         };
         let _ = write_anthropic_sse(
             stream,
@@ -6430,6 +8681,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         let _ = write_anthropic_sse(stream, "message_stop", &json!({"type": "message_stop"}));
         state.finish_request(
             &req_id,
+            cache_lookup.disk_tokens,
             RequestLog {
                 method: "POST",
                 path: "/v1/messages",
@@ -6457,9 +8709,13 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     let mut text_out = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut chunks = Vec::new();
-    let mut cancelled = false;
+    let mut stopped_by_seq = false;
+    let mut completed = false;
 
     while let Ok(ev) = rx.recv() {
+        if ev.finished {
+            guard.disarm();
+        }
         if let Some(err) = ev.error {
             anthropic_error(stream, 500, "Internal Server Error", "api_error", &err);
             return;
@@ -6471,29 +8727,43 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
             output_tokens += 1;
             if state.tokenizer.is_eos(tok) {
                 saw_eos = true;
+                completed = true;
+                guard.cancel_now();
+                break;
             } else {
                 chunks.clear();
                 let stop_hit = match parser.push_token(&state.tokenizer, tok, &mut chunks) {
                     Ok(hit) => hit,
                     Err(e) => {
-                        state.cancel(req_id);
                         anthropic_error(stream, 500, "Internal Server Error", "api_error", &e);
                         return;
                     }
                 };
                 collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
                 if stop_hit {
-                    cancelled = true;
-                    state.cancel(req_id.clone());
+                    stopped_by_seq = true;
+                    completed = true;
+                    guard.cancel_now();
                     break;
                 }
             }
         }
         if ev.finished {
+            completed = true;
             break;
         }
     }
-    if !cancelled {
+    if !completed {
+        anthropic_error(
+            stream,
+            503,
+            "Service Unavailable",
+            "overloaded_error",
+            "inference engine closed stream unexpectedly",
+        );
+        return;
+    }
+    if !stopped_by_seq {
         chunks.clear();
         let _ = parser.finish(&state.tokenizer, &mut chunks);
         collect_chunks(&chunks, &mut think_out, &mut text_out, &mut tool_calls);
@@ -6515,8 +8785,11 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     }
     let saw_tool = !tool_calls.is_empty();
     for tc in tool_calls {
-        let input = serde_json::from_str::<Value>(&tc.arguments_json)
-            .unwrap_or_else(|_| json!({"raw": tc.arguments_json}));
+        let input = match serde_json::from_str::<Value>(&tc.arguments_json) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(other) => json!({"value": other}),
+            Err(_) => json!({"raw": tc.arguments_json}),
+        };
         content.push(json!({
             "type": "tool_use",
             "id": tc.id,
@@ -6530,10 +8803,8 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         ("stop_sequence", Value::String(seq))
     } else if saw_eos {
         ("end_turn", Value::Null)
-    } else if output_tokens >= max_tokens {
-        ("max_tokens", Value::Null)
     } else {
-        ("end_turn", Value::Null)
+        ("max_tokens", Value::Null)
     };
 
     write_json_response(
@@ -6553,6 +8824,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     );
     state.finish_request(
         &req_id,
+        cache_lookup.disk_tokens,
         RequestLog {
             method: "POST",
             path: "/v1/messages",
@@ -7054,6 +9326,8 @@ mod tests {
             content: "hello".into(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
+            name: None,
+            tool_call_id: None,
         }];
         let (ids_off, think_off, _) = ct.render_chat(&msgs, &[], "off", &RenderOptions::default()).unwrap();
         assert_eq!(think_off, None);
@@ -7124,7 +9398,8 @@ mod tests {
                     "<|content_text|>": 6, "<|content_thinking|>": 7, "<|content_xml|>": 8,
                     "<|content_invoke_tool_json|>": 9,
                     "Thinking": 10, "effort": 11, "level:": 12, "0.9": 13, "0": 14,
-                    "hello": 15, "plan": 16, "answer": 17, "<|begin_of_text|>": 18
+                    "hello": 15, "plan": 16, "answer": 17, "<|begin_of_text|>": 18,
+                    "shell": 19, "{\"name\":\"shell\",\"args\":{\"command\":\"ls\"}}": 20
                 },
                 "unk_token": "hello"
             }
@@ -7144,6 +9419,8 @@ mod tests {
             content: "hello".into(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
+            name: None,
+            tool_call_id: None,
         }];
         let (ids, think_close, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
         assert_eq!(think_close, None);
@@ -7154,10 +9431,41 @@ mod tests {
         assert_eq!(think_off, None);
         assert_eq!(ids_off, vec![18, 0, 6, 10, 11, 12, 14, 4, 1, 6, 15, 4, 2, 6]);
 
-        // Verify streaming output separates thinking and text cleanly with ZERO leaked delimiters.
+        // Tool result messages must carry the matching tool name after `<|message_tool|>`.
+        let tool_msgs = vec![
+            msgs[0].clone(),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "shell".into(),
+                    arguments_json: "{\"command\":\"ls\"}".into(),
+                }],
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "hello".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: Some("call_1".into()),
+            },
+        ];
+        let (tool_ids, _, _) = ct.render_chat(&tool_msgs, &[], "high", &RenderOptions::default()).unwrap();
+        assert!(
+            tool_ids.windows(4).any(|w| w == [3, 19, 6, 15]),
+            "expected <|message_tool|>shell<|content_text|>hello in {tool_ids:?}"
+        );
+
+        // Verify streaming output separates thinking, text, and tool calls without leaking the
+        // Inkling-2 `<|message_model|><tool_name><|content_invoke_tool_json|>` header name.
         let mut parser = StreamParser::new("t1".into(), Vec::new(), None, true);
         let mut chunks = Vec::new();
-        for &tok in &[2u32, 7, 16, 4, 2, 6, 17, 4] {
+        for &tok in &[2u32, 7, 16, 4, 2, 6, 17, 4, 2, 19, 9, 20, 4] {
             parser.push_token(&ct, tok, &mut chunks).unwrap();
         }
         parser.finish(&ct, &mut chunks).unwrap();
@@ -7169,11 +9477,764 @@ mod tests {
             OutputChunk::Text(s) => Some(s.as_str()),
             _ => None,
         }).collect();
+        let calls: Vec<&ToolCall> = chunks.iter().filter_map(|c| match c {
+            OutputChunk::ToolCall(tc) => Some(tc),
+            _ => None,
+        }).collect();
         assert_eq!(thinking.trim(), "plan");
         assert_eq!(text.trim(), "answer");
+        assert!(!text.contains("shell"), "leaked tool header name into text: {text:?}");
         assert!(!text.contains("<|"), "leaked special token in text: {text:?}");
         assert!(!thinking.contains("<|"), "leaked special token in thinking: {thinking:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_byte_bpe_tokenizer(specials: &[&str]) -> Tokenizer {
+        let mut vocab = Map::new();
+        // Map ASCII printable + newline + common tokens directly via ByteLevel-compatible WordLevel
+        // or simple Char/ByteLevel vocab so exact substrings round-trip cleanly.
+        let mut next_id = 0u32;
+        let mut added = Vec::new();
+        for &sp in specials {
+            vocab.insert(sp.to_owned(), json!(next_id));
+            added.push(json!({
+                "id": next_id,
+                "content": sp,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+            next_id += 1;
+        }
+        // Build a complete 256-byte ByteLevel alphabet so ANY UTF-8 string encodes & decodes losslessly.
+        let mut bs: Vec<u32> = Vec::new();
+        bs.extend(33u32..=126);
+        bs.extend(161u32..=172);
+        bs.extend(174u32..=255);
+        let mut cs = bs.clone();
+        let mut n = 0u32;
+        for b in 0u32..256 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        for c in cs {
+            let s = char::from_u32(c).unwrap().to_string();
+            vocab.insert(s, json!(next_id));
+            next_id += 1;
+        }
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "model": {
+                "type": "BPE",
+                "vocab": Value::Object(vocab),
+                "merges": []
+            }
+        });
+        Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap()
+    }
+
+    fn load_chat_tokenizer(model_type: &str, specials: &[&str], eos: Vec<u32>) -> ChatTokenizer {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "inferrax-ct-reg-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = make_byte_bpe_tokenizer(specials);
+        tok.save(dir.join("tokenizer.json"), false).unwrap();
+        let ct = ChatTokenizer::load(&dir, model_type, eos).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        ct
+    }
+
+    #[test]
+    fn qwen35_template_merges_system_tools_strips_prior_reasoning_and_groups_tools() {
+        let ct = load_chat_tokenizer(
+            "qwen3_5_text",
+            &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+            vec![1],
+        );
+        assert_eq!(ct.kind, TemplateKind::Qwen35);
+        let tools = vec![ToolSpec {
+            name: "calc".into(),
+            description: "compute".into(),
+            parameters: json!({"type": "object", "properties": {"x": {"type": "integer"}}}),
+        }];
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "Be terse.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Q1".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "A1".into(),
+                reasoning: "OLD_REASONING".into(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Q2".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Calling tools".into(),
+                reasoning: "CURRENT_REASONING\n".into(),
+                tool_calls: vec![
+                    ToolCall { id: "c1".into(), name: "calc".into(), arguments_json: "{\"x\":1}".into() },
+                    ToolCall { id: "c2".into(), name: "calc".into(), arguments_json: "{\"x\":2}".into() },
+                ],
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "1".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: Some("c1".into()),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "2".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: Some("c2".into()),
+            },
+        ];
+
+        let (ids, think_close, _) = ct.render_chat(&msgs, &tools, "high", &RenderOptions::default()).unwrap();
+        assert_eq!(think_close, Some("</think>"));
+        let rendered = ct.decode_ids(&ids).unwrap();
+
+        // 1. Exactly ONE `<|im_start|>system\n` block merging `# Tools` + `\n\nBe terse.`.
+        assert_eq!(rendered.matches("<|im_start|>system\n").count(), 1, "rendered={rendered}");
+        assert!(rendered.contains("You have access to the following functions:"), "rendered={rendered}");
+        assert!(rendered.contains("</IMPORTANT>\n\nBe terse.<|im_end|>\n"), "rendered={rendered}");
+
+        // 2. Prior-turn reasoning before `last_query_index` (Q2) is stripped; current-turn reasoning kept once without double newlines.
+        assert!(!rendered.contains("OLD_REASONING"), "must strip prior reasoning: {rendered}");
+        assert!(rendered.contains("<|im_start|>assistant\nA1<|im_end|>\n"), "rendered={rendered}");
+        assert!(
+            rendered.contains("<|im_start|>assistant\n<think>\nCURRENT_REASONING\n</think>\n\nCalling tools\n\n<tool_call>\n<function=calc>"),
+            "rendered={rendered}"
+        );
+        assert!(rendered.contains("</function>\n</tool_call>\n<tool_call>\n<function=calc>"), "rendered={rendered}");
+
+        // 3. Consecutive tool messages grouped into ONE `<|im_start|>user` block.
+        assert!(
+            rendered.contains("<|im_start|>user\n<tool_response>\n1\n</tool_response>\n<tool_response>\n2\n</tool_response><|im_end|>\n"),
+            "rendered={rendered}"
+        );
+
+        // 4. Explicit `preserve_thinking: Some(true)` retains prior reasoning.
+        let mut opts_keep = RenderOptions::default();
+        opts_keep.preserve_thinking = Some(true);
+        let (ids_keep, _, _) = ct.render_chat(&msgs, &tools, "high", &opts_keep).unwrap();
+        let rendered_keep = ct.decode_ids(&ids_keep).unwrap();
+        assert!(rendered_keep.contains("OLD_REASONING"), "rendered_keep={rendered_keep}");
+    }
+
+    #[test]
+    fn qwen4_template_reorders_tools_maps_medium_effort_and_respects_preserve_thinking() {
+        let ct = load_chat_tokenizer(
+            "qwen4_moe_text",
+            &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+            vec![1],
+        );
+        assert_eq!(ct.kind, TemplateKind::Qwen4);
+        let msgs = vec![
+            ChatMessage { role: "user".into(), content: "U1".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "A1".into(),
+                reasoning: "R1".into(),
+                tool_calls: vec![
+                    ToolCall { id: "id_first".into(), name: "f1".into(), arguments_json: "{}".into() },
+                    ToolCall { id: "id_second".into(), name: "f2".into(), arguments_json: "{}".into() },
+                ],
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage { role: "tool".into(), content: "SECOND_RES".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: Some("id_second".into()) },
+            ChatMessage { role: "tool".into(), content: "FIRST_RES".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: Some("id_first".into()) },
+            ChatMessage { role: "user".into(), content: "U2".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+            ChatMessage { role: "assistant".into(), content: "A2".into(), reasoning: "R2".into(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+        ];
+
+        // Default `preserve_thinking` is true per Qwen4 Jinja, and `"medium"` maps to `"high"`.
+        let (ids_def, _, _) = ct.render_chat(&msgs, &[], "medium", &RenderOptions::default()).unwrap();
+        let def_str = ct.decode_ids(&ids_def).unwrap();
+        assert!(def_str.contains("Reasoning effort is set to high."), "def_str={def_str}");
+        assert!(def_str.contains("<think>R1</think>A1"), "def_str={def_str}");
+        assert!(def_str.contains("<think>R2</think>A2"), "def_str={def_str}");
+        let p_first = def_str.find("FIRST_RES").unwrap();
+        let p_second = def_str.find("SECOND_RES").unwrap();
+        assert!(p_first < p_second, "Qwen4 must reorder parallel tool results: {def_str}");
+
+        // Explicit `preserve_thinking = Some(false)` strips reasoning strictly before `last_user` (U2).
+        let mut opts_strip = RenderOptions::default();
+        opts_strip.preserve_thinking = Some(false);
+        let (ids_strip, _, _) = ct.render_chat(&msgs, &[], "high", &opts_strip).unwrap();
+        let strip_str = ct.decode_ids(&ids_strip).unwrap();
+        assert!(!strip_str.contains("R1"), "must strip R1 before last_user: {strip_str}");
+        assert!(strip_str.contains("<think></think>A1"), "strip_str={strip_str}");
+        assert!(strip_str.contains("<think>R2</think>A2"), "must preserve R2 after last_user: {strip_str}");
+    }
+
+    #[test]
+    fn qwen4_template_boundaries_anchor_system_prompt_with_and_without_tools() {
+        let ct = load_chat_tokenizer(
+            "qwen4_moe_text",
+            &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+            vec![1],
+        );
+        let long_sys = "system rules ".repeat(40);
+        let msgs = vec![
+            ChatMessage { role: "system".into(), content: long_sys, reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+            ChatMessage { role: "user".into(), content: "hi".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+        ];
+        // Without tools/extra_sys: the tiny control block must NOT occupy boundaries[0];
+        // boundaries[0] is the end of the user's system prompt!
+        let (ids_no_tools, _, b_no_tools) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
+        assert_eq!(b_no_tools.len(), 2, "expected [end_of_system, end_of_user], got {b_no_tools:?}");
+        assert!(b_no_tools[0] > 40, "first boundary must include the system prompt, got {b_no_tools:?}");
+        assert!(b_no_tools[1] < ids_no_tools.len());
+
+        // With tools: boundaries[0] is control+tools, boundaries[1] is end of system prompt,
+        // boundaries[2] is end of user turn.
+        let tools = vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+        let (ids_tools, _, b_tools) = ct.render_chat(&msgs, &tools, "high", &RenderOptions::default()).unwrap();
+        assert_eq!(b_tools.len(), 3, "expected [end_of_tools, end_of_system, end_of_user], got {b_tools:?}");
+        assert!(b_tools[0] < b_tools[1] && b_tools[1] < b_tools[2] && b_tools[2] < ids_tools.len());
+    }
+
+    #[test]
+    fn inkling2_tool_call_serializes_name_before_args_and_handles_tool_error_tags() {
+        let ct = load_chat_tokenizer(
+            "inkling2_loop",
+            &[
+                "<|begin_of_text|>",
+                "<|message_system|>",
+                "<|message_user|>",
+                "<|message_model|>",
+                "<|message_tool|>",
+                "<|end_message|>",
+                "<|content_model_end_sampling|>",
+                "<|content_text|>",
+                "<|content_thinking|>",
+                "<|content_xml|>",
+                "<|content_invoke_tool_json|>",
+                "<|content_tool_error|>",
+                "<|content_invoke_tool_text|>",
+            ],
+            vec![6],
+        );
+        assert_eq!(ct.kind, TemplateKind::Inkling2);
+        let msgs = vec![
+            ChatMessage { role: "user".into(), content: "run".into(), reasoning: String::new(), tool_calls: Vec::new(), name: None, tool_call_id: None },
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    arguments_json: r#"{"z":2,"a":1}"#.into(),
+                }],
+                name: None,
+                tool_call_id: None,
+            },
+        ];
+        let (ids, _, _) = ct.render_chat(&msgs, &[], "high", &RenderOptions::default()).unwrap();
+        let rendered = ct.decode_ids_mode(&ids, false).unwrap();
+        assert!(
+            rendered.contains(r#"<|message_model|>shell<|content_invoke_tool_json|>{"name":"shell","args":{"a":1,"z":2}}<|end_message|>"#),
+            "Inkling-2 must emit name before args with sorted arg keys: {rendered}"
+        );
+
+        // StreamParser handles `<|content_tool_error|>`, literal `<|end_message|>` inside JSON string,
+        // and recovers from malformed `{oops<|end_message|>text`.
+        let mut p = StreamParser::new("ink".into(), Vec::new(), None, true);
+        let mut out = Vec::new();
+        p.pending_text.push_str(
+            r#"<|message_model|><|content_tool_error|>boom<|end_message|><|message_model|>write<|content_invoke_tool_json|>{"name":"write","args":{"body":"a<|end_message|>b"}}<|end_message|><|message_model|>bad<|content_invoke_tool_json|>{broken<|end_message|><|message_model|><|content_text|>recovered<|end_message|>"#,
+        );
+        assert!(!p.drain(true, &mut out));
+        let mut think = String::new();
+        let mut text = String::new();
+        let mut tools = Vec::new();
+        collect_chunks(&out, &mut think, &mut text, &mut tools);
+        assert!(text.contains("boom"), "text={text:?}");
+        assert!(text.contains("recovered"), "text={text:?}");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "write");
+        let args: Value = serde_json::from_str(&tools[0].arguments_json).unwrap();
+        assert_eq!(args["body"], "a<|end_message|>b");
+    }
+
+    #[test]
+    fn stream_parser_handles_truncated_tools_embedded_close_tags_utf8_and_invalid_mistral_args() {
+        // 1. Truncated XML tool call at max_tokens (EOF) must NOT emit a corrupted ToolCall.
+        let mut p = StreamParser::new("trunc".into(), Vec::new(), None, true);
+        let mut out = Vec::new();
+        p.pending_text.push_str("<tool_call><function=write_file><parameter=path>a.rs</parameter><parameter=content>fn main() {");
+        assert!(!p.drain(true, &mut out));
+        let mut think = String::new();
+        let mut text = String::new();
+        let mut tools = Vec::new();
+        collect_chunks(&out, &mut think, &mut text, &mut tools);
+        assert!(tools.is_empty(), "truncated XML tool call must not fire: {tools:?}");
+        assert!(text.contains("<tool_call><function=write_file>"));
+
+        // 2. Literal `</tool_call>` inside `<parameter=...>` must not terminate the tool call early.
+        let mut p2 = StreamParser::new("embed".into(), Vec::new(), None, true);
+        let mut out2 = Vec::new();
+        p2.pending_text.push_str(
+            "<tool_call>\n<function=edit>\n<parameter=code>\nlet tag = \"</tool_call>\";\n</parameter>\n</function>\n</tool_call>after",
+        );
+        assert!(!p2.drain(true, &mut out2));
+        let mut t2 = String::new();
+        let mut x2 = String::new();
+        let mut tc2 = Vec::new();
+        collect_chunks(&out2, &mut t2, &mut x2, &mut tc2);
+        assert_eq!(x2, "after");
+        assert_eq!(tc2.len(), 1);
+        assert_eq!(tc2[0].name, "edit");
+        let a2: Value = serde_json::from_str(&tc2[0].arguments_json).unwrap();
+        assert_eq!(a2["code"], "let tag = \"</tool_call>\";");
+
+        // 2b. Embedded `</tool_call>` inside a JSON string argument does not split prematurely,
+        //     while malformed JSON inside `<tool_call>` recovers immediately on unquoted `</tool_call>`
+        //     without waiting for EOF.
+        let mut p2b = StreamParser::new("jsok".into(), Vec::new(), None, true);
+        let mut out2b = Vec::new();
+        p2b.pending_text
+            .push_str("<tool_call>{\"name\":\"edit\",\"arguments\":{\"code\":\"</tool_call>");
+        assert!(!p2b.drain(false, &mut out2b));
+        assert!(out2b.is_empty(), "quoted </tool_call> must not close JSON tool call early");
+        p2b.pending_text.push_str("\"}}</tool_call>Streamed");
+        assert!(!p2b.drain(false, &mut out2b));
+        let mut t2b = String::new();
+        let mut x2b = String::new();
+        let mut tc2b = Vec::new();
+        collect_chunks(&out2b, &mut t2b, &mut x2b, &mut tc2b);
+        assert_eq!(tc2b.len(), 1);
+        assert_eq!(tc2b[0].name, "edit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&tc2b[0].arguments_json).unwrap()["code"],
+            "</tool_call>"
+        );
+        assert_eq!(x2b, "Streamed", "text after JSON tool call must stream before EOF");
+
+        let mut p2c = StreamParser::new("jsbad".into(), Vec::new(), None, true);
+        let mut out2c = Vec::new();
+        p2c.pending_text
+            .push_str("<tool_call>{\"name\":\"f\",\"args\":{123</tool_call>Normal text");
+        assert!(!p2c.drain(false, &mut out2c));
+        let mut t2c = String::new();
+        let mut x2c = String::new();
+        let mut tc2c = Vec::new();
+        collect_chunks(&out2c, &mut t2c, &mut x2c, &mut tc2c);
+        assert!(tc2c.is_empty(), "malformed JSON must fall back to text");
+        assert!(
+            x2c.ends_with("Normal text"),
+            "malformed JSON inside <tool_call> must recover and stream immediately without EOF: {x2c:?}"
+        );
+
+        // 2c. Malformed XML missing `</function>` before `</tool_call>` recovers immediately
+        //     outside open `<parameter=...>` tags without waiting for EOF.
+        let mut p2d = StreamParser::new("xmlbad".into(), Vec::new(), None, true);
+        let mut out2d = Vec::new();
+        p2d.pending_text
+            .push_str("<tool_call><function=f><parameter=x>1</parameter></tool_call>Normal text");
+        assert!(!p2d.drain(false, &mut out2d));
+        let mut t2d = String::new();
+        let mut x2d = String::new();
+        let mut tc2d = Vec::new();
+        collect_chunks(&out2d, &mut t2d, &mut x2d, &mut tc2d);
+        assert!(tc2d.is_empty(), "malformed XML missing </function> must fall back to text");
+        assert!(
+            x2d.ends_with("Normal text"),
+            "malformed XML missing </function> must recover and stream immediately without EOF: {x2d:?}"
+        );
+
+        // 3. Mistral Format B rejects malformed JSON and empty names; JSON null args normalize to `{}`.
+        let mut p3 = StreamParser::new("mbad".into(), Vec::new(), None, true);
+        let mut out3 = Vec::new();
+        p3.pending_text.push_str("[TOOL_CALLS]calc[ARGS]{not json}tail");
+        assert!(!p3.drain(true, &mut out3));
+        let mut t3 = String::new();
+        let mut x3 = String::new();
+        let mut tc3 = Vec::new();
+        collect_chunks(&out3, &mut t3, &mut x3, &mut tc3);
+        assert!(tc3.is_empty());
+        assert!(x3.contains("[TOOL_CALLS]calc[ARGS]{not json}tail"));
+
+        let mut seq = 0u64;
+        let parsed = tool_calls_from_json_value(
+            &json!([
+                {"name": "", "arguments": {}},
+                {"name": "ping", "arguments": null}
+            ]),
+            || {
+                seq += 1;
+                format!("id_{seq}")
+            },
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "ping");
+        assert_eq!(parsed[0].arguments_json, "{}");
+
+        // 4. Multi-byte UTF-8 split across individual byte tokens + across the 128-token window slide.
+        let ct = load_chat_tokenizer("qwen4_moe_text", &["<|im_start|>", "<|im_end|>"], vec![1]);
+        let sample = format!("{}😀中文é{}", "a".repeat(130), "🚀");
+        let ids = ct.encode_plain(&sample).unwrap();
+        assert!(ids.len() > 140, "expected byte-level tokens > 140, got {}", ids.len());
+        let mut p4 = StreamParser::new("utf8".into(), Vec::new(), None, true);
+        let mut out4 = Vec::new();
+        for &id in &ids {
+            assert!(!p4.push_token(&ct, id, &mut out4).unwrap());
+        }
+        p4.finish(&ct, &mut out4).unwrap();
+        let mut t4 = String::new();
+        let mut x4 = String::new();
+        let mut tc4 = Vec::new();
+        collect_chunks(&out4, &mut t4, &mut x4, &mut tc4);
+        assert_eq!(x4, sample);
+    }
+
+    #[test]
+    fn responses_input_merges_reasoning_and_assistant_message_and_validates_max_tokens() {
+        let req = json!({
+            "input": [
+                {"role": "user", "content": "Hi"},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Running."}]},
+                {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+            ]
+        });
+        let (msgs, _) = parse_openai_responses_input(&req, false, false).unwrap();
+        assert_eq!(msgs.len(), 3, "reasoning + assistant message + function_call must merge into 1 assistant turn: {msgs:?}");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].reasoning, "plan");
+        assert_eq!(msgs[1].content, "Running.");
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+
+        // Anthropic user message with empty text block is preserved.
+        let anth = json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": ""}]}]
+        });
+        let amsgs = parse_anthropic_messages(&anth).unwrap();
+        assert_eq!(amsgs.len(), 1);
+        assert_eq!(amsgs[0].role, "user");
+
+        // Anthropic streaming partial_json normalization always produces a JSON object string.
+        assert_eq!(normalize_anthropic_tool_input_json(""), "{}");
+        assert_eq!(normalize_anthropic_tool_input_json("not json"), r#"{"raw":"not json"}"#);
+        assert_eq!(normalize_anthropic_tool_input_json("123"), r#"{"value":123}"#);
+        assert_eq!(normalize_anthropic_tool_input_json(r#"{"a":1}"#), r#"{"a":1}"#);
+
+        // max_tokens validation rejects 0/negative/non-integer, defaults on absent/null, clamps large.
+        assert!(parse_max_tokens(&json!({"max_tokens": 0}), &["max_tokens"], 256, 1024).is_err());
+        assert!(parse_max_tokens(&json!({"max_tokens": -5}), &["max_tokens"], 256, 1024).is_err());
+        assert!(parse_max_tokens(&json!({"max_tokens": "ten"}), &["max_tokens"], 256, 1024).is_err());
+        assert_eq!(parse_max_tokens(&json!({"max_tokens": null}), &["max_tokens"], 256, 1024).unwrap(), 256);
+        assert_eq!(parse_max_tokens(&json!({"max_tokens": 999999}), &["max_tokens"], 256, 1024).unwrap(), 1024);
+    }
+
+    #[test]
+    fn muse_glimmer_template_and_stream_parser_parity() {
+        let specials = [
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|start|>",
+            "<|message|>",
+            "<|eom|>",
+            "<|eot|>",
+        ];
+        let tok = load_chat_tokenizer("muse_glimmer", &specials, vec![]);
+        assert_eq!(tok.kind, TemplateKind::MuseGlimmer);
+
+        // Verify EOS policy: `<|eot|>` and `<|end_of_text|>` stop generation; `<|eom|>` does NOT.
+        let id_end = tok.muse_end_of_text.unwrap();
+        let id_eom = tok.muse_eom.unwrap();
+        let id_eot = tok.muse_eot.unwrap();
+        assert!(tok.is_eos(id_eot), "<|eot|> must be EOS");
+        assert!(tok.is_eos(id_end), "<|end_of_text|> must be EOS");
+        assert!(!tok.is_eos(id_eom), "<|eom|> must NOT be EOS (channel transition token)");
+
+        // Verify `muse_glimmer_text` also selects `TemplateKind::MuseGlimmer`.
+        let tok_text = load_chat_tokenizer("muse_glimmer_text", &specials, vec![]);
+        assert_eq!(tok_text.kind, TemplateKind::MuseGlimmer);
+
+        // Reasoning strength ladder matches Meta's official `test_glimmer_1_5_tokenizer.py`.
+        let simple_msg = vec![ChatMessage {
+            role: "user".into(),
+            content: "Hello".into(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            name: None,
+            tool_call_id: None,
+        }];
+        for (eff, expected) in [
+            ("", "Reasoning strength: 512."),
+            ("low", "Reasoning strength: 8."),
+            ("medium", "Reasoning strength: 32."),
+            ("high", "Reasoning strength: 256."),
+            ("xhigh", "Reasoning strength: 512."),
+        ] {
+            let (ids, sentinel, _, _) = tok
+                .render_chat_multimodal(&simple_msg, &[], eff, &RenderOptions::default(), None, &[])
+                .unwrap();
+            assert_eq!(sentinel, Some(MUSE_HEADER_SENTINEL));
+            let rendered = tok.decode_ids_mode(&ids, false).unwrap();
+            assert!(
+                rendered.contains(expected),
+                "effort={eff:?} missing {expected:?} in:\n{rendered}"
+            );
+            assert!(
+                rendered.ends_with("<|start|>assistant"),
+                "prompt must end with <|start|>assistant: {rendered:?}"
+            );
+        }
+
+        // System prompt escaping, "Reasoning effort" -> "Reasoning strength", JSON schema,
+        // ATEM tool definitions, tool call history, and `<tool_output>` formatting.
+        let tools = vec![ToolSpec {
+            name: "lookup".into(),
+            description: "Look up a number".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "label": {"type": "string"}
+                },
+                "required": ["number"]
+            }),
+        }];
+        let conv = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "Respect <|tag|> and Reasoning effort rules.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Look up 42 <image>.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Checking now.".into(),
+                reasoning: "Need to query lookup.".into(),
+                tool_calls: vec![ToolCall {
+                    id: "call_a".into(),
+                    name: "lookup".into(),
+                    arguments_json: r#"{"number":42,"label":" ok "}"#.into(),
+                }],
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "found".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: Some("call_a".into()),
+            },
+        ];
+        let opts = RenderOptions {
+            response_format: ResponseFormat::JsonSchema {
+                name: "caption".into(),
+                schema: r#"{"type":"string"}"#.into(),
+            },
+            ..RenderOptions::default()
+        };
+        let (ids, _, _, _) = tok
+            .render_chat_multimodal(&conv, &tools, "high", &opts, None, &[])
+            .unwrap();
+        let rendered = tok.tokenizer.decode(&ids, false).unwrap();
+        assert!(
+            !tok.decode_ids_mode(&ids, false).unwrap().contains("<|eot|>"),
+            "decode_ids_mode must strip stop token <|eot|>"
+        );
+        assert!(rendered.contains("Respect < |tag|> and Reasoning strength rules."));
+        assert!(rendered.contains("< image>"));
+        assert!(rendered.contains(r#"must adhere to the following json schema: {"type":"string"}"#));
+        assert!(rendered.contains(r#""additionalProperties": false"#));
+        assert!(rendered.contains("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., lookup)\", \"user\"."));
+        assert!(rendered.contains("<|start|>assistant to=self<|message|>Need to query lookup.<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=commentary<|message|>Checking now.<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">"));
+        assert!(rendered.contains("<atem:parameter name=\"number\">42</atem:parameter>"));
+        assert!(rendered.contains("<atem:parameter name=\"label\"> ok </atem:parameter>"));
+        assert!(rendered.contains("<|start|>tool lookup<|message|><tool_output name=\"lookup\">\nfound\n</tool_output><|eot|>"));
+
+        // StreamParser 1: Official HF `test_o200k_and_response_parser` trace streamed 1 char at a time.
+        let mut p1 = StreamParser::new("mg1".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
+        let mut out1 = Vec::new();
+        let stream1 = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>answer<|eot|>";
+        for ch in stream1.chars() {
+            p1.pending_text.push(ch);
+            assert!(!p1.drain(false, &mut out1));
+        }
+        assert!(!p1.drain(true, &mut out1));
+        let (mut think1, mut text1, mut calls1) = (String::new(), String::new(), Vec::new());
+        collect_chunks(&out1, &mut think1, &mut text1, &mut calls1);
+        assert_eq!(think1, "plan");
+        assert_eq!(text1, "answer");
+        assert!(calls1.is_empty());
+
+        // StreamParser 2: Thinking + commentary + parallel ATEM tool calls (multiline, preserved
+        // spaces on string-schema param, typed JSON scalars/arrays) streamed 1 char at a time.
+        let mut p2 = StreamParser::new("mg2".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
+        p2.set_tools(&tools);
+        let mut out2 = Vec::new();
+        let stream2 = concat!(
+            " to=self<|message|>Thinking step.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Running two calls.<|eom|>",
+            "<|start|>assistant to=lookup<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"lookup\">\n",
+            "<atem:parameter name=\"number\">42</atem:parameter>\n",
+            "<atem:parameter name=\"label\">  keep\nspaces  </atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eom|>",
+            "<|start|>assistant to=search<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"search\">\n",
+            "<atem:parameter name=\"tags\">[\"a\", \"b\"]</atem:parameter>\n",
+            "<atem:parameter name=\"exact\">true</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>",
+        );
+        for ch in stream2.chars() {
+            p2.pending_text.push(ch);
+            assert!(!p2.drain(false, &mut out2));
+        }
+        assert!(!p2.drain(true, &mut out2));
+        let (mut think2, mut text2, mut calls2) = (String::new(), String::new(), Vec::new());
+        collect_chunks(&out2, &mut think2, &mut text2, &mut calls2);
+        assert_eq!(think2, "Thinking step.");
+        assert_eq!(text2, "Running two calls.");
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[0].name, "lookup");
+        let a0: Value = serde_json::from_str(&calls2[0].arguments_json).unwrap();
+        assert_eq!(a0["number"], 42);
+        assert_eq!(a0["label"], "  keep\nspaces  ");
+        assert_eq!(calls2[1].name, "search");
+        let a1: Value = serde_json::from_str(&calls2[1].arguments_json).unwrap();
+        assert_eq!(a1["tags"], json!(["a", "b"]));
+        assert_eq!(a1["exact"], true);
+
+        // Reasoning-only assistant history turn (e.g. truncated while thinking) terminates
+        // with `<|eot|>` before a user turn (NOT `<|eom|>`), and `<|eom|>` before another assistant turn.
+        let trunc_conv = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Solve it.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning: "Half-finished thought".into(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Continue.".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                name: None,
+                tool_call_id: None,
+            },
+        ];
+        let (trunc_ids, _, _, _) = tok
+            .render_chat_multimodal(&trunc_conv, &[], "high", &RenderOptions::default(), None, &[])
+            .unwrap();
+        let trunc_rendered = tok.tokenizer.decode(&trunc_ids, false).unwrap();
+        assert!(
+            trunc_rendered.contains("<|start|>assistant to=self<|message|>Half-finished thought<|eot|><|start|>user"),
+            "reasoning-only assistant turn before user must close with <|eot|>: {trunc_rendered:?}"
+        );
+
+        // StreamParser EOF mid-MuseHeader (e.g. max_tokens hit before `<|message|>`) suppresses
+        // incomplete header fragments instead of leaking them as visible text.
+        for partial in [
+            " to=self",
+            " to=user<|mes",
+            " to=self<|message|>plan<|eom|><|start|>assistant",
+            " to=self<|message|>plan<|eom|><|start|>assistant to=user",
+            " to=self<|message|>plan<|eom|><|start|>ass",
+        ] {
+            let mut p = StreamParser::new("mgeof".into(), Vec::new(), Some(MUSE_HEADER_SENTINEL), true);
+            let mut out = Vec::new();
+            for ch in partial.chars() {
+                p.pending_text.push(ch);
+                assert!(!p.drain(false, &mut out));
+            }
+            assert!(!p.drain(true, &mut out));
+            let (mut th, mut tx, mut tc) = (String::new(), String::new(), Vec::new());
+            collect_chunks(&out, &mut th, &mut tx, &mut tc);
+            assert!(
+                tx.is_empty(),
+                "incomplete MuseHeader {partial:?} leaked text at EOF: {tx:?}"
+            );
+            assert!(tc.is_empty());
+            if partial.contains("plan") {
+                assert_eq!(th, "plan");
+            }
+        }
     }
 }

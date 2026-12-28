@@ -1182,11 +1182,7 @@ fn mistral5_wy_nax_gdp_and_sparse_mqa_match_serial_decode() {
     }
 }
 
-#[test]
-fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
-    // Regression test for Issue #16: 4-bit g64 MLX affine Qwen3.5 checkpoints must hit
-    // the single-command-buffer GpuQwen35 engine (1 Metal wait/token instead of hundreds)
-    // and match the exact CPU fallback across prefill + continuation decode.
+fn build_qwen35_u4_fixture() -> (Fixture, usize) {
     let f = Fixture::new();
     let hidden = 256usize;
     let inter = 512usize;
@@ -1306,6 +1302,15 @@ fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
         }
     }
     f.shard("model.safetensors", Value::Object(b.header), &b.bytes);
+    (f, vocab)
+}
+
+#[test]
+fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
+    // Regression test for Issue #16: 4-bit g64 MLX affine Qwen3.5 checkpoints must hit
+    // the single-command-buffer GpuQwen35 engine (1 Metal wait/token instead of hundreds)
+    // and match the exact CPU fallback across prefill + continuation decode.
+    let (f, vocab) = build_qwen35_u4_fixture();
 
     let prompt: Vec<u32> = (0..12).map(|i| (i * 5 + 1) as u32 % vocab as u32).collect();
 
@@ -2199,5 +2204,381 @@ fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
             sched_mtp.draft_stats().verified > 0,
             "{label}: expected concurrent Mistral 5 MTP scheduler to verify draft tokens"
         );
+    }
+}
+
+#[test]
+fn native_quant_safetensors_row_lookup_and_invalid_width_validation() {
+    use inferrax::quant::{QuantFormat, QuantMatrix};
+
+    let (rows, cols) = (4usize, 64usize);
+    let weights: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 17) % 19) as f32 - 9.0) * 0.125)
+        .collect();
+
+    for (mode, fmt, w_dtype, w_cols, s_cols) in [
+        ("nvfp4", QuantFormat::NvFp4, "U8", cols / 2, cols / 16),
+        ("mxfp4", QuantFormat::MxFp4, "U32", cols / 8, cols / 32),
+        ("mxfp8", QuantFormat::MxFp8, "U8", cols, cols / 32),
+    ] {
+        let qm = QuantMatrix::from_f32(fmt, rows, cols, &weights).unwrap();
+        let f = Fixture::new();
+        f.json("config.json", json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 1, "hidden_size": cols, "vocab_size": rows},
+            "quantization": {"mode": mode}
+        }));
+        let mut payload = Vec::new();
+        let layout = qm.layout();
+        let qbytes = qm.as_bytes();
+        let w_end = layout.data_bytes;
+        payload.extend_from_slice(&qbytes[..w_end]);
+        let s_start = payload.len();
+        payload.extend_from_slice(&qbytes[layout.scales_offset..layout.scales_offset + layout.scales_bytes]);
+        let s_end = payload.len();
+        let mut hdr = serde_json::Map::new();
+        hdr.insert("emb.weight".into(), json!({"dtype": w_dtype, "shape": [rows, w_cols], "data_offsets": [0, w_end]}));
+        hdr.insert("emb.scales".into(), json!({"dtype": "U8", "shape": [rows, s_cols], "data_offsets": [s_start, s_end]}));
+        if fmt == QuantFormat::NvFp4 {
+            let ts_start = payload.len();
+            payload.extend_from_slice(&qm.tensor_scale().to_le_bytes());
+            hdr.insert("emb.weight_scale_2".into(), json!({"dtype": "F32", "shape": [1], "data_offsets": [ts_start, payload.len()]}));
+        }
+        f.shard("model.safetensors", Value::Object(hdr), &payload);
+        let ckpt = f.open().unwrap();
+        let expected = qm.dequantize_f32();
+        for r in 0..rows {
+            let got = ckpt.row("emb", r).unwrap();
+            assert_eq!(got, &expected[r * cols..(r + 1) * cols], "native quant {mode} row {r} mismatch");
+        }
+    }
+
+    // Non-multiple column width (cols=16 for mxfp8 group=32) must be rejected cleanly.
+    let f = Fixture::new();
+    f.json("config.json", json!({
+        "model_type": "qwen4_moe",
+        "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 1, "hidden_size": 16, "vocab_size": 2},
+        "quantization": {"mode": "mxfp8"}
+    }));
+    f.shard("model.safetensors", json!({
+        "bad.weight": {"dtype": "U8", "shape": [2, 16], "data_offsets": [0, 32]},
+        "bad.scales": {"dtype": "U8", "shape": [2, 0], "data_offsets": [32, 32]}
+    }), &vec![0u8; 32]);
+    let ckpt = f.open().unwrap();
+    assert!(ckpt.row("bad", 0).is_err());
+}
+
+#[test]
+fn qwen35_gpu_ssd_prefix_persist_restore_and_adversarial_meta() {
+    use inferrax::kv_store::{KvStore, KvStoreConfig};
+
+    let (f, vocab) = build_qwen35_u4_fixture();
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 5 + 1) as u32 % vocab as u32).collect();
+    let split = 8usize;
+
+    // 1. GPU Qwen3.5 round-trip across simulated restart: bit-exact logits & greedy tokens
+    //    in BOTH FP32 and FP16 KV modes.
+    for kv_mode in [inferrax::KvCacheMode::Fp32, inferrax::KvCacheMode::Fp16] {
+        let mut ckpt = f.open().unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(kv_mode);
+
+        // Cold reference on GPU Qwen3.5.
+        let mut cold_dec = ckpt.decoder().unwrap();
+        cold_dec.advance(&prompt[..split]).unwrap();
+        cold_dec.advance(&prompt[split..prompt.len() - 1]).unwrap();
+        let cold_logits = cold_dec.step(*prompt.last().unwrap()).unwrap();
+        let mut cold_toks = vec![inferrax::greedy_token(&cold_logits).unwrap()];
+        let waits_before = ckpt.metal_waits();
+        for _ in 0..5 {
+            cold_toks.push(cold_dec.greedy(&[*cold_toks.last().unwrap()]).unwrap());
+        }
+        assert!(
+            ckpt.metal_waits() - waits_before <= 5,
+            "expected single-CB GPU Qwen3.5 path for {kv_mode:?}"
+        );
+
+        let cache_dir = Fixture::new();
+        let fp = ckpt.kv_fingerprint(cold_dec.context_limit(), "");
+        {
+            let store = KvStore::open(KvStoreConfig::new(cache_dir.0.clone(), 1 << 30), fp).unwrap();
+            let mut dec = ckpt.decoder().unwrap();
+            dec.advance(&prompt[..split]).unwrap();
+            dec.persist_prefix(&store, &prompt[..split], &[]).unwrap();
+            assert_eq!(store.stats().entries, 1);
+        }
+
+        // Fresh restart: reopen KvStore from disk headers only, restore into fresh GPU decoder.
+        let store = KvStore::open(KvStoreConfig::new(cache_dir.0.clone(), 1 << 30), fp).unwrap();
+        assert_eq!(store.stats().entries, 1);
+        assert_eq!(store.stats().bytes_read, 0);
+        let mut warm_dec = ckpt.decoder().unwrap();
+        let restored = warm_dec.restore_prefix(&store, &prompt, &[]).unwrap();
+        assert_eq!(restored, split);
+        warm_dec.advance(&prompt[split..prompt.len() - 1]).unwrap();
+        let warm_logits = warm_dec.step(*prompt.last().unwrap()).unwrap();
+        assert_eq!(
+            warm_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cold_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "GPU Qwen3.5 {kv_mode:?} SSD-restored logits must be bit-exact"
+        );
+        let mut warm_toks = vec![inferrax::greedy_token(&warm_logits).unwrap()];
+        for _ in 0..5 {
+            warm_toks.push(warm_dec.greedy(&[*warm_toks.last().unwrap()]).unwrap());
+        }
+        assert_eq!(warm_toks, cold_toks, "GPU Qwen3.5 {kv_mode:?} greedy tokens must be bit-exact");
+
+        // Regression: calling `restore_prefix` on a non-fresh decoder must fail cleanly
+        // WITHOUT deleting the valid SSD cache entry or poisoning the live decoder!
+        let pos_before = warm_dec.position();
+        assert!(warm_dec.restore_prefix(&store, &prompt, &[]).is_err());
+        assert_eq!(warm_dec.position(), pos_before, "non-fresh restore must not poison live decoder");
+        assert_eq!(store.stats().entries, 1, "non-fresh restore must not discard valid SSD entry");
+        assert_eq!(store.stats().corrupt, 0, "non-fresh restore must not count as corrupt");
+
+        // Regression: out-of-range ImageSpanKey in `persist_prefix` must be rejected up front.
+        let mut bad_img_dec = ckpt.decoder().unwrap();
+        bad_img_dec.advance(&prompt[..split]).unwrap();
+        let bad_key = inferrax::vision::ImageSpanKey { start: split - 1, n_tokens: 4, hash: 123 };
+        assert!(bad_img_dec.persist_prefix(&store, &prompt[..split], &[bad_key]).is_err());
+    }
+
+    // 2. Adversarial GPU Qwen3.5 metadata & payload validation (must reject before OOB/OOM).
+    let mut ckpt = f.open().unwrap();
+    ckpt.set_shared_cache_bytes(64 << 20);
+    ckpt.set_kv_cache(inferrax::KvCacheMode::Fp16);
+    let linear_bytes = (2 * 128 * 128 + 3 * (2 * 128 + 2 * 128) + 3 * 2 * 128) * 4;
+    let gqa_copy = split * (2 * 1 * 128 * 2); // 8 * 512 = 4096
+    let gqa_total = 16 * (2 * 1 * 128 * 2); // 8192
+
+    let encode_gpu_meta = |tag: u8, layers: &[(bool, u32, usize, usize)], trail: &[u8]| -> Vec<u8> {
+        let mut m = Vec::new();
+        m.push(tag);
+        m.extend_from_slice(&0i32.to_le_bytes());
+        m.extend_from_slice(&(layers.len() as u64).to_le_bytes());
+        for &(is_lin, qk, total, copy) in layers {
+            m.push(is_lin as u8);
+            m.extend_from_slice(&qk.to_le_bytes());
+            m.extend_from_slice(&(total as u64).to_le_bytes());
+            m.extend_from_slice(&(copy as u64).to_le_bytes());
+        }
+        m.extend_from_slice(trail);
+        m
+    };
+
+    let gpu_cases: Vec<(&str, u32, Vec<u8>, Vec<Vec<u8>>)> = vec![
+        (
+            "linear total=4 copy=4 (stale pool leak)",
+            6,
+            encode_gpu_meta(1, &[(true, 0, 4, 4), (false, 0, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; 4], vec![0u8; gqa_copy]],
+        ),
+        (
+            "linear total=100GiB (OOM)",
+            6,
+            encode_gpu_meta(1, &[(true, 0, 100 << 30, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "gqa total=0 copy=0 (uninitialized rows)",
+            6,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, 0, 0)], &[]),
+            vec![vec![0u8; linear_bytes]],
+        ),
+        (
+            "gqa total=4 copy=4 (< pos*token_bytes)",
+            6,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, 4, 4)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; 4]],
+        ),
+        (
+            "gqa total=100GiB (OOM)",
+            6,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, 100 << 30, gqa_copy)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "buffer_lens[0]=4 while meta copy=linear_bytes",
+            6,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; 4], vec![0u8; gqa_copy]],
+        ),
+        (
+            "buffer_lens[1]=4 while meta copy=gqa_copy",
+            6,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; 4]],
+        ),
+        (
+            "invalid linear qk_slot=5",
+            6,
+            encode_gpu_meta(1, &[(true, 5, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "invalid full-attn qk_slot=1",
+            6,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 1, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "wrong architecture kind=1 (DeepSeek)",
+            1,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "wrong meta tag (CPU tag on GPU decoder)",
+            6,
+            encode_gpu_meta(2, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "trailing garbage bytes in meta",
+            6,
+            encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[0xAB]),
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "positive rope_delta=+1",
+            6,
+            {
+                let mut m = encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]);
+                m[1..5].copy_from_slice(&1i32.to_le_bytes());
+                m
+            },
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+        (
+            "extreme negative rope_delta=i32::MIN",
+            6,
+            {
+                let mut m = encode_gpu_meta(1, &[(true, 0, linear_bytes, linear_bytes), (false, 0, gqa_total, gqa_copy)], &[]);
+                m[1..5].copy_from_slice(&i32::MIN.to_le_bytes());
+                m
+            },
+            vec![vec![0u8; linear_bytes], vec![0u8; gqa_copy]],
+        ),
+    ];
+
+    for (label, kind, meta, bufs) in gpu_cases {
+        let dir = Fixture::new();
+        let fp = ckpt.kv_fingerprint(128, "");
+        let store = KvStore::open(KvStoreConfig::new(dir.0.clone(), 1 << 30), fp).unwrap();
+        assert!(store.submit(prompt[..split].to_vec(), Vec::new(), kind, meta, Box::new(bufs), false));
+        store.flush();
+        let mut dec = ckpt.decoder().unwrap();
+        assert!(dec.restore_prefix(&store, &prompt, &[]).is_err(), "GPU case `{label}` must be rejected");
+        assert_eq!(store.stats().entries, 0, "GPU case `{label}` must discard invalid entry");
+        assert_eq!(store.stats().corrupt, 1, "GPU case `{label}` must increment corrupt");
+    }
+
+    // 3. CPU Qwen3.5 round-trip & adversarial CPU meta validation (wrong sizes / NaN must reject cleanly).
+    let mut cpu_ckpt = f.open().unwrap();
+    cpu_ckpt.set_shared_cache_bytes(0);
+    {
+        let dir = Fixture::new();
+        let fp = cpu_ckpt.kv_fingerprint(128, "");
+        let store = KvStore::open(KvStoreConfig::new(dir.0.clone(), 1 << 30), fp).unwrap();
+        let mut cold_dec = cpu_ckpt.decoder().unwrap();
+        cold_dec.advance(&prompt[..split]).unwrap();
+        cold_dec.persist_prefix(&store, &prompt[..split], &[]).unwrap();
+        cold_dec.advance(&prompt[split..prompt.len() - 1]).unwrap();
+        let cold_logits = cold_dec.step(*prompt.last().unwrap()).unwrap();
+
+        let mut warm_dec = cpu_ckpt.decoder().unwrap();
+        assert_eq!(warm_dec.restore_prefix(&store, &prompt, &[]).unwrap(), split);
+        warm_dec.advance(&prompt[split..prompt.len() - 1]).unwrap();
+        let warm_logits = warm_dec.step(*prompt.last().unwrap()).unwrap();
+        assert_eq!(
+            warm_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cold_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    let push_f32s = |m: &mut Vec<u8>, xs: &[f32]| {
+        m.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+        for &v in xs {
+            m.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let encode_cpu_meta = |hist: &[f32], mem: &[f32], keys: &[f32], vals: &[f32], qsa_k: &[f32]| -> Vec<u8> {
+        let mut m = Vec::new();
+        m.push(2); // Q35_META_CPU
+        m.extend_from_slice(&0i32.to_le_bytes());
+        m.extend_from_slice(&2u64.to_le_bytes());
+        m.push(0); // Linear
+        push_f32s(&mut m, hist);
+        push_f32s(&mut m, mem);
+        m.push(1); // Full
+        push_f32s(&mut m, keys);
+        push_f32s(&mut m, vals);
+        push_f32s(&mut m, qsa_k);
+        m.extend_from_slice(&0u64.to_le_bytes()); // qsa_raw_mrope len
+        push_f32s(&mut m, &[]); // qsa_block_k
+        m
+    };
+    let good_hist = vec![0.0f32; 3 * (2 * 128 + 2 * 128)];
+    let good_mem = vec![0.0f32; 2 * 128 * 128];
+    let good_kv = vec![0.0f32; split * 128];
+    let mut nan_mem = good_mem.clone();
+    nan_mem[7] = f32::NAN;
+
+    let cpu_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("wrong history len", encode_cpu_meta(&[0.0; 10], &good_mem, &good_kv, &good_kv, &[])),
+        ("wrong memory len", encode_cpu_meta(&good_hist, &[0.0; 10], &good_kv, &good_kv, &[])),
+        ("NaN in memory", encode_cpu_meta(&good_hist, &nan_mem, &good_kv, &good_kv, &[])),
+        ("wrong keys len", encode_cpu_meta(&good_hist, &good_mem, &[0.0; 4], &good_kv, &[])),
+        ("unexpected qsa_raw_k", encode_cpu_meta(&good_hist, &good_mem, &good_kv, &good_kv, &[1.0; 4])),
+    ];
+    for (label, meta) in cpu_cases {
+        let dir = Fixture::new();
+        let fp = cpu_ckpt.kv_fingerprint(128, "");
+        let store = KvStore::open(KvStoreConfig::new(dir.0.clone(), 1 << 30), fp).unwrap();
+        assert!(store.submit(prompt[..split].to_vec(), Vec::new(), 6, meta, Box::new(Vec::<Vec<u8>>::new()), false));
+        store.flush();
+        let mut dec = cpu_ckpt.decoder().unwrap();
+        assert!(dec.restore_prefix(&store, &prompt, &[]).is_err(), "CPU case `{label}` must be rejected");
+        assert_eq!(store.stats().entries, 0, "CPU case `{label}` must discard invalid entry");
+        assert_eq!(store.stats().corrupt, 1, "CPU case `{label}` must increment corrupt");
+    }
+
+    // 4. GPU Qwen3.5 Scheduler with tight `queue_bytes`: a long prompt whose GPU export
+    //    exceeds `queue_bytes` must NOT poison `disk_last_export` and block a smaller prompt.
+    {
+        use inferrax::scheduler::Scheduler;
+        let dir = Fixture::new();
+        // linear_bytes = 140_288; FP16 GQA = 512 B/tok.
+        // 4-tok prompt export ≈ 142_384 B; 40-tok prompt export ≈ 160_816 B.
+        let mut cfg = KvStoreConfig::new(dir.0.clone(), 1 << 30);
+        cfg.queue_bytes = 150_000;
+        let mut sched = Scheduler::new(&ckpt, 1, 64).unwrap();
+        sched.set_prefix_cache_capacity(0);
+        sched.set_disk_min_tokens(1);
+        sched.open_disk_cache(cfg).unwrap();
+
+        let long_p: Vec<u32> = (0..40).map(|i| (i * 3 + 1) as u32 % vocab as u32).collect();
+        let short_p: Vec<u32> = (0..4).map(|i| (i * 5 + 2) as u32 % vocab as u32).collect();
+        sched.submit("big", long_p, 1).unwrap();
+        while !sched.is_empty() {
+            for e in sched.tick().unwrap() {
+                assert!(e.error.is_none());
+            }
+        }
+        sched.flush_disk_cache();
+        let st1 = sched.prefix_cache_stats().disk.unwrap();
+        assert_eq!(st1.writes, 0, "oversized GPU export must be skipped by queue_bytes");
+        assert!(st1.write_skips >= 1);
+
+        sched.submit("small", short_p.clone(), 1).unwrap();
+        while !sched.is_empty() {
+            for e in sched.tick().unwrap() {
+                assert!(e.error.is_none());
+            }
+        }
+        sched.flush_disk_cache();
+        let st2 = sched.prefix_cache_stats().disk.unwrap();
+        assert!(st2.writes >= 1, "smaller GPU prompt must still persist after queue_bytes skip: {st2:?}");
+        assert!(sched.kv_store().unwrap().lookup(&[short_p[0], short_p[1], short_p[2], short_p[3], 0], &[]).is_some());
     }
 }

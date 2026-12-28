@@ -122,7 +122,7 @@ pub fn parse_byte_size(flag: &str, raw: &str, default_unit_mib: bool) -> Result<
     };
 
     if num_str.contains('.') {
-        if !allow_fraction {
+        if !allow_fraction || num_str.starts_with('-') {
             return Err(format!("invalid {flag} size: '{raw}'"));
         }
         let f: f64 = num_str
@@ -131,7 +131,9 @@ pub fn parse_byte_size(flag: &str, raw: &str, default_unit_mib: bool) -> Result<
             .filter(|v: &f64| v.is_finite() && *v >= 0.0)
             .ok_or_else(|| format!("invalid {flag} size: '{raw}'"))?;
         let scaled = (f * mult as f64).round();
-        if !scaled.is_finite() || scaled > u64::MAX as f64 {
+        // `u64::MAX as f64` rounds up to 2^64 (18446744073709551616.0) in IEEE 754,
+        // so any value `>= u64::MAX as f64` overflows `u64`.
+        if !scaled.is_finite() || scaled < 0.0 || scaled >= (u64::MAX as f64) {
             return Err(format!("{flag} size overflows: '{raw}'"));
         }
         Ok(scaled as u64)
@@ -175,7 +177,7 @@ fn split_flag(tok: &str) -> (&str, Option<&str>) {
     (tok, None)
 }
 
-fn parse_bool_flag(flag: &str, eq_val: Option<&str>) -> Result<bool, String> {
+pub fn parse_bool_flag(flag: &str, eq_val: Option<&str>) -> Result<bool, String> {
     match eq_val {
         None => Ok(true),
         Some(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -240,6 +242,9 @@ pub struct ServeArgs {
     pub draft_clip: Option<f32>,
     pub default_thinking: String,
     pub prefix_cache_entries: usize,
+    pub prefix_cache_dir: Option<PathBuf>,
+    pub prefix_cache_disk_bytes: u64,
+    pub prefix_cache_min_tokens: usize,
     pub kv_cache: KvCacheMode,
     pub target_quant: Option<QuantFormat>,
     pub act_quant: ActQuantMode,
@@ -269,15 +274,19 @@ impl ServeArgs {
         cfg.max_sequences = self.max_sequences;
         cfg.max_model_len = self.max_model_len;
         cfg.token_budget = self.token_budget;
-        cfg.lookahead = if self.no_draft { 0 } else { self.lookahead };
+        let disable_draft = self.no_draft || (self.lookahead_explicit && self.lookahead == 0);
+        cfg.lookahead = if disable_draft { 0 } else { self.lookahead };
         cfg.lookahead_explicit = self.lookahead_explicit || self.no_draft;
-        cfg.draft_dir = if self.no_draft { None } else { resolved_draft };
+        cfg.draft_dir = if disable_draft { None } else { resolved_draft };
         cfg.lora_dir = self.lora.clone();
         cfg.draft_format = self.draft_format;
         cfg.draft_format_explicit = self.draft_format_explicit;
         cfg.draft_clip = self.draft_clip;
         cfg.default_thinking = self.default_thinking.clone();
         cfg.prefix_cache_entries = self.prefix_cache_entries;
+        cfg.prefix_cache_dir = self.prefix_cache_dir.clone();
+        cfg.prefix_cache_disk_bytes = self.prefix_cache_disk_bytes;
+        cfg.prefix_cache_min_tokens = self.prefix_cache_min_tokens;
         cfg.kv_cache = self.kv_cache;
         cfg.target_quant = self.target_quant;
         cfg.act_quant = self.act_quant;
@@ -305,6 +314,10 @@ pub struct ChatArgs {
     pub draft_clip: Option<f32>,
     pub thinking: String,
     pub system_prompt: Option<String>,
+    pub prefix_cache_entries: usize,
+    pub prefix_cache_dir: Option<PathBuf>,
+    pub prefix_cache_disk_bytes: u64,
+    pub prefix_cache_min_tokens: usize,
     pub target_quant: Option<QuantFormat>,
     pub act_quant: ActQuantMode,
     pub revision: Option<String>,
@@ -349,6 +362,20 @@ pub struct InspectArgs {
     pub offline: bool,
 }
 
+/// Subcommand for `inferrax cache`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheAction {
+    Status,
+    Clear,
+}
+
+/// Parsed options for `inferrax cache <status|clear>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheArgs {
+    pub action: CacheAction,
+    pub dir: Option<PathBuf>,
+}
+
 /// Top-level parsed CLI command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CliCommand {
@@ -356,6 +383,7 @@ pub enum CliCommand {
     Version,
     Bench { small: bool },
     Inspect(InspectArgs),
+    Cache(CacheArgs),
     Serve(ServeArgs),
     Chat(ChatArgs),
     Pack(PackArgs),
@@ -425,6 +453,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
         "pack" | "convert" => parse_pack_args(&raw_args[1..]).map(CliCommand::Pack),
         "push" => parse_push_args(&raw_args[1..]).map(CliCommand::Push),
         "inspect" => parse_inspect_args(&raw_args[1..]).map(CliCommand::Inspect),
+        "cache" => parse_cache_args(&raw_args[1..]).map(CliCommand::Cache),
         "decode" | "generate" | "bench-decode" | "batch" | "bench-batch" => {
             if raw_args.len() < 2 {
                 return Err(format!("Usage: inferrax {first} <MODEL> ..."));
@@ -432,9 +461,33 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
             let slice = &raw_args[1..];
             let mut model: Option<String> = None;
             let mut rest: Vec<String> = Vec::with_capacity(slice.len());
+            let mut first_pos_idx: Option<usize> = None;
             let mut i = 0;
+            let mut after_sep = false;
             while i < slice.len() {
                 let tok = slice[i].as_str();
+                if after_sep {
+                    if first_pos_idx.is_none() {
+                        first_pos_idx = Some(rest.len());
+                    }
+                    rest.push(slice[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if tok == "--" {
+                    after_sep = true;
+                    rest.push(slice[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if !tok.starts_with('-') {
+                    if first_pos_idx.is_none() {
+                        first_pos_idx = Some(rest.len());
+                    }
+                    rest.push(slice[i].clone());
+                    i += 1;
+                    continue;
+                }
                 let (flag, eq_val) = split_flag(tok);
                 if matches!(flag, "--model" | "-m") {
                     if model.is_some() {
@@ -445,13 +498,34 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliCommand, String> {
                     i += 1;
                     continue;
                 }
+                let takes_value = eq_val.is_none()
+                    && matches!(
+                        flag,
+                        "--quant"
+                            | "--model-format"
+                            | "--act-quant"
+                            | "--kv-cache"
+                            | "--max-model-len"
+                            | "--revision"
+                            | "--expert-cache-mib"
+                            | "--expert-cap"
+                            | "--shared-cache-mib"
+                            | "--lookahead"
+                            | "--draft"
+                            | "--draft-format"
+                            | "--draft-clip"
+                    );
                 rest.push(slice[i].clone());
+                if takes_value && i + 1 < slice.len() {
+                    i += 1;
+                    rest.push(slice[i].clone());
+                }
                 i += 1;
             }
             let (model, rest) = if let Some(m) = model {
                 (m, rest)
-            } else if !rest.is_empty() && !rest[0].starts_with('-') {
-                let m = rest.remove(0);
+            } else if let Some(pos) = first_pos_idx {
+                let m = rest.remove(pos);
                 (m, rest)
             } else {
                 return Err(format!("Usage: inferrax {first} <MODEL> ..."));
@@ -519,7 +593,10 @@ fn parse_serve_args_with_harness(
     let mut draft_format_explicit = false;
     let mut draft_clip: Option<f32> = None;
     let mut default_thinking: Option<String> = None;
-    let mut prefix_cache_entries: usize = 4;
+    let mut prefix_cache_entries: usize = 1;
+    let mut prefix_cache_dir: Option<PathBuf> = None;
+    let mut prefix_cache_disk_bytes: u64 = crate::kv_store::DEFAULT_DISK_CAP;
+    let mut prefix_cache_min_tokens: usize = crate::scheduler::DEFAULT_DISK_MIN_TOKENS;
     let mut kv_cache = KvCacheMode::Fp16;
     let mut target_quant: Option<QuantFormat> = None;
     let mut act_quant = ActQuantMode::Auto;
@@ -639,6 +716,39 @@ fn parse_serve_args_with_harness(
                     .parse()
                     .map_err(|_| format!("invalid --prefix-cache-entries: {val}"))?;
             }
+            "--prefix-cache-dir" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                if val.is_empty() {
+                    return Err("--prefix-cache-dir cannot be empty".into());
+                }
+                prefix_cache_dir = Some(PathBuf::from(val));
+            }
+            "--prefix-cache-disk-size" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                prefix_cache_disk_bytes = parse_byte_size(flag, val, false)?;
+            }
+            "--prefix-cache-disk-gb" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("invalid {flag} size: '{val}'"));
+                }
+                let with_unit = if trimmed.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}g")
+                };
+                prefix_cache_disk_bytes = parse_byte_size(flag, &with_unit, false)?;
+            }
+            "--no-disk-cache" => {
+                if parse_bool_flag(flag, eq_val)? {
+                    prefix_cache_disk_bytes = 0;
+                }
+            }
+            "--prefix-cache-min-tokens" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                prefix_cache_min_tokens = parse_token_count(flag, val, i32::MAX as usize)?;
+            }
             "--kv-cache" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 kv_cache = KvCacheMode::parse(val)?;
@@ -697,6 +807,9 @@ fn parse_serve_args_with_harness(
         draft_clip,
         default_thinking,
         prefix_cache_entries,
+        prefix_cache_dir,
+        prefix_cache_disk_bytes,
+        prefix_cache_min_tokens,
         kv_cache,
         target_quant,
         act_quant,
@@ -727,6 +840,10 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
     let mut draft_clip: Option<f32> = None;
     let mut thinking = "high".to_owned();
     let mut system_prompt: Option<String> = None;
+    let mut prefix_cache_entries: usize = 1;
+    let mut prefix_cache_dir: Option<PathBuf> = None;
+    let mut prefix_cache_disk_bytes: u64 = crate::kv_store::DEFAULT_DISK_CAP;
+    let mut prefix_cache_min_tokens: usize = crate::scheduler::DEFAULT_DISK_MIN_TOKENS;
     let mut target_quant: Option<QuantFormat> = None;
     let mut act_quant = ActQuantMode::Auto;
     let mut revision: Option<String> = None;
@@ -815,6 +932,45 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 kv_cache = KvCacheMode::parse(val)?;
             }
+            "--prefix-cache-entries" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                prefix_cache_entries = val
+                    .parse()
+                    .map_err(|_| format!("invalid --prefix-cache-entries: {val}"))?;
+            }
+            "--prefix-cache-dir" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                if val.is_empty() {
+                    return Err("--prefix-cache-dir cannot be empty".into());
+                }
+                prefix_cache_dir = Some(PathBuf::from(val));
+            }
+            "--prefix-cache-disk-size" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                prefix_cache_disk_bytes = parse_byte_size(flag, val, false)?;
+            }
+            "--prefix-cache-disk-gb" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("invalid {flag} size: '{val}'"));
+                }
+                let with_unit = if trimmed.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}g")
+                };
+                prefix_cache_disk_bytes = parse_byte_size(flag, &with_unit, false)?;
+            }
+            "--no-disk-cache" => {
+                if parse_bool_flag(flag, eq_val)? {
+                    prefix_cache_disk_bytes = 0;
+                }
+            }
+            "--prefix-cache-min-tokens" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                prefix_cache_min_tokens = parse_token_count(flag, val, i32::MAX as usize)?;
+            }
             "--quant" | "--model-format" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
@@ -859,6 +1015,10 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
         draft_clip,
         thinking,
         system_prompt,
+        prefix_cache_entries,
+        prefix_cache_dir,
+        prefix_cache_disk_bytes,
+        prefix_cache_min_tokens,
         target_quant,
         act_quant,
         revision,
@@ -1100,4 +1260,38 @@ pub fn parse_inspect_args(raw: &[String]) -> Result<InspectArgs, String> {
         revision,
         offline,
     })
+}
+
+pub fn parse_cache_args(raw: &[String]) -> Result<CacheArgs, String> {
+    if raw.is_empty() {
+        return Err("Usage: inferrax cache <status|clear> [--dir <PATH>]".into());
+    }
+    let action = match raw[0].as_str() {
+        "status" => CacheAction::Status,
+        "clear" => CacheAction::Clear,
+        other => {
+            return Err(format!(
+                "unknown cache subcommand '{other}' (expected 'status' or 'clear')"
+            ));
+        }
+    };
+    let args = &raw[1..];
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        let (flag, eq_val) = split_flag(tok);
+        match flag {
+            "--dir" | "--prefix-cache-dir" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                if val.is_empty() {
+                    return Err(format!("{flag} cannot be empty"));
+                }
+                dir = Some(PathBuf::from(val));
+            }
+            other => return Err(format!("unknown cache option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(CacheArgs { action, dir })
 }

@@ -17,9 +17,9 @@ inline float v_read_val(device const uchar *base, ulong idx, uint dtype) {
 }
 
 inline half v_read_half(device const uchar *base, ulong idx, uint dtype) {
-    if (dtype == 0u) return half(reinterpret_cast<device const float *>(base)[idx]);
+    if (dtype == 0u) return half(clamp(reinterpret_cast<device const float *>(base)[idx], -65504.0f, 65504.0f));
     if (dtype == 1u) return reinterpret_cast<device const half *>(base)[idx];
-    return half(v_unpack_bf16(reinterpret_cast<device const ushort *>(base)[idx]));
+    return half(clamp(v_unpack_bf16(reinterpret_cast<device const ushort *>(base)[idx]), -65504.0f, 65504.0f));
 }
 
 inline float v_gelu_tanh(float x) {
@@ -160,7 +160,7 @@ kernel void vision_gemm_bias(device const float *x [[buffer(0)]],
             uint gm = m0 + r;
             uint gn = n0 + r;
             uint gk = k0 + c;
-            A_tg[idx] = (gm < p.m && gk < p.k) ? half(x[ulong(gm) * p.k + gk]) : half(0.0h);
+            A_tg[idx] = (gm < p.m && gk < p.k) ? half(clamp(x[ulong(gm) * p.k + gk], -65504.0f, 65504.0f)) : half(0.0h);
             W_tg[idx] = (gn < p.n && gk < p.k) ? v_read_half(w, ulong(gn) * p.k + gk, p.w_dtype) : half(0.0h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

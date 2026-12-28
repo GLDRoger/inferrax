@@ -469,3 +469,625 @@ fn scheduler_multi_checkpoint_rollback_preserves_earlier_snapshots_and_cancel_ca
     assert!(l6.miss_cached_len >= 5);
     let _ = drain(&mut s);
 }
+
+#[test]
+fn scheduler_max_model_len_error_reports_exact_limit_and_concurrent_checkpoints_work() {
+    let f = Fixture::new(32, &[], false);
+    let c = f.open();
+    let mut s = Scheduler::with_options(&c, None, SchedulerOptions {
+        max_sequences: 2,
+        token_budget: 16,
+        lookahead: 0,
+        max_model_len: Some(6),
+        prefix_cache_entries: 2,
+    }).unwrap();
+
+    // 1. Prompt exceeding max_model_len=6 must report `max_model_len=6`, NOT `max_model_len=7`.
+    let err = s.submit("too_long", vec![0; 7], 1).unwrap_err();
+    assert!(err.contains("max_model_len=6"), "unexpected error: {err}");
+    assert!(!err.contains("max_model_len=7"), "off-by-one reported limit: {err}");
+
+    // Prompt equal to max_model_len=6 succeeds and emits 1 final token.
+    s.submit("exact", vec![0, 1, 0, 1, 0, 1], 4).unwrap();
+    let exact_ev = drain(&mut s);
+    assert_eq!(exact_ev.len(), 1);
+    assert!(exact_ev[0].finished && exact_ev[0].error.is_none());
+
+    // 2. Concurrent checkpoint capture: submit a peer alongside a multi-checkpoint request
+    // so both are in the same tick (`plan.len() == 2`). The semantic checkpoint at pos 3
+    // MUST still be captured and reused on a later rewind!
+    let mut s2 = Scheduler::with_options(&c, None, SchedulerOptions {
+        max_sequences: 2,
+        token_budget: 16,
+        lookahead: 0,
+        max_model_len: Some(32),
+        prefix_cache_entries: 2,
+    }).unwrap();
+    s2.submit("peer", vec![1, 1], 1).unwrap();
+    let p1 = vec![0, 1, 0, 1, 1, 0];
+    s2.submit_with_checkpoints("main", p1, 2, &[3]).unwrap();
+    let _ = drain(&mut s2);
+
+    // Rewind to checkpoint 3 (mutated at index 3) must hit cached_tokens == 3 and match fresh.
+    let p2 = vec![0, 1, 0, 0, 1];
+    let mut fresh = Scheduler::new(&c, 1, 16).unwrap();
+    fresh.submit("ref", p2.clone(), 3).unwrap();
+    let expected: Vec<u32> = drain(&mut fresh).into_iter().filter_map(|e| e.token).collect();
+
+    let lookup = s2.submit_with_checkpoints("t2", p2, 3, &[3]).unwrap();
+    assert_eq!(lookup.cached_tokens, 3, "concurrent checkpoint at pos 3 must be captured");
+    let actual: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(actual, expected);
+
+    // 3. Extra stop IDs registered via `add_stop_ids` halt generation immediately.
+    let mut s3 = Scheduler::new(&c, 1, 8).unwrap();
+    s3.add_stop_ids(&[0]);
+    s3.submit("stop0", vec![0, 1], 10).unwrap();
+    let ev3 = drain(&mut s3);
+    assert_eq!(ev3.len(), 1);
+    assert_eq!(ev3[0].token, Some(0));
+    assert!(ev3[0].finished);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (zero-RAM tier, cross-restart reuse).
+// ---------------------------------------------------------------------------
+
+struct DiskDir(PathBuf);
+impl DiskDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!("emlx-sched-disk-{tag}-{}-{}",
+            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&p);
+        Self(p)
+    }
+    fn files(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for sub in fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            for f in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+                if f.path().extension().and_then(|e| e.to_str()) == Some("kvcache") {
+                    out.push(f.path());
+                }
+            }
+        }
+        out
+    }
+}
+impl Drop for DiskDir {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn disk_scheduler<'a>(c: &'a Checkpoint, dir: &DiskDir, ram_entries: usize) -> Scheduler<'a> {
+    let mut s = Scheduler::new(c, 1, 16).unwrap();
+    s.set_prefix_cache_capacity(ram_entries);
+    s.set_disk_min_tokens(1);
+    s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+    s
+}
+
+fn cold(c: &Checkpoint, prompt: &[u32], max_new: usize) -> Vec<u32> {
+    let mut s = Scheduler::new(c, 1, 16).unwrap();
+    s.submit("ref", prompt.to_vec(), max_new).unwrap();
+    let events = drain(&mut s);
+    assert!(events.iter().all(|e| e.error.is_none()));
+    events.into_iter().filter_map(|e| e.token).collect()
+}
+
+#[test]
+fn scheduler_ssd_prefix_cache_restores_across_restart_bit_for_bit() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("restart");
+    let p1 = vec![0, 1, 0, 1, 1, 0];
+    // Server #1 (pure SSD mode: zero RAM prefix entries).
+    let out1 = {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        let l = s.submit_with_checkpoints("t1", p1.clone(), 3, &[2]).unwrap();
+        assert_eq!(l.cached_tokens, 0);
+        let out: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c, &p1, 3));
+        s.flush_disk_cache();
+        let st = s.prefix_cache_stats();
+        assert_eq!(st.entries, 0, "no warm decoder kept in RAM");
+        assert_eq!(st.hits, 0);
+        assert_eq!(st.misses, 1, "cold miss in SSD-only mode must increment prefix_misses");
+        let disk = st.disk.unwrap();
+        // system checkpoint (2), prompt end (6) and turn end (8 = prompt + 2 fed outputs).
+        assert_eq!(disk.entries, 3, "{disk:?}");
+        assert_eq!(disk.misses, 1);
+        out
+    };
+    assert_eq!(dir.files().len(), 3);
+
+    // Server #2: brand-new scheduler + store on the same directory.
+    let mut s = disk_scheduler(&c, &dir, 0);
+    assert_eq!(s.prefix_cache_stats().disk.unwrap().entries, 3);
+    // Turn 2 extends turn 1's full fed history.
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&out1[..2]);
+    p2.push(1);
+    let l2 = s.submit_with_checkpoints("t2", p2.clone(), 4, &[2, 6]).unwrap();
+    assert_eq!((l2.cached_tokens, l2.disk_tokens), (8, 8));
+    let out2: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out2, cold(&c, &p2, 4), "SSD-restored output must match cold prefill bit-for-bit");
+
+    // Turn 3: previous assistant output stripped (diverges at turn 1's prompt end).
+    let mut p3 = p1.clone();
+    p3.extend_from_slice(&[if out1[0] == 0 { 1 } else { 0 }, 1, 0]);
+    let l3 = s.submit_with_checkpoints("t3", p3.clone(), 3, &[2, 6]).unwrap();
+    assert_eq!(l3.disk_tokens, 6);
+    let out3: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out3, cold(&c, &p3, 3));
+
+    // Branch: shares only the system checkpoint.
+    let p4 = vec![0, 1, 1, 1, 0, 1];
+    let l4 = s.submit_with_checkpoints("t4", p4.clone(), 3, &[2]).unwrap();
+    assert_eq!(l4.disk_tokens, 2);
+    let out4: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out4, cold(&c, &p4, 3));
+    let disk = s.prefix_cache_stats().disk.unwrap();
+    assert_eq!(disk.hits, 3);
+    assert_eq!(disk.tokens_restored, 8 + 6 + 2);
+    assert_eq!(disk.corrupt, 0);
+}
+
+#[test]
+fn scheduler_ssd_prefix_cache_corrupt_files_and_mismatched_runtime_fall_back_to_prefill() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("corrupt");
+    let p1 = vec![0, 1, 0, 1, 1, 0, 1, 1];
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        s.submit_with_checkpoints("t1", p1.clone(), 2, &[3]).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+    }
+    let files = dir.files();
+    assert!(files.len() >= 2);
+    // Flip a byte inside every snapshot: header, body or payload.
+    for (i, p) in files.iter().enumerate() {
+        let mut b = fs::read(p).unwrap();
+        let at = match i % 3 { 0 => 20, 1 => 140, _ => b.len() - 3 };
+        b[at] ^= 0x10;
+        fs::write(p, b).unwrap();
+    }
+    let mut p2 = p1.clone();
+    p2.push(0);
+    let mut s = disk_scheduler(&c, &dir, 0);
+    let l = s.submit_with_checkpoints("t2", p2.clone(), 3, &[3]).unwrap();
+    assert_eq!(l.cached_tokens, 0, "corrupt snapshots must never be restored");
+    let events = drain(&mut s);
+    assert!(events.iter().all(|e| e.error.is_none()), "corruption must not fail the request");
+    let out: Vec<u32> = events.into_iter().filter_map(|e| e.token).collect();
+    assert_eq!(out, cold(&c, &p2, 3));
+    s.flush_disk_cache();
+    for p in &files {
+        assert!(!p.exists() || inferrax::kv_store::read_header(p).is_ok(), "corrupt file {p:?} left behind");
+    }
+
+    // A different runtime configuration (KV precision / context geometry) never hits.
+    let mut c16 = f.open();
+    c16.set_kv_cache(inferrax::KvCacheMode::Fp16);
+    let mut s16 = disk_scheduler(&c16, &dir, 0);
+    let l16 = s16.submit_with_cache("k16", p2.clone(), 2).unwrap();
+    assert_eq!(l16, 0);
+    let _ = drain(&mut s16);
+    let f32ctx = Fixture::new(32, &[], false);
+    let c32 = f32ctx.open();
+    let mut s32 = disk_scheduler(&c32, &dir, 0);
+    assert_eq!(s32.submit_with_cache("ctx", p2, 2).unwrap(), 0);
+    let _ = drain(&mut s32);
+}
+
+#[test]
+fn scheduler_ssd_tier_complements_ram_tier_and_spills_on_eviction() {
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("tiers");
+    let mut s = disk_scheduler(&c, &dir, 1);
+    s.set_disk_min_gain(1);
+    let pa = vec![0, 1, 0, 0, 1];
+    s.submit("a", pa.clone(), 2).unwrap();
+    let out_a: Vec<u32> = drain(&mut s).into_iter().filter_map(|e| e.token).collect();
+    // Hot RAM hit for the immediate continuation (no SSD read).
+    let mut pa2 = pa.clone();
+    pa2.push(out_a[0]);
+    pa2.push(1);
+    let l = s.submit_with_checkpoints("a2", pa2.clone(), 2, &[]).unwrap();
+    assert_eq!((l.cached_tokens, l.disk_tokens), (6, 0));
+    assert_eq!(drain(&mut s).into_iter().filter_map(|e| e.token).collect::<Vec<_>>(), cold(&c, &pa2, 2));
+    // An unrelated conversation evicts the single RAM slot (spilled to SSD).
+    let pb = vec![1, 1, 1, 0];
+    s.submit("b", pb, 2).unwrap();
+    let _ = drain(&mut s);
+    s.flush_disk_cache();
+    assert_eq!(s.prefix_cache_stats().entries, 1);
+    // Returning to conversation A is served from SSD.
+    let mut pa3 = pa2.clone();
+    pa3.push(0);
+    let l3 = s.submit_with_checkpoints("a3", pa3.clone(), 2, &[]).unwrap();
+    assert!(l3.disk_tokens >= pa.len(), "{l3:?}");
+    assert_eq!(drain(&mut s).into_iter().filter_map(|e| e.token).collect::<Vec<_>>(), cold(&c, &pa3, 2));
+    // Clearing the disk tier removes every file.
+    s.flush_disk_cache();
+    let (n, _) = s.clear_disk_cache();
+    assert!(n >= 1);
+    assert!(dir.files().is_empty());
+}
+
+#[test]
+fn scheduler_oversized_export_never_bricks_smaller_ssd_snapshots() {
+    // Regression test: if one export exceeds the disk cap or writer queue cap,
+    // `disk_last_export` must NOT stay poisoned above the limit and permanently
+    // disable SSD persistence for all smaller future prompts.
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+
+    // Measure exact file & export size of a short prompt vs a long prompt.
+    let short_p = vec![0, 1, 0, 1];
+    let long_p: Vec<u32> = (0..40).map(|i| (i % 2) as u32).collect();
+
+    let probe_dir = DiskDir::new("probe");
+    let (short_file_len, long_file_len) = {
+        let mut s = disk_scheduler(&c, &probe_dir, 0);
+        s.submit("short", short_p.clone(), 1).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+        let sf = probe_dir.files().iter().map(|p| fs::metadata(p).unwrap().len()).max().unwrap();
+        s.clear_disk_cache();
+        s.submit("long", long_p.clone(), 1).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+        let lf = probe_dir.files().iter().map(|p| fs::metadata(p).unwrap().len()).max().unwrap();
+        (sf, lf)
+    };
+    assert!(long_file_len > short_file_len, "expected long ({long_file_len}) > short ({short_file_len})");
+
+    // Case A: tight disk cap between short and long snapshot sizes.
+    let tight_cap = (short_file_len + long_file_len) / 2;
+    let dir_cap = DiskDir::new("tight-cap");
+    {
+        let mut s = Scheduler::new(&c, 1, 64).unwrap();
+        s.set_prefix_cache_capacity(0);
+        s.set_disk_min_tokens(1);
+        s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir_cap.0.clone(), tight_cap)).unwrap();
+
+        // 1) Oversized prompt is skipped cleanly.
+        s.submit("big", long_p.clone(), 1).unwrap();
+        let ev = drain(&mut s);
+        assert!(ev.iter().all(|e| e.error.is_none()));
+        s.flush_disk_cache();
+        let st1 = s.prefix_cache_stats().disk.unwrap();
+        assert_eq!(st1.writes, 0, "oversized export must be rejected");
+        assert!(st1.write_skips >= 1);
+
+        // 2) Smaller prompt on the SAME scheduler MUST still persist!
+        s.submit("small", short_p.clone(), 1).unwrap();
+        let ev = drain(&mut s);
+        assert!(ev.iter().all(|e| e.error.is_none()));
+        s.flush_disk_cache();
+        let st2 = s.prefix_cache_stats().disk.unwrap();
+        assert!(st2.writes >= 1, "smaller prompt must still persist after an oversized skip: {st2:?}");
+    }
+    // Verify the smaller prompt hits on restart with bit-exact output.
+    {
+        let mut s2 = Scheduler::new(&c, 1, 64).unwrap();
+        s2.set_prefix_cache_capacity(0);
+        s2.set_disk_min_tokens(1);
+        s2.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir_cap.0.clone(), tight_cap)).unwrap();
+        let mut follow = short_p.clone();
+        follow.push(1);
+        let l = s2.submit_with_checkpoints("small2", follow.clone(), 2, &[]).unwrap();
+        assert_eq!(l.disk_tokens, short_p.len());
+        let out: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c, &follow, 2));
+    }
+}
+
+#[test]
+fn scheduler_safetensors_fingerprint_distinguishes_weights_and_mtp() {
+    // Regression test: two SafeTensors checkpoints with identical config.json,
+    // filenames, tensor names/shapes/offsets, and byte sizes — differing ONLY in
+    // weight values — must produce different fingerprints and NEVER cross-hit.
+    let f1 = Fixture::with_head(64, &[], false, &[1., 0., 0., 1., -1., -1.]);
+    let f2 = Fixture::with_head(64, &[], false, &[0., 1., 1., 0., -1., -1.]);
+    assert_eq!(
+        fs::metadata(f1.0.join("model.safetensors")).unwrap().len(),
+        fs::metadata(f2.0.join("model.safetensors")).unwrap().len()
+    );
+    let c1 = f1.open();
+    let c2 = f2.open();
+    assert_ne!(
+        c1.kv_fingerprint(64, ""),
+        c2.kv_fingerprint(64, ""),
+        "SafeTensors checkpoints with different weight bytes must not collide"
+    );
+    // Identical weights in a different directory path must produce the exact same fingerprint.
+    let f1_moved = Fixture::with_head(64, &[], false, &[1., 0., 0., 1., -1., -1.]);
+    assert_eq!(
+        c1.kv_fingerprint(64, ""),
+        f1_moved.open().kv_fingerprint(64, ""),
+        "purely content-based fingerprint must survive directory moves/renames"
+    );
+
+    let dir = DiskDir::new("weight-fp");
+    let prompt = vec![0, 1, 0, 1, 1, 0];
+    {
+        let mut s1 = disk_scheduler(&c1, &dir, 0);
+        s1.submit("m1", prompt.clone(), 2).unwrap();
+        let _ = drain(&mut s1);
+        s1.flush_disk_cache();
+        assert!(s1.prefix_cache_stats().disk.unwrap().entries >= 1);
+    }
+    let mut follow = prompt.clone();
+    follow.push(1);
+    {
+        let mut s2 = disk_scheduler(&c2, &dir, 0);
+        let l = s2.submit_with_checkpoints("m2", follow.clone(), 2, &[]).unwrap();
+        assert_eq!(l.cached_tokens, 0, "different weights must NEVER false-hit SSD cache");
+        let out: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out, cold(&c2, &follow, 2));
+    }
+
+    // Swapping an MTP/DSpark sidecar with the same filename & size (> 24 KiB, differing
+    // only in middle payload bytes) must also yield a distinct fingerprint.
+    let ink_dir = DiskDir::new("ink-mtp");
+    fs::create_dir_all(&ink_dir.0).unwrap();
+    fs::write(
+        ink_dir.0.join("config.json"),
+        json!({"model_type": "inkling2", "mtp_config": {}}).to_string(),
+    )
+    .unwrap();
+    let hdr = json!({"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).to_string();
+    let mut pad_hdr = hdr;
+    while !pad_hdr.len().is_multiple_of(8) {
+        pad_hdr.push(' ');
+    }
+    let mut st_bytes = (pad_hdr.len() as u64).to_le_bytes().to_vec();
+    st_bytes.extend_from_slice(pad_hdr.as_bytes());
+    st_bytes.extend_from_slice(&1.0f32.to_le_bytes());
+    fs::write(ink_dir.0.join("model.safetensors"), &st_bytes).unwrap();
+
+    let mtp_a = DiskDir::new("mtp-a");
+    let mtp_b = DiskDir::new("mtp-b");
+    fs::create_dir_all(&mtp_a.0).unwrap();
+    fs::create_dir_all(&mtp_b.0).unwrap();
+    let pa = mtp_a.0.join("mtp.safetensors");
+    let pb = mtp_b.0.join("mtp.safetensors");
+    let mut buf_a = vec![0x11u8; 65_536];
+    let mut buf_b = buf_a.clone();
+    buf_b[32_768] ^= 0x80; // single bit flipped at 50% sample window
+    buf_a[0] = 0; // avoid accidental huge SafeTensors header len
+    buf_b[0] = 0;
+    fs::write(&pa, &buf_a).unwrap();
+    fs::write(&pb, &buf_b).unwrap();
+    // SAFETY: fixture owns its shards and never edits them while mapped.
+    let mut ca = unsafe { Checkpoint::open(&ink_dir.0) }.unwrap();
+    let mut cb = unsafe { Checkpoint::open(&ink_dir.0) }.unwrap();
+    ca.set_mtp_path(&pa, inferrax::quant::QuantFormat::MxFp8).unwrap();
+    cb.set_mtp_path(&pb, inferrax::quant::QuantFormat::MxFp8).unwrap();
+    assert_ne!(
+        ca.kv_fingerprint(64, ""),
+        cb.kv_fingerprint(64, ""),
+        "MTP sidecars with identical filename/size but different bytes must not collide"
+    );
+}
+
+#[test]
+fn scheduler_qwen4_cross_session_system_prompt_hits_ssd_with_and_without_tools() {
+    // Regression test for Qwen4 cross-session caching:
+    // Both `[system(long), short_user]` (boundaries = [sys_end, user_end]) AND
+    // `[tools(200), system(long), short_user]` (boundaries = [tools_end, sys_end, user_end])
+    // must persist `sys_end` to SSD even when `prompt_len - sys_end < 256` (min_gap),
+    // so a brand-new session with a different user prompt hits 100% of `sys_end` across restart!
+    let f = Fixture::new(4096, &[], false);
+    let c = f.open();
+
+    // Case 1: no tools (boundaries = [1200, 1212], prompt_len = 1217).
+    // Case 2: with tools (boundaries = [200, 1400, 1412], prompt_len = 1417).
+    // Case 3: tiny leading boundary (< disk_min_tokens=64) + long system + short user
+    //         (boundaries = [12, 1212, 1224], prompt_len = 1229).
+    for (tag, boundaries, sys_end, prompt_len) in [
+        ("no-tools", vec![1200usize, 1212], 1200usize, 1217usize),
+        ("with-tools", vec![200usize, 1400, 1412], 1400usize, 1417usize),
+        ("tiny-lead", vec![12usize, 1212, 1224], 1212usize, 1229usize),
+    ] {
+        let dir = DiskDir::new(&format!("q4-xsess-{tag}"));
+        let sys_prefix: Vec<u32> = (0..sys_end).map(|i| (i % 2) as u32).collect();
+        let mut p1 = sys_prefix.clone();
+        p1.extend((0..(prompt_len - sys_end)).map(|i| ((i + 1) % 2) as u32));
+        let mut p2 = sys_prefix.clone();
+        // Completely different user2 turn right after `sys_end`.
+        p2.extend((0..(prompt_len - sys_end)).map(|i| (i % 2) as u32));
+        assert_ne!(p1[sys_end], p2[sys_end]);
+
+        // Server #1 (SSD-only, default disk_min_tokens=64).
+        {
+            let mut s1 = Scheduler::new(&c, 1, 2048).unwrap();
+            s1.set_prefix_cache_capacity(0);
+            s1.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+            let l1 = s1.submit_with_checkpoints("s1", p1, 2, &boundaries).unwrap();
+            assert_eq!(l1.cached_tokens, 0);
+            let ev = drain(&mut s1);
+            assert!(ev.iter().all(|e| e.error.is_none()));
+            s1.flush_disk_cache();
+        }
+
+        // Server #2 (fresh restart): new user2 session MUST hit `sys_end` from SSD!
+        let mut s2 = Scheduler::new(&c, 1, 2048).unwrap();
+        s2.set_prefix_cache_capacity(0);
+        s2.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+        let l2 = s2.submit_with_checkpoints("s2", p2.clone(), 3, &boundaries).unwrap();
+        assert_eq!(
+            l2.disk_tokens, sys_end,
+            "case `{tag}` must restore full system prompt ({sys_end} tok) from SSD, got {l2:?}"
+        );
+        let out2: Vec<u32> = drain(&mut s2).into_iter().filter_map(|e| e.token).collect();
+        assert_eq!(out2, cold(&c, &p2, 3), "case `{tag}` SSD-restored output must be bit-exact");
+    }
+}
+
+#[test]
+fn scheduler_mid_prefill_cancel_splitting_image_span_never_poisons_ram_or_ssd() {
+    use inferrax::vision::{ImageSpan, PromptMultimodal};
+    use std::sync::Arc;
+
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("split-img-cancel");
+    let mut s = Scheduler::new(&c, 2, 4).unwrap(); // budget=4 chunks an 8-token prompt at pos 4
+    s.set_prefix_cache_capacity(2);
+    s.set_disk_min_tokens(1);
+    s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir.0.clone(), 1 << 30)).unwrap();
+
+    // Prompt length 8 with an image spanning positions [2..6): chunk 1 stops at pos 4 (splitting the image!).
+    let prompt = vec![0, 1, 1, 1, 1, 1, 0, 1];
+    let make_mm = |hash: u64, fill: f32| {
+        Arc::new(PromptMultimodal::build(
+            prompt.len(),
+            vec![ImageSpan {
+                start: 2,
+                grid_thw: [1, 2, 2],
+                n_tokens: 4,
+                out_hidden: 2,
+                hash,
+                embeds: Arc::new(vec![fill; 4 * 2]),
+            }],
+            1,
+            [1, 1, 1],
+            false,
+            1,
+        ))
+    };
+
+    let l1 = s.submit_multimodal("img-a", prompt.clone(), 2, &[], Some(make_mm(0xaaaa, 0.5))).unwrap();
+    assert_eq!(l1.cached_tokens, 0);
+    // Tick 1 prefills tokens [0..4), stopping right in the middle of image span [2..6).
+    assert!(s.tick().unwrap().is_empty());
+    // Cancel mid-prefill: MUST NOT cache split-image state in RAM or SSD!
+    s.cancel("img-a").unwrap();
+    let _ = drain(&mut s);
+    s.flush_disk_cache();
+
+    let st = s.prefix_cache_stats();
+    assert_eq!(st.entries, 0, "split-image mid-prefill cancel must NOT populate RAM prefix cache");
+    assert_eq!(st.disk.unwrap().entries, 0, "split-image mid-prefill cancel must NOT populate SSD cache");
+
+    // A follow-up text-only or different-image request with the exact same tokens MUST miss cleanly.
+    let l2 = s.submit_multimodal("text-only", prompt.clone(), 2, &[], None).unwrap();
+    assert_eq!(l2.cached_tokens, 0);
+    let _ = drain(&mut s);
+    let mm_b = make_mm(0xbbbb, -0.5);
+    let l3 = s.submit_multimodal("img-b", prompt, 2, &[], Some(mm_b)).unwrap();
+    assert_eq!(l3.cached_tokens, 0);
+    let _ = drain(&mut s);
+}
+
+#[test]
+fn scheduler_ssd_multimodal_image_isolation_and_entries_0_1_4_cc4() {
+    use inferrax::vision::{ImageSpan, PromptMultimodal};
+    use std::sync::Arc;
+
+    let f = Fixture::new(64, &[], false);
+    let c = f.open();
+    let dir = DiskDir::new("mm-ssd-iso");
+
+    // 1. Multimodal ImageSpanKey isolation on SSD hits across restart.
+    let p1 = vec![0, 1, 1, 1, 0, 1];
+    let make_mm = |len: usize, hash: u64, fill: f32| {
+        Arc::new(PromptMultimodal::build(
+            len,
+            vec![ImageSpan {
+                start: 2,
+                grid_thw: [1, 1, 2],
+                n_tokens: 2,
+                out_hidden: 2,
+                hash,
+                embeds: Arc::new(vec![fill; 2 * 2]),
+            }],
+            1,
+            [1, 1, 1],
+            false,
+            1,
+        ))
+    };
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        s.submit_multimodal("img1", p1.clone(), 2, &[], Some(make_mm(p1.len(), 0x1111, 0.25))).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+        assert!(s.prefix_cache_stats().disk.unwrap().entries >= 1);
+    }
+    let mut p2 = p1.clone();
+    p2.push(0);
+    {
+        let mut s = disk_scheduler(&c, &dir, 0);
+        // Different image hash at identical token positions MUST NEVER hit SSD!
+        let l_diff = s.submit_multimodal("diff", p2.clone(), 2, &[], Some(make_mm(p2.len(), 0x2222, -0.25))).unwrap();
+        assert_eq!(l_diff.disk_tokens, 0, "different image at same token positions must never hit SSD");
+        let _ = drain(&mut s);
+
+        // Text-only prompt with identical token IDs MUST NEVER hit SSD!
+        let l_txt = s.submit_multimodal("txt", p2.clone(), 2, &[], None).unwrap();
+        assert_eq!(l_txt.disk_tokens, 0, "text-only prompt must never hit multimodal SSD snapshot");
+        let _ = drain(&mut s);
+
+        // Exact matching image hash HITS SSD cleanly!
+        let l_same = s.submit_multimodal("same", p2.clone(), 2, &[], Some(make_mm(p2.len(), 0x1111, 0.25))).unwrap();
+        assert_eq!(l_same.disk_tokens, p1.len(), "matching image span must hit SSD across restart");
+        let _ = drain(&mut s);
+    }
+
+    // 2. Verify `--prefix-cache-entries 0`, `1`, and `4` + `--cc 4` concurrent warm SSD restore.
+    let dir_cc = DiskDir::new("cc4-tiers");
+    let shared_sys = vec![0, 1, 0, 1, 1, 0, 0, 1];
+    {
+        let mut s = disk_scheduler(&c, &dir_cc, 0);
+        let mut seed = shared_sys.clone();
+        seed.extend([2, 2]);
+        s.submit_with_checkpoints("seed", seed, 2, &[shared_sys.len()]).unwrap();
+        let _ = drain(&mut s);
+        s.flush_disk_cache();
+    }
+    for ram_entries in [0usize, 1, 4] {
+        let mut s = Scheduler::with_options(&c, None, SchedulerOptions {
+            max_sequences: 4,
+            token_budget: 64,
+            lookahead: 0,
+            max_model_len: Some(64),
+            prefix_cache_entries: ram_entries,
+        }).unwrap();
+        s.set_disk_min_tokens(1);
+        s.open_disk_cache(inferrax::kv_store::KvStoreConfig::new(dir_cc.0.clone(), 1 << 30)).unwrap();
+
+        let suffixes: [[u32; 3]; 4] = [[0, 0, 1], [0, 1, 0], [1, 0, 1], [1, 1, 0]];
+        let prompts: Vec<Vec<u32>> = suffixes
+            .iter()
+            .map(|suf| {
+                let mut p = shared_sys.clone();
+                p.extend_from_slice(suf);
+                p
+            })
+            .collect();
+        for (i, p) in prompts.iter().enumerate() {
+            let l = s.submit_with_checkpoints(&format!("r{i}"), p.clone(), 3, &[shared_sys.len()]).unwrap();
+            assert_eq!(
+                l.disk_tokens,
+                shared_sys.len(),
+                "ram_entries={ram_entries} req={i} must restore shared prefix from SSD"
+            );
+        }
+        let events = drain(&mut s);
+        assert!(events.iter().all(|e| e.error.is_none()));
+        for (i, p) in prompts.iter().enumerate() {
+            let actual: Vec<u32> = events
+                .iter()
+                .filter(|e| e.id == format!("r{i}"))
+                .filter_map(|e| e.token)
+                .collect();
+            assert_eq!(actual, cold(&c, p, 3), "ram_entries={ram_entries} req={i} parity mismatch");
+        }
+    }
+}

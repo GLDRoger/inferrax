@@ -45,8 +45,9 @@ static inline MTL4VisibilityOptions emlx_mtl4_vis_option(void) {
 }
 
 static os_unfair_lock gMtl4RegLock = OS_UNFAIR_LOCK_INIT;
-static EmlxMtl4State *__unsafe_unretained gMtl4Reg[64];
+static EmlxMtl4State *__unsafe_unretained *gMtl4Reg = NULL;
 static size_t gMtl4RegCount = 0;
+static size_t gMtl4RegCap = 0;
 
 API_AVAILABLE(macos(26.0))
 @interface EmlxMtl4Encoder : NSObject {
@@ -273,7 +274,16 @@ static void mtl4_state_untrack(EmlxMtl4State *m4, id<MTLBuffer> buf) {
 API_AVAILABLE(macos(26.0))
 static void mtl4_register_state(EmlxMtl4State *m4) {
     os_unfair_lock_lock(&gMtl4RegLock);
-    if (gMtl4RegCount < 64) {
+    if (gMtl4RegCount == gMtl4RegCap) {
+        size_t new_cap = gMtl4RegCap ? (gMtl4RegCap * 2) : 64;
+        EmlxMtl4State *__unsafe_unretained *grown =
+            (EmlxMtl4State *__unsafe_unretained *)realloc(gMtl4Reg, new_cap * sizeof(*grown));
+        if (grown) {
+            gMtl4Reg = grown;
+            gMtl4RegCap = new_cap;
+        }
+    }
+    if (gMtl4RegCount < gMtl4RegCap) {
         gMtl4Reg[gMtl4RegCount++] = m4;
     }
     os_unfair_lock_unlock(&gMtl4RegLock);
@@ -533,6 +543,13 @@ API_AVAILABLE(macos(26.0))
 static inline void mtl4_drain_repair(EmlxMtl4State *m4) {
     if (m4 && m4->repair_ev_val > 0 && m4->ev.signaledValue < m4->repair_ev_val) {
         [m4->ev waitUntilSignaledValue:m4->repair_ev_val timeoutMS:60000];
+    }
+}
+
+API_AVAILABLE(macos(26.0))
+static inline void mtl4_drain_all(EmlxMtl4State *m4) {
+    if (m4 && m4->ev_val > 0 && m4->ev.signaledValue < m4->ev_val) {
+        [m4->ev waitUntilSignaledValue:m4->ev_val timeoutMS:60000];
     }
 }
 

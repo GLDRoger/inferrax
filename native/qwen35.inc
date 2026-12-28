@@ -41,6 +41,9 @@ typedef struct {
     size_t inter;
     size_t max_qkv;
     size_t max_z;
+    size_t max_kv;
+    size_t max_heads;
+    size_t gqa_o;
     id<MTLBuffer> x_stage;     // M * hidden * 4 (shared: host upload / optional hidden readback)
     id<MTLBuffer> x_buf;       // M * hidden * 4 (private: fast GPU residual stream!)
     id<MTLBuffer> h_buf;       // M * hidden * 4 (private)
@@ -265,24 +268,29 @@ static bool q35_ensure_arena(EmlxLinear *linear, EmlxQ35State *st, const Q35RunC
     size_t max_z = MAX((size_t)cfg->linear_nv * cfg->linear_dv, (size_t)cfg->nq * cfg->head_dim);
     size_t max_kv = (size_t)cfg->nk * cfg->head_dim;
     size_t max_heads = MAX((size_t)cfg->linear_nv, (size_t)cfg->nq);
+    size_t gqa_o = (size_t)cfg->nq * cfg->head_dim;
     size_t max_half_cols = MAX(MAX(hidden, max_z), inter);
     size_t vocab = cfg->vocab;
     size_t vocab_tiles = (vocab + 511u) / 512u;
 
     EmlxQ35Arena *a = st->arena;
     if (a && a->cap_m >= need_m && a->hidden == hidden && a->inter == inter &&
-        a->max_qkv >= max_qkv && a->max_z >= max_z && a->vocab_cap >= vocab) {
+        a->max_qkv >= max_qkv && a->max_z >= max_z && a->max_kv >= max_kv &&
+        a->max_heads >= max_heads && a->gqa_o >= gqa_o && a->vocab_cap >= vocab) {
         return true;
     }
     id<MTLDevice> dev = linear->queue.device;
-    MTLResourceOptions priv = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
-    MTLResourceOptions shrd = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    MTLResourceOptions priv = MTLResourceStorageModePrivate;
+    MTLResourceOptions shrd = MTLResourceStorageModeShared;
     EmlxQ35Arena *na = [EmlxQ35Arena new];
     na->cap_m = need_m;
     na->hidden = hidden;
     na->inter = inter;
     na->max_qkv = max_qkv;
     na->max_z = max_z;
+    na->max_kv = max_kv;
+    na->max_heads = max_heads;
+    na->gqa_o = gqa_o;
     na->vocab_cap = vocab;
 
     na->x_stage     = [dev newBufferWithLength:need_m * hidden * sizeof(float) options:shrd];
@@ -321,22 +329,30 @@ static bool q35_ensure_arena(EmlxLinear *linear, EmlxQ35State *st, const Q35RunC
 }
 
 static inline void q35_barrier(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> buf) {
+    (void)buf;
     if (encoder.dispatchType == MTLDispatchTypeSerial) return;
-    id<MTLResource> r = buf;
-    [encoder memoryBarrierWithResources:&r count:1];
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static inline void q35_barrier2(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> a, id<MTLBuffer> b) {
+    (void)a;
+    (void)b;
     if (encoder.dispatchType == MTLDispatchTypeSerial) return;
-    id<MTLResource> r[2] = {a, b};
-    [encoder memoryBarrierWithResources:r count:2];
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static inline void q35_barrier3(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c) {
+    (void)a;
+    (void)b;
+    (void)c;
+    if (encoder.dispatchType == MTLDispatchTypeSerial) return;
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static inline void q35_barrier_all(id<MTLComputeCommandEncoder> encoder, EmlxQ35Arena *a) {
+    (void)a;
     if (encoder.dispatchType == MTLDispatchTypeSerial) return;
-    id<MTLResource> r[] = {a->x_buf, a->h_buf, a->h_rot, a->x_h, a->x_sum, a->qkv, a->k_buf, a->v_buf,
-                           a->z_or_out, a->z_rot, a->a_buf, a->b_buf, a->mlp_g, a->mlp_u, a->attn_out};
-    [encoder memoryBarrierWithResources:r count:sizeof(r) / sizeof(*r)];
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static void q35_encode_hadamard(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
@@ -418,6 +434,56 @@ static void q35_encode_add_norm(const Q35Pipelines *p, id<MTLComputeCommandEncod
         [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
+}
+
+static inline bool q35_proj_uses_half_nax(const Q35Pipelines *p, const Projection *job, bool use_nax) {
+    if (!use_nax) return false;
+    Layout s = job->layout;
+    if (s.quant_fmt != 0u) return true;
+    if (s.bits == 2u && s.group == 128u) return (p->q2_nax != nil && (s.cols % 128u) == 0u);
+    if (s.bits == 4u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u) return (p->prefill_u4_nax != nil);
+    if (s.bits == 8u && s.group == 64u && s.format == 2u && (s.cols % 256u) == 0u) return (p->prefill_q8_nax != nil);
+    return false;
+}
+
+static inline void q35_untrack_new_memories(id<MTLBuffer> __strong *memories,
+                                            const Q35LayerDesc *layers,
+                                            size_t layer_count) {
+    for (size_t l = 0; l < layer_count; ++l) {
+        id<MTLBuffer> old = (__bridge id<MTLBuffer>)*layers[l].state_buf;
+        if (memories[l] && memories[l] != old) {
+            mtl4_untrack_buffer(memories[l]);
+        }
+    }
+}
+
+static inline void q35_abort_encoder(id<MTLComputeCommandEncoder> encoder,
+                                     bool use_mtl4, id m4_obj,
+                                     id<MTLBuffer> __strong *memories,
+                                     const Q35LayerDesc *layers,
+                                     size_t layer_count) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (use_mtl4) {
+        if (@available(macOS 26.0, *)) {
+            EmlxMtl4State *m4 = (EmlxMtl4State *)m4_obj;
+            if (m4) {
+                if (m4->enc_adapter && m4->enc_adapter->enc4) {
+                    [m4->enc_adapter endEncoding];
+                } else if (encoder) {
+                    [encoder endEncoding];
+                }
+                [m4->cb[0] endCommandBuffer];
+                q35_untrack_new_memories(memories, layers, layer_count);
+                return;
+            }
+        }
+    }
+#else
+    (void)use_mtl4;
+    (void)m4_obj;
+#endif
+    if (encoder) [encoder endEncoding];
+    q35_untrack_new_memories(memories, layers, layer_count);
 }
 
 static bool q35_encode_q2(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
@@ -769,7 +835,7 @@ bool emlx_qwen35_forward(void *handle,
                                            cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                     memories[l] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, as);
                     if (!memories[l]) {
-                        [enc4 endEncoding];
+                        q35_abort_encoder(nil, true, linear->mtl4, memories, layers, layer_count);
                         report(error, capacity, @"Could not allocate Qwen3.5 private attention state");
                         return false;
                     }
@@ -827,12 +893,24 @@ bool emlx_qwen35_forward(void *handle,
                                 (uint32_t)hidden, (uint32_t)count, cfg->hadamard_block,
                                 l > 0, fused_norm_h1, cfg->eps, cfg->norm_offset);
             id<MTLBuffer> proj_in = a->h_buf;
+            bool in_all_half = L->is_linear
+                ? (q35_proj_uses_half_nax(p, &L->p0, use_nax) && q35_proj_uses_half_nax(p, &L->p1, use_nax))
+                : (q35_proj_uses_half_nax(p, &L->p0, use_nax) && q35_proj_uses_half_nax(p, &L->p1, use_nax) &&
+                   q35_proj_uses_half_nax(p, &L->p2, use_nax));
             if (fused_norm_h1) {
                 proj_in = a->h_rot;
-                q35_barrier2(encoder, a->h_buf, a->h_rot);
+                if (l > 0) {
+                    q35_barrier3(encoder, a->x_buf, a->h_buf, a->h_rot);
+                } else {
+                    q35_barrier2(encoder, a->h_buf, a->h_rot);
+                }
             } else {
-                q35_barrier(encoder, a->h_buf);
-                if (use_prism && use_nax) {
+                if (l > 0) {
+                    q35_barrier2(encoder, a->x_buf, a->h_buf);
+                } else {
+                    q35_barrier(encoder, a->h_buf);
+                }
+                if (use_prism && use_nax && in_all_half) {
                     q35_encode_hadamard(p, encoder, a->h_buf, signsBuf, a->x_h,
                                         (uint32_t)hidden, (uint32_t)count,
                                         cfg->hadamard_block, cfg->sign_off_hidden, true);
@@ -854,11 +932,11 @@ bool emlx_qwen35_forward(void *handle,
 
             if (L->is_linear) {
                 // 2a. GatedDeltaNet projections concurrently!
-                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->qkv, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->z_or_out, 0, count) ||
+                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, a->x_sum, use_nax, a->qkv, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, a->x_sum, use_nax, a->z_or_out, 0, count) ||
                     !q35_encode_dense(p, encoder, &L->p2, a->h_buf, a->b_buf, count) ||
                     !q35_encode_dense(p, encoder, &L->p3, a->h_buf, a->a_buf, count)) {
-                    [encoder endEncoding];
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 linear_attn projections must be packed");
                     return false;
                 }
@@ -945,7 +1023,8 @@ bool emlx_qwen35_forward(void *handle,
 
                 // 2c. Optional Prism Hadamard (fused -> half for NAX!) -> out_proj
                 id<MTLBuffer> out_in = a->z_rot;
-                if (use_prism && use_nax) {
+                bool out_half = q35_proj_uses_half_nax(p, &L->p4, use_nax);
+                if (use_prism && use_nax && out_half) {
                     q35_encode_hadamard(p, encoder, a->z_rot, signsBuf, a->x_h,
                                         (uint32_t)gdn_v, (uint32_t)count,
                                         cfg->hadamard_block, cfg->sign_off_attn, true);
@@ -963,17 +1042,17 @@ bool emlx_qwen35_forward(void *handle,
                         q35_barrier2(encoder, a->x_h, a->x_sum);
                     }
                 }
-                if (!q35_encode_q2(p, encoder, &L->p4, out_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->attn_out, 0, count)) {
-                    [encoder endEncoding];
+                if (!q35_encode_q2(p, encoder, &L->p4, out_in, 0, a->x_h, a->x_sum, use_nax, a->attn_out, 0, count)) {
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 linear_attn.out_proj must be packed");
                     return false;
                 }
             } else {
                 // 2a. Full GQA q_proj, k_proj, v_proj concurrently!
-                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->qkv, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->k_buf, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->p2, proj_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->v_buf, 0, count)) {
-                    [encoder endEncoding];
+                if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, a->x_sum, use_nax, a->qkv, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, a->x_sum, use_nax, a->k_buf, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->p2, proj_in, 0, a->x_h, a->x_sum, use_nax, a->v_buf, 0, count)) {
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 self_attn q/k/v_proj must be packed");
                     return false;
                 }
@@ -1059,7 +1138,8 @@ bool emlx_qwen35_forward(void *handle,
 
                 // 2c. Optional Prism Hadamard (fused -> half for NAX!) -> o_proj
                 id<MTLBuffer> out_in = a->z_rot;
-                if (use_prism && use_nax) {
+                bool o_half = q35_proj_uses_half_nax(p, &L->p3, use_nax);
+                if (use_prism && use_nax && o_half) {
                     q35_encode_hadamard(p, encoder, a->z_rot, signsBuf, a->x_h,
                                         (uint32_t)gqa_o, (uint32_t)count,
                                         cfg->hadamard_block, cfg->sign_off_attn, true);
@@ -1077,8 +1157,8 @@ bool emlx_qwen35_forward(void *handle,
                         q35_barrier2(encoder, a->x_h, a->x_sum);
                     }
                 }
-                if (!q35_encode_q2(p, encoder, &L->p3, out_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->attn_out, 0, count)) {
-                    [encoder endEncoding];
+                if (!q35_encode_q2(p, encoder, &L->p3, out_in, 0, a->x_h, a->x_sum, use_nax, a->attn_out, 0, count)) {
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 self_attn.o_proj must be packed");
                     return false;
                 }
@@ -1091,12 +1171,14 @@ bool emlx_qwen35_forward(void *handle,
                                 (uint32_t)hidden, (uint32_t)count, cfg->hadamard_block,
                                 true, fused_norm_h1, cfg->eps, cfg->norm_offset);
             id<MTLBuffer> mlp_in = a->h_buf;
+            bool mlp_all_half = q35_proj_uses_half_nax(p, &L->gate_proj, use_nax) &&
+                                q35_proj_uses_half_nax(p, &L->up_proj, use_nax);
             if (fused_norm_h1) {
                 mlp_in = a->h_rot;
-                q35_barrier(encoder, a->h_rot);
+                q35_barrier2(encoder, a->x_buf, a->h_rot);
             } else {
-                q35_barrier(encoder, a->h_buf);
-                if (use_prism && use_nax) {
+                q35_barrier2(encoder, a->x_buf, a->h_buf);
+                if (use_prism && use_nax && mlp_all_half) {
                     q35_encode_hadamard(p, encoder, a->h_buf, signsBuf, a->x_h,
                                         (uint32_t)hidden, (uint32_t)count,
                                         cfg->hadamard_block, cfg->sign_off_hidden, true);
@@ -1122,15 +1204,15 @@ bool emlx_qwen35_forward(void *handle,
                            L->up_proj.layout.bits == 2u && L->up_proj.layout.group == 128u);
             if (use_nax && p->q2_swiglu_nax && q2_mlp) {
                 if (!q35_encode_q2_swiglu_nax(p, encoder, &L->gate_proj, &L->up_proj, a->x_h, a->mlp_g, count)) {
-                    [encoder endEncoding];
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 mlp gate/up must be packed");
                     return false;
                 }
                 q35_barrier(encoder, a->mlp_g);
             } else if (use_nax || !q2_mlp) {
-                if (!q35_encode_q2(p, encoder, &L->gate_proj, mlp_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->mlp_g, 0, count) ||
-                    !q35_encode_q2(p, encoder, &L->up_proj, mlp_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->mlp_u, 0, count)) {
-                    [encoder endEncoding];
+                if (!q35_encode_q2(p, encoder, &L->gate_proj, mlp_in, 0, a->x_h, a->x_sum, use_nax, a->mlp_g, 0, count) ||
+                    !q35_encode_q2(p, encoder, &L->up_proj, mlp_in, 0, a->x_h, a->x_sum, use_nax, a->mlp_u, 0, count)) {
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 mlp gate/up must be packed");
                     return false;
                 }
@@ -1145,7 +1227,7 @@ bool emlx_qwen35_forward(void *handle,
                 q35_barrier(encoder, a->mlp_g);
             } else {
                 if (!q35_encode_q2_swiglu(p, encoder, &L->gate_proj, &L->up_proj, mlp_in, a->mlp_g, count)) {
-                    [encoder endEncoding];
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 mlp gate/up must be packed");
                     return false;
                 }
@@ -1153,7 +1235,8 @@ bool emlx_qwen35_forward(void *handle,
             }
 
             id<MTLBuffer> down_in = a->mlp_g;
-            if (use_prism && use_nax) {
+            bool down_half = q35_proj_uses_half_nax(p, &L->down_proj, use_nax);
+            if (use_prism && use_nax && down_half) {
                 q35_encode_hadamard(p, encoder, a->mlp_g, signsBuf, a->x_h,
                                     (uint32_t)inter, (uint32_t)count,
                                     cfg->hadamard_block, cfg->sign_off_inter, true);
@@ -1171,8 +1254,8 @@ bool emlx_qwen35_forward(void *handle,
                     q35_barrier2(encoder, a->x_h, a->x_sum);
                 }
             }
-            if (!q35_encode_q2(p, encoder, &L->down_proj, down_in, 0, a->x_h, use_prism ? nil : a->x_sum, use_nax, a->attn_out, 0, count)) {
-                [encoder endEncoding];
+            if (!q35_encode_q2(p, encoder, &L->down_proj, down_in, 0, a->x_h, a->x_sum, use_nax, a->attn_out, 0, count)) {
+                q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                 report(error, capacity, @"Qwen3.5 mlp.down_proj must be packed");
                 return false;
             }
@@ -1196,7 +1279,7 @@ bool emlx_qwen35_forward(void *handle,
                 id<MTLBuffer> head_in = final_fused_h ? a->h_rot : norm_dst;
                 q35_barrier(encoder, head_in);
                 if (!q35_encode_q2(p, encoder, &cfg->lm_head, head_in, 0, nil, nil, false, a->logits, 0, 1u)) {
-                    [encoder endEncoding];
+                    q35_abort_encoder(encoder, use_mtl4, linear->mtl4, memories, layers, layer_count);
                     report(error, capacity, @"Qwen3.5 lm_head must be packed");
                     return false;
                 }
@@ -1218,6 +1301,8 @@ bool emlx_qwen35_forward(void *handle,
         if (use_mtl4) {
             if (@available(macOS 26.0, *)) {
                 if (m4->overflow) {
+                    [m4->cb[0] endCommandBuffer];
+                    q35_untrack_new_memories(memories, layers, layer_count);
                     report(error, capacity, @"Metal 4 uniform buffer overflow in Qwen3.5");
                     return false;
                 }
@@ -1229,7 +1314,10 @@ bool emlx_qwen35_forward(void *handle,
         {
             wait_ok = complete(linear, command, error, capacity);
         }
-        if (!wait_ok) return false;
+        if (!wait_ok) {
+            q35_untrack_new_memories(memories, layers, layer_count);
+            return false;
+        }
 
         for (size_t l = 0; l < layer_count; ++l) {
             id<MTLBuffer> old = (__bridge id<MTLBuffer>)*layers[l].state_buf;

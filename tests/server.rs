@@ -168,6 +168,7 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
     cfg.max_sequences = 3;
     cfg.max_model_len = Some(48);
     cfg.token_budget = 32;
+    cfg.prefix_cache_disk_bytes = 0;
 
     // SAFETY: fixture directory stays immutable until after server thread joins.
     let server = unsafe { Server::start(cfg) }.unwrap();
@@ -362,4 +363,501 @@ fn serves_openai_and_anthropic_sync_and_streaming_endpoints() {
 
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+}
+
+fn http_raw(addr: SocketAddr, raw_req: &[u8]) -> (u16, String, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(raw_req).unwrap();
+    s.flush().unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, head.to_owned(), resp_body.to_owned())
+}
+
+#[test]
+fn handles_context_truncation_chunked_transfer_validation_and_malformed_http() {
+    let f = Fixture::new();
+    let mut cfg = ServerConfig::new(f.0.clone());
+    cfg.port = 0;
+    cfg.model_name = "test-model".to_owned();
+    cfg.shared_cache_bytes = 0;
+    cfg.expert_cache_bytes = 0;
+    cfg.max_sequences = 2;
+    cfg.max_model_len = Some(14);
+    cfg.token_budget = 32;
+    cfg.prefix_cache_disk_bytes = 0;
+
+    // SAFETY: fixture directory stays immutable until after server thread joins.
+    let server = unsafe { Server::start(cfg) }.unwrap();
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_handle();
+    let handle = thread::spawn(move || {
+        server.run().unwrap();
+    });
+
+    // 1. Context-limit truncation (`max_model_len=14`, `max_tokens=100`):
+    //    must report `"length"` / `"max_tokens"` / `"incomplete"` (and SSE `response.incomplete`).
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(&json!({"model": "test-model", "prompt": "hello world hello world hello world", "max_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "length", "v={v}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(&json!({"model": "test-model", "prompt": "hello world hello world", "max_tokens": 100, "stream": true, "stream_options": {"include_usage": true}}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains("\"finish_reason\":\"length\""), "body={body}");
+    assert!(body.contains("prompt_tokens_details"), "body={body}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello world"}], "max_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "length", "v={v}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"model": "test-model", "input": "hello world", "max_output_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "incomplete", "v={v}");
+    assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens", "v={v}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"model": "test-model", "input": "hello world", "max_output_tokens": 100, "stream": true}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains("event: response.incomplete"), "expected response.incomplete SSE event:\n{body}");
+    assert!(!body.contains("event: response.completed"), "unexpected response.completed on incomplete:\n{body}");
+
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello world"}], "max_tokens": 100}).to_string()),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["stop_reason"], "max_tokens", "v={v}");
+
+    // 2. Prompt exceeding max_model_len=14 reports `max_model_len=14`, NOT `15`.
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(&json!({"model": "test-model", "prompt": "hello ".repeat(15), "max_tokens": 4}).to_string()),
+    );
+    assert_eq!(st, 400, "body={body}");
+    assert!(body.contains("max_model_len=14"), "body={body}");
+
+    // 3. Explicit invalid max_tokens (0 / negative) rejected with 400.
+    let (st, _, _) = http_call(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 0}).to_string()),
+    );
+    assert_eq!(st, 400);
+    let (st, _, body) = http_call(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": -3}).to_string()),
+    );
+    assert_eq!(st, 400);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["type"], "error");
+
+    // 4. Chunked transfer encoding with multiple chunks + trailing headers works.
+    let payload = json!({"model": "test-model", "prompt": "hello", "max_tokens": 2}).to_string();
+    let mid = payload.len() / 2;
+    let chunked_req = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+        mid,
+        &payload[..mid],
+        payload.len() - mid,
+        &payload[mid..]
+    );
+    let (st, _, body) = http_raw(addr, chunked_req.as_bytes());
+    assert_eq!(st, 200, "chunked body={body}");
+
+    // 5. Malformed HTTP framing: bad chunk terminator, conflicting Content-Length, `+` Content-Length,
+    //    oversized Expect: 100-continue (must NOT send 100 Continue!), oversized header line.
+    let (st, _, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
+    );
+    assert_eq!(st, 400);
+
+    let (st, _, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+    );
+    assert_eq!(st, 400);
+
+    let (st, _, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: +2\r\n\r\n{}",
+    );
+    assert_eq!(st, 400);
+
+    let (st, head, _) = http_raw(
+        addr,
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 999999999\r\n\r\n",
+    );
+    assert_eq!(st, 413);
+    assert!(!head.contains("100 Continue"), "must reject oversized body before 100 Continue: {head}");
+
+    let mut huge_hdr = b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Big: ".to_vec();
+    huge_hdr.extend(std::iter::repeat_n(b'A', 70 * 1024));
+    huge_hdr.extend_from_slice(b"\r\n\r\n");
+    let (st, _, _) = http_raw(addr, &huge_hdr);
+    assert_eq!(st, 413);
+
+    // 6. `/v1/models/:id` and `/v1/harness` work cleanly.
+    let (st, _, body) = http_call(addr, "GET", "/v1/models/org%2Fcustom-model", None);
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], "org/custom-model");
+
+    let (st, _, body) = http_call(addr, "GET", "/v1/harness", None);
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["harness"], "openai");
+
+    // 7. Abrupt client disconnect mid-stream cleans up cleanly and server keeps serving.
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = json!({"model": "test-model", "prompt": "hello", "max_tokens": 8, "stream": true}).to_string();
+        let raw = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{req}",
+            req.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut tiny = [0u8; 16];
+        let _ = s.read(&mut tiny);
+        // Drop socket immediately mid-stream.
+    }
+    let (st, _, body) = http_call(addr, "GET", "/health", None);
+    assert_eq!(st, 200, "server must stay healthy after abrupt disconnect: {body}");
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
+
+#[test]
+fn server_ssd_prefix_cache_persists_across_restart_and_clear_endpoint_works() {
+    let f = Fixture::new();
+    let cache_dir = std::env::temp_dir().join(format!(
+        "emlx-server-ssd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    let make_cfg = |disk_bytes: u64| {
+        let mut cfg = ServerConfig::new(f.0.clone());
+        cfg.port = 0;
+        cfg.model_name = "test-model".to_owned();
+        cfg.shared_cache_bytes = 0;
+        cfg.expert_cache_bytes = 0;
+        cfg.max_sequences = 2;
+        cfg.max_model_len = Some(48);
+        cfg.token_budget = 32;
+        cfg.prefix_cache_entries = 0; // pure zero-RAM SSD tier!
+        cfg.prefix_cache_dir = Some(cache_dir.clone());
+        cfg.prefix_cache_disk_bytes = disk_bytes;
+        cfg.prefix_cache_min_tokens = 1;
+        cfg
+    };
+
+    // 1. Server #1: handles Turn 1, writes snapshots to SSD, shuts down cleanly (drains writer).
+    let turn1_reply = {
+        let server = unsafe { Server::start(make_cfg(64 << 20)) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let handle = thread::spawn(move || server.run().unwrap());
+
+        let req1 = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello world"}],
+            "max_tokens": 3,
+            "stream": false
+        })
+        .to_string();
+        let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req1));
+        assert_eq!(st, 200, "body={body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        let reply = v["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        reply
+    };
+
+    // Build Turn 2 extending Turn 1.
+    let req2 = json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hello world"},
+            {"role": "assistant", "content": turn1_reply},
+            {"role": "user", "content": "hello"}
+        ],
+        "max_tokens": 4,
+        "stream": false
+    })
+    .to_string();
+
+    // Cold reference server (no disk cache, no RAM cache) for exact greedy parity.
+    let expected_turn2 = {
+        let server = unsafe { Server::start(make_cfg(0)) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let handle = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req2));
+        assert_eq!(st, 200, "body={body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let reply = v["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        reply
+    };
+
+    // 2. Server #2 (fresh restart on the same SSD dir, 0 RAM entries): must hit SSD and match cold bit-exact!
+    {
+        let server = unsafe { Server::start(make_cfg(64 << 20)) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let handle = thread::spawn(move || server.run().unwrap());
+
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["prefix_cache"]["disk_enabled"], true, "health={h}");
+        assert_eq!(h["prefix_cache"]["ram_entries"], 0, "health={h}");
+        assert!(h["prefix_cache"]["disk_entries"].as_u64().unwrap() >= 1, "health={h}");
+        assert!(h["prefix_cache"]["disk_bytes"].as_u64().unwrap() > 0, "health={h}");
+        assert_eq!(h["prefix_cache"]["disk_cap_bytes"], 64u64 << 20);
+        assert_eq!(h["prefix_cache"]["disk_bytes_read"], 0, "startup must not read payloads: {h}");
+
+        let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req2));
+        assert_eq!(st, 200, "body={body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0,
+            "expected SSD prefix cache hit after restart: {v}"
+        );
+        let actual_turn2 = v["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+        assert_eq!(actual_turn2, expected_turn2, "cross-restart SSD reply must match cold prefill bit-for-bit");
+
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["prefix_cache"]["disk_hits"], 1, "health={h}");
+        assert!(h["prefix_cache"]["disk_tokens_restored"].as_u64().unwrap() > 0, "health={h}");
+        assert!(h["prefix_cache"]["disk_bytes_read"].as_u64().unwrap() > 0, "health={h}");
+
+        // 3. POST /v1/cache/clear clears SSD files and updates /health.
+        let (st, _, body) = http_call(addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 200, "body={body}");
+        let cl: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cl["cleared"], true, "clear={cl}");
+        assert!(cl["disk_files_cleared"].as_u64().unwrap() >= 1, "clear={cl}");
+
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["prefix_cache"]["disk_entries"], 0, "health={h}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    let _ = fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn server_cache_clear_enforces_loopback_only_ipv4_ipv6_and_blocks_wildcard_bind() {
+    let f = Fixture::new();
+    let make_cfg = |host: &str| {
+        let mut cfg = ServerConfig::new(f.0.clone());
+        cfg.host = host.to_owned();
+        cfg.port = 0;
+        cfg.model_name = "test-model".to_owned();
+        cfg.shared_cache_bytes = 0;
+        cfg.expert_cache_bytes = 0;
+        cfg.max_sequences = 2;
+        cfg.max_model_len = Some(32);
+        cfg.token_budget = 16;
+        cfg.prefix_cache_disk_bytes = 0;
+        cfg
+    };
+
+    // 1. IPv4 loopback `127.0.0.1` -> 200 OK.
+    {
+        let server = unsafe { Server::start(make_cfg("127.0.0.1")) }.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let h = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 200, "127.0.0.1 cache clear failed: {body}");
+        shutdown.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+
+    // 2. IPv6 loopback `::1` -> 200 OK.
+    if let Ok(server) = unsafe { Server::start(make_cfg("::1")) } {
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let h = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 200, "::1 cache clear failed: {body}");
+        shutdown.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+
+    // 3. Wildcard bind `0.0.0.0` -> MUST refuse `POST /v1/cache/clear` with 403 Forbidden even from 127.0.0.1!
+    {
+        let server = unsafe { Server::start(make_cfg("0.0.0.0")) }.unwrap();
+        let port = server.local_addr().port();
+        let connect_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let shutdown = server.shutdown_handle();
+        let h = thread::spawn(move || server.run().unwrap());
+        let (st, _, body) = http_call(connect_addr, "POST", "/v1/cache/clear", None);
+        assert_eq!(st, 403, "0.0.0.0 must NEVER expose POST /v1/cache/clear: {body}");
+        shutdown.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn server_health_and_telemetry_show_live_ssd_writes_and_completed_disk_tokens() {
+    let f = Fixture::new();
+    let cache_dir = std::env::temp_dir().join(format!(
+        "emlx-server-live-ssd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    let mut cfg = ServerConfig::new(f.0.clone());
+    cfg.port = 0;
+    cfg.model_name = "test-model".to_owned();
+    cfg.shared_cache_bytes = 0;
+    cfg.expert_cache_bytes = 0;
+    cfg.max_sequences = 2;
+    cfg.max_model_len = Some(48);
+    cfg.token_budget = 32;
+    cfg.prefix_cache_entries = 0;
+    cfg.prefix_cache_dir = Some(cache_dir.clone());
+    cfg.prefix_cache_disk_bytes = 64 << 20;
+    cfg.prefix_cache_min_tokens = 1;
+
+    let server = unsafe { Server::start(cfg) }.unwrap();
+    let addr = server.local_addr();
+    let telemetry = server.telemetry();
+    let shutdown = server.shutdown_handle();
+    let handle = thread::spawn(move || server.run().unwrap());
+
+    // Turn 1: queues async SSD snapshot; engine then goes idle.
+    let req1 = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 3,
+        "stream": false
+    })
+    .to_string();
+    let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req1));
+    assert_eq!(st, 200, "body={body}");
+    let reply1 = serde_json::from_str::<Value>(&body).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Poll `/health` while server is IDLE (no second request!): live KvStore stats must update
+    // once the background writer finishes instead of remaining stuck at 0 entries / 1 pending!
+    let mut saw_live = false;
+    for _ in 0..40 {
+        let (st, _, body) = http_call(addr, "GET", "/health", None);
+        assert_eq!(st, 200);
+        let h: Value = serde_json::from_str(&body).unwrap();
+        if h["prefix_cache"]["disk_entries"].as_u64().unwrap_or(0) >= 1
+            && h["prefix_cache"]["disk_writes"].as_u64().unwrap_or(0) >= 1
+            && h["prefix_cache"]["disk_pending_writes"].as_u64().unwrap_or(1) == 0
+        {
+            saw_live = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(saw_live, "idle /health must reflect completed background SSD writes live");
+    let dash1 = telemetry.dashboard_sample();
+    assert!(dash1.disk_entries >= 1 && dash1.disk_bytes > 0);
+
+    // Turn 2 hits SSD: CompletedReqView in telemetry MUST record `disk_tokens > 0`!
+    let req2 = json!({
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "hello world"},
+            {"role": "assistant", "content": reply1},
+            {"role": "user", "content": "hello"}
+        ],
+        "max_tokens": 3,
+        "stream": false
+    })
+    .to_string();
+    let (st, _, body) = http_call(addr, "POST", "/v1/chat/completions", Some(&req2));
+    assert_eq!(st, 200, "body={body}");
+    let dash2 = telemetry.dashboard_sample();
+    let last = dash2.recent.last().expect("completed request recorded in telemetry");
+    assert!(
+        last.disk_tokens > 0 && last.disk_tokens == last.cached_tokens,
+        "completed request telemetry lost disk_tokens: {last:?}"
+    );
+
+    // Clear cache -> immediate `/health` must synchronously observe 0 entries.
+    let (st, _, _) = http_call(addr, "POST", "/v1/cache/clear", None);
+    assert_eq!(st, 200);
+    let (st, _, body) = http_call(addr, "GET", "/health", None);
+    assert_eq!(st, 200);
+    let h: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(h["prefix_cache"]["ram_entries"], 0);
+    assert_eq!(h["prefix_cache"]["disk_entries"], 0);
+
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&cache_dir);
 }

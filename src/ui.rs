@@ -384,7 +384,7 @@ pub fn render_hud_panel(
         "{left_prefix}{title_part}{}{right_part}",
         st.border(&"━".repeat(fill))
     );
-    rows.push(truncate_ansi(&top, outer_w));
+    rows.push(fit_ansi(&top, outer_w));
 
     for line in lines {
         let content = fit_ansi(line, inner_w);
@@ -473,7 +473,11 @@ pub enum BarTheme {
 /// Render a glowing segmented cyberpunk HUD bar (`▰`/`▱`).
 pub fn render_hud_bar(st: Style, ratio: f64, width: usize, theme: BarTheme) -> String {
     let width = width.max(4);
-    let r = ratio.clamp(0.0, 1.0);
+    let r = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let filled = ((r * width as f64).round() as usize).min(width);
     let empty = width - filled;
     let fill_str = "▰".repeat(filled);
@@ -555,8 +559,12 @@ pub fn render_braille_chart(
     floor_zero: bool,
 ) -> Vec<String> {
     let height_rows = height_rows.clamp(2, 12);
-    let axis_w = 8usize; // e.g. " 180.0 │"
-    let plot_cols = total_width.saturating_sub(axis_w).max(8);
+    let axis_w = 8usize; // e.g. " 180.0 ┤"
+    let plot_cols = if total_width > axis_w {
+        total_width - axis_w
+    } else {
+        1
+    };
     let sub_w = plot_cols * 2;
     let sub_h = height_rows * 4;
 
@@ -577,9 +585,15 @@ pub fn render_braille_chart(
     };
     let y_min = if raw_min.is_finite() { raw_min } else { 0.0 };
     let y_max = if raw_max <= y_min + 1e-6 {
-        (y_min + 10.0).max(1.0)
+        let bumped = y_min + 10.0;
+        if bumped.is_finite() {
+            bumped.max(1.0)
+        } else {
+            y_min
+        }
     } else {
-        raw_max * 1.12
+        let padded = raw_max * 1.12;
+        if padded.is_finite() { padded } else { raw_max }
     };
     let span = (y_max - y_min).max(1e-6);
 
@@ -647,7 +661,22 @@ pub fn render_braille_chart(
     }
 
     let fmt_axis = |v: f64| -> String {
-        if v >= 1000.0 {
+        if !v.is_finite() {
+            "   inf".to_owned()
+        } else if v >= 1e12 {
+            format!("{:>6.0e}", v)
+                .chars()
+                .take(6)
+                .collect::<String>()
+        } else if v >= 1e11 {
+            format!("{:>5.0}G", v / 1e9)
+        } else if v >= 1e9 {
+            format!("{:>5.1}G", v / 1e9)
+        } else if v >= 1e8 {
+            format!("{:>5.0}M", v / 1e6)
+        } else if v >= 1e6 {
+            format!("{:>5.1}M", v / 1e6)
+        } else if v >= 1000.0 {
             format!("{:>5.0}{}", v / 1000.0, if unit == "ms" { "s" } else { "k" })
         } else if v >= 100.0 {
             format!("{:>6.0}", v)
@@ -727,7 +756,11 @@ pub fn render_braille_chart(
                 line.push_str(&painted);
             }
         }
-        out.push(line);
+        if total_width < axis_w + plot_cols {
+            out.push(truncate_ansi(&line, total_width));
+        } else {
+            out.push(line);
+        }
     }
     out
 }
@@ -1115,6 +1148,7 @@ pub struct LiveReqView {
     pub stream: bool,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub disk_tokens: usize,
     pub output_tokens: usize,
     pub elapsed_ms: f64,
     pub ttft_ms: Option<f64>,
@@ -1131,6 +1165,7 @@ pub struct CompletedReqView {
     pub stream: bool,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub disk_tokens: usize,
     pub miss_lcp: usize,
     pub miss_cached_len: usize,
     pub output_tokens: usize,
@@ -1152,6 +1187,13 @@ pub struct DashboardSample {
     pub prefix_hits: usize,
     pub prefix_misses: usize,
     pub prefix_cached_tokens: usize,
+    pub disk_enabled: bool,
+    pub disk_entries: usize,
+    pub disk_bytes: u64,
+    pub disk_cap_bytes: u64,
+    pub disk_hits: u64,
+    pub disk_misses: u64,
+    pub disk_tokens_restored: u64,
     pub draft_verified: usize,
     pub draft_accepted: usize,
     pub draft_replayed: usize,
@@ -1253,8 +1295,9 @@ impl DashboardState {
         cols: usize,
         rows: usize,
     ) -> String {
-        let cols = cols.max(20);
-        let rows = rows.max(4);
+        if cols == 0 || rows == 0 {
+            return "\x1b[H\x1b[J".to_owned();
+        }
         let cur_tps = self.tps_history.back().copied().unwrap_or(0.0);
         let uptime = fmt_uptime(self.started.elapsed().as_secs());
 
@@ -1526,23 +1569,48 @@ impl DashboardState {
         let pc_total = s.prefix_hits + s.prefix_misses;
         let pc_ratio = if pc_total > 0 {
             s.prefix_hits as f64 / pc_total as f64
+        } else if s.disk_enabled && s.disk_cap_bytes > 0 {
+            s.disk_bytes as f64 / s.disk_cap_bytes as f64
         } else if s.prefix_capacity > 0 {
             s.prefix_entries as f64 / s.prefix_capacity as f64
         } else {
             0.0
         };
-        let g_prefix = format!(
-            "{} {} {} {}",
-            st.green_bold("PREFIX "),
-            render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
-            st.green(&format!("{}/{} slots", s.prefix_entries, s.prefix_capacity)),
-            st.muted(&format!(
-                "{}H/{}M {}tok",
-                s.prefix_hits,
-                s.prefix_misses,
-                fmt_num(s.prefix_cached_tokens)
-            )),
-        );
+        let g_prefix = if s.disk_enabled {
+            format!(
+                "{} {} {} {}",
+                st.green_bold("PREFIX "),
+                render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
+                st.green(&format!(
+                    "RAM:{}/{} SSD:{}e {}/{}",
+                    s.prefix_entries,
+                    s.prefix_capacity,
+                    s.disk_entries,
+                    fmt_bytes(s.disk_bytes as usize),
+                    fmt_bytes(s.disk_cap_bytes as usize)
+                )),
+                st.muted(&format!(
+                    "{}H({}ssd)/{}M {}tok",
+                    s.prefix_hits,
+                    s.disk_hits,
+                    s.prefix_misses,
+                    fmt_num(s.prefix_cached_tokens)
+                )),
+            )
+        } else {
+            format!(
+                "{} {} {} {}",
+                st.green_bold("PREFIX "),
+                render_hud_bar(st, pc_ratio, bar_w, BarTheme::Emerald),
+                st.green(&format!("{}/{} slots", s.prefix_entries, s.prefix_capacity)),
+                st.muted(&format!(
+                    "{}H/{}M {}tok",
+                    s.prefix_hits,
+                    s.prefix_misses,
+                    fmt_num(s.prefix_cached_tokens)
+                )),
+            )
+        };
 
         let spec_ratio = if s.draft_verified > 0 {
             s.draft_accepted as f64 / s.draft_verified as f64
@@ -1622,7 +1690,9 @@ impl DashboardState {
             } else {
                 st.amber_bold(&format!("{spin_glyph} PREFILL"))
             };
-            let cache_str = if req.cached_tokens > 0 {
+            let cache_str = if req.disk_tokens > 0 {
+                format!(" {}", st.cyan(&format!("({} SSD)", req.disk_tokens)))
+            } else if req.cached_tokens > 0 {
                 format!(" {}", st.green(&format!("({} cached)", req.cached_tokens)))
             } else {
                 String::new()
@@ -1658,7 +1728,9 @@ impl DashboardState {
             } else {
                 st.red_bold(&status_s)
             };
-            let cache_part = if req.cached_tokens > 0 {
+            let cache_part = if req.disk_tokens > 0 {
+                format!(" {}", st.cyan(&format!("({}⚡ssd)", req.disk_tokens)))
+            } else if req.cached_tokens > 0 {
                 format!(" {}", st.green(&format!("({}⚡)", req.cached_tokens)))
             } else if req.miss_cached_len > 0 && req.miss_lcp > 0 {
                 format!(" {}", st.muted(&format!("(miss@{}/{})", req.miss_lcp, req.miss_cached_len)))
@@ -1685,7 +1757,9 @@ impl DashboardState {
             if req.stream {
                 badges.push_str(&format!(" {}", st.muted("sse")));
             }
-            if req.cached_tokens > 0 {
+            if req.disk_tokens > 0 {
+                badges.push_str(&format!(" {}", st.cyan_bold("⚡ssd")));
+            } else if req.cached_tokens > 0 {
                 badges.push_str(&format!(" {}", st.green_bold("⚡cache")));
             }
             if req.used_thinking {
@@ -1835,6 +1909,7 @@ pub fn print_help(to_stderr: bool) {
     s.push('\n');
 
     s.push_str(&section("BENCHMARKS & DIAGNOSTICS"));
+    s.push_str(&row("cache", "<status|clear> [--dir <PATH>]", "Inspect or clear persistent SSD prefix KV cache"));
     s.push_str(&row("bench-decode", "<MODEL> <PROMPT> <N>", "JSON decode latency, TTFT, and cache telemetry"));
     s.push_str(&row("bench-batch", "<MODEL> <N> <CC> <BUDGET> ...", "JSON batched + speculative throughput benchmark"));
     s.push_str(&row("inspect", "<PATH|FILE.rax|REPO> [--verify]", "Inspect .rax or SafeTensors layout, quantization & SHA-256"));
@@ -1925,13 +2000,17 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache budget (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "Bounded MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
-            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU prefix-cache slots (default: 4, 0 disables)"));
+            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
+            s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory (default: ~/.cache/inferrax/kv-cache)"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; e.g. 32g, 0 disables)"));
+            s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
+            s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
             s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("ENDPOINTS")));
             s.push_str("    OpenAI:     POST /v1/chat/completions • POST /v1/responses • POST /v1/completions • GET /v1/models\n");
             s.push_str("    Anthropic:  POST /v1/messages • POST /v1/messages/count_tokens\n");
-            s.push_str("    Harness:    GET /v1/harness • GET /api/v0/models • GET /props • GET /health\n\n");
+            s.push_str("    Harness:    GET /v1/harness • GET /api/v0/models • GET /props • GET /health • POST /v1/cache/clear\n\n");
         }
         "pack" | "convert" => {
             s.push_str(&format!(
@@ -2006,6 +2085,11 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));
+            s.push_str(&flag("--prefix-cache-entries <N>", "Warm GPU RAM prefix-cache slots (default: 1, 0 = pure SSD)"));
+            s.push_str(&flag("--prefix-cache-dir <PATH>", "Persistent SSD prefix KV cache directory"));
+            s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; default: 32g, 0 disables)"));
+            s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
+            s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
             s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
             s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
             s.push('\n');
@@ -2070,6 +2154,21 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--small", "Run smaller 320x288 resident Metal MoE microbenchmark"));
             s.push('\n');
         }
+        "cache" => {
+            s.push_str(&format!(
+                "  {} {} {}\n\n",
+                st.white_bold("Usage:"),
+                st.cyan_bold("inferrax cache"),
+                st.muted("<status|clear> [--dir <PATH>]")
+            ));
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("SUBCOMMANDS")));
+            s.push_str(&flag("status", "Show cached models, entry counts, and SSD disk usage"));
+            s.push_str(&flag("clear", "Delete all cached `.kvcache` snapshots in the cache directory"));
+            s.push('\n');
+            s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
+            s.push_str(&flag("--dir, --prefix-cache-dir <PATH>", "Cache root directory (default: $INFERRAX_CACHE_DIR/kv-cache or ~/.cache/inferrax/kv-cache)"));
+            s.push('\n');
+        }
         other => {
             return Err(format!(
                 "unknown help topic '{other}' (run `inferrax --help` for all commands)"
@@ -2097,7 +2196,7 @@ pub struct RequestLog<'a> {
     pub used_tools: bool,
 }
 
-pub fn log_server_request(r: &RequestLog<'_>) {
+pub fn log_server_request_with_disk(r: &RequestLog<'_>, disk_tokens: usize) {
     let st = Style::stderr();
     let ts = st.muted(&clock_hms());
     let status_s = format!("{}", r.status);
@@ -2110,7 +2209,12 @@ pub fn log_server_request(r: &RequestLog<'_>) {
     };
     let tok_s = compute_tok_s(r.output_tokens, r.elapsed_ms, r.ttft_ms);
 
-    let cache_part = if r.cached_tokens > 0 {
+    let cache_part = if disk_tokens > 0 {
+        format!(
+            " {}",
+            st.cyan(&format!("({disk_tokens} SSD)"))
+        )
+    } else if r.cached_tokens > 0 {
         format!(
             " {}",
             st.green(&format!("({} cached)", r.cached_tokens))
@@ -2128,7 +2232,9 @@ pub fn log_server_request(r: &RequestLog<'_>) {
     if r.stream {
         badges.push_str(&format!(" {}", st.muted("sse")));
     }
-    if r.cached_tokens > 0 {
+    if disk_tokens > 0 {
+        badges.push_str(&format!(" {}", st.cyan_bold("⚡ssd")));
+    } else if r.cached_tokens > 0 {
         badges.push_str(&format!(" {}", st.green_bold("⚡cache")));
     }
     if r.used_thinking {
@@ -2157,6 +2263,10 @@ pub fn log_server_request(r: &RequestLog<'_>) {
         st.magenta("→"),
         r.output_tokens,
     );
+}
+
+pub fn log_server_request(r: &RequestLog<'_>) {
+    log_server_request_with_disk(r, 0);
 }
 
 /// Compute decode throughput (tok/s) excluding TTFT when `output_tokens > 1`.
@@ -2241,6 +2351,13 @@ mod tests {
             prefix_hits: 3,
             prefix_misses: 2,
             prefix_cached_tokens: 82_000,
+            disk_enabled: true,
+            disk_entries: 6,
+            disk_bytes: 3u64 << 30,
+            disk_cap_bytes: 32u64 << 30,
+            disk_hits: 2,
+            disk_misses: 1,
+            disk_tokens_restored: 54_000,
             draft_verified: 400,
             draft_accepted: 320,
             draft_replayed: 0,
@@ -2257,6 +2374,7 @@ mod tests {
                 stream: true,
                 prompt_tokens: 37292,
                 cached_tokens: 36800,
+                disk_tokens: 36800,
                 output_tokens: 142,
                 elapsed_ms: 1900.0,
                 ttft_ms: Some(420.0),
@@ -2270,6 +2388,7 @@ mod tests {
                 stream: true,
                 prompt_tokens: 17304,
                 cached_tokens: 17200,
+                disk_tokens: 17200,
                 miss_lcp: 0,
                 miss_cached_len: 0,
                 output_tokens: 322,
@@ -2307,5 +2426,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tiny_terminals_and_extreme_values_never_panic_or_overflow_bounds() {
+        let st = test_style(true, true);
+        let meta = DashboardMeta {
+            addr: "127.0.0.1:8085".into(),
+            model_name: "Very-Long-Model-Name-With-Unicode-⚡-1234567890".into(),
+            harness: "xerxes".into(),
+            template: "qwen4".into(),
+            thinking: "xhigh".into(),
+            weights_fmt: "mxfp4".into(),
+            act_quant: "auto".into(),
+            max_model_len: 131_072,
+            concurrency: 8,
+            token_budget: 24576,
+            spec_label: "DFLASH2".into(),
+            kv_fmt: "int8".into(),
+            expert_budget_bytes: 16usize << 30,
+            total_ram_bytes: 64u64 << 30,
+        };
+        let state = DashboardState::new();
+        let sample = DashboardSample::default();
+
+        for &(cols, rows) in &[
+            (0usize, 0usize),
+            (1, 1),
+            (5, 2),
+            (10, 3),
+            (19, 5),
+            (55, 13),
+            (56, 14),
+            (104, 20),
+        ] {
+            let frame = state.render_frame(st, &meta, &sample, cols, rows);
+            if cols == 0 || rows == 0 {
+                assert_eq!(frame, "\x1b[H\x1b[J");
+                continue;
+            }
+            let lines: Vec<&str> = frame.split('\n').collect();
+            assert!(
+                lines.len() <= rows,
+                "rows {} exceeded {rows} at {cols}x{rows}",
+                lines.len()
+            );
+            for (i, line) in lines.iter().enumerate() {
+                let vis = visible_len(line);
+                assert!(
+                    vis <= cols,
+                    "line {i} vis={vis} exceeded cols={cols} at {cols}x{rows}"
+                );
+            }
+        }
+
+        // Non-finite & extreme values in braille chart and HUD bar must never panic or exceed width.
+        let extreme = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 999_999_999.0, 1e12, f64::MAX];
+        for width in [4usize, 8, 12, 16, 44] {
+            let rows = render_braille_chart(
+                st,
+                &extreme,
+                width,
+                4,
+                ChartTheme::CyberVelocity,
+                "tok/s",
+                true,
+            );
+            assert_eq!(rows.len(), 4);
+            for (i, r) in rows.iter().enumerate() {
+                assert!(
+                    visible_len(r) <= width,
+                    "braille row {i} vis={} exceeded width={width}",
+                    visible_len(r)
+                );
+            }
+        }
+        let _ = render_hud_bar(st, f64::NAN, 10, BarTheme::Thermal);
+        let _ = render_hud_bar(st, f64::INFINITY, 10, BarTheme::Thermal);
+        let _ = render_hud_bar(st, f64::NEG_INFINITY, 10, BarTheme::Thermal);
+    }
+
+    #[test]
+    fn prefix_hud_does_not_double_count_ssd_only_hits_or_misses() {
+        let st = test_style(false, false);
+        let meta = DashboardMeta {
+            addr: "127.0.0.1:8085".into(),
+            model_name: "TestModel".into(),
+            harness: "none".into(),
+            template: "chatml".into(),
+            thinking: "off".into(),
+            weights_fmt: "native".into(),
+            act_quant: "auto".into(),
+            max_model_len: 32_768,
+            concurrency: 1,
+            token_budget: 4096,
+            spec_label: "off".into(),
+            kv_fmt: "fp16".into(),
+            expert_budget_bytes: 0,
+            total_ram_bytes: 32u64 << 30,
+        };
+        let state = DashboardState::new();
+        let sample = DashboardSample {
+            prefix_capacity: 0,
+            prefix_entries: 0,
+            prefix_hits: 2,
+            prefix_misses: 1,
+            prefix_cached_tokens: 4096,
+            disk_enabled: true,
+            disk_entries: 2,
+            disk_bytes: 100 << 20,
+            disk_cap_bytes: 32u64 << 30,
+            disk_hits: 2,
+            disk_misses: 1,
+            disk_tokens_restored: 4096,
+            ..DashboardSample::default()
+        };
+        let frame = state.render_frame(st, &meta, &sample, 180, 36);
+        assert!(frame.contains("2H(2ssd)/1M"), "expected exact 2H(2ssd)/1M without double-counting, got:\n{frame}");
+        assert!(frame.contains("▰▰▰▰▰▰▰▰▰▱▱▱▱▱"), "expected 2/3 bar ratio (9/14 filled), got:\n{frame}");
     }
 }

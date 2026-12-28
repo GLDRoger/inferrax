@@ -310,9 +310,16 @@ impl Qwen4 {
         self.mtp.as_ref().is_some_and(|m| m.active)
     }
 
-    pub(crate) fn observe_mtp(&mut self, tokens: &[u32], pre_mixer: &[Vec<f32>], keep: usize) {
+    pub(crate) fn observe_mtp(
+        &mut self,
+        tokens: &[u32],
+        pre_mixer: &[Vec<f32>],
+        keep: usize,
+        start_pos: usize,
+        mm: Option<&PromptMultimodal>,
+    ) {
         if let Some(m) = &mut self.mtp {
-            m.observe(tokens, pre_mixer, keep);
+            m.observe(tokens, pre_mixer, keep, start_pos, mm);
         }
     }
 
@@ -411,7 +418,7 @@ impl Qwen4 {
 
     pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &Qwen4PromptSnap) -> bool {
         let Ok(gpu) = c.gpu() else { return false };
-        if snap.qk_slots.len() != self.layers.len() {
+        if snap.qk_slots.len() != self.layers.len() || self.mtp.is_some() != snap.mtp.is_some() {
             return false;
         }
         if let Some(db) = &snap.delta_bufs {
@@ -440,6 +447,11 @@ impl Qwen4 {
                 return false;
             }
         }
+        if let (Some(m), Some(ms)) = (&mut self.mtp, &snap.mtp) {
+            if !m.restore(c, ms) {
+                return false;
+            }
+        }
         for (l, &qk) in self.layers.iter_mut().zip(&snap.qk_slots) {
             let Some(st) = l.block.resident_state() else { return false };
             st.restore_prompt_meta(snap.pos, qk);
@@ -455,11 +467,6 @@ impl Qwen4 {
                     p.gpu_pos = *gp;
                 }
                 ple_i += 1;
-            }
-        }
-        if let (Some(m), Some(ms)) = (&mut self.mtp, &snap.mtp) {
-            if !m.restore(c, ms) {
-                return false;
             }
         }
         true
@@ -520,10 +527,11 @@ impl Qwen4 {
                 }
             }
         }
-        cloned.rope_delta = self.rope_delta;
         if let Some(m) = &mut self.mtp {
             cloned.mtp = Some(m.clone_live(c)?);
         }
+        cloned.set_context_limit(self.limit);
+        cloned.set_rope_delta(self.rope_delta);
         Some(cloned)
     }
 
@@ -792,6 +800,27 @@ impl Qwen4 {
         Ok(embed)
     }
 
+    fn qsa_compress_ratio(&mut self) -> Option<usize> {
+        self.layers.iter_mut().find_map(|l| {
+            l.block
+                .resident_state()
+                .filter(|s| s.qsa_val().block_topk > 0)
+                .map(|s| s.qsa_val().compress_ratio as usize)
+        })
+    }
+
+    fn chunk_needs_mrope_with_qsa(&mut self, mm: &PromptMultimodal, start: usize, len: usize) -> bool {
+        if mm.chunk_needs_mrope(start, len, self.rope_delta) {
+            return true;
+        }
+        let Some(r) = self.qsa_compress_ratio().filter(|&r| r > 1) else {
+            return false;
+        };
+        let b0 = start / r;
+        let b1 = (start + len) / r;
+        b1 > b0 && (b0 * r) < start && mm.chunk_needs_mrope(b0 * r, 1, self.rope_delta)
+    }
+
     fn embed_into(&self, c: &Checkpoint, token: u32, dst: &mut Vec<f32>) -> Result<(), String> {
         dst.clear();
         let target_cap = STREAMS * self.width;
@@ -849,13 +878,13 @@ impl Qwen4 {
                     Some(&state.cached_final), greedy_head, final_cap_slot.is_some(), need_pre,
                 ).ok().flatten();
                 let mrope_buf = mm.and_then(|m| {
-                    m.chunk_needs_mrope(*start, 1)
+                    state
+                        .chunk_needs_mrope_with_qsa(m, *start, 1)
                         .then(|| (m.chunk_mrope_flat(*start, 1), m.axis_bits))
                 });
                 let qsa_blk_buf = mm.and_then(|m| {
                     mrope_buf.as_ref()?;
-                    let r = state.layers.iter_mut()
-                        .find_map(|l| l.block.resident_state().filter(|s| s.qsa_val().block_topk > 0).map(|s| s.qsa_val().compress_ratio as usize))?;
+                    let r = state.qsa_compress_ratio()?;
                     let b0 = *start / r;
                     let b1 = (*start + 1) / r;
                     (b1 > b0).then(|| {
@@ -970,12 +999,15 @@ impl Qwen4 {
                 let mut routed = Vec::new();
                 // Equal-length spans at the same position share the stateless
                 // grids. No padding, cross-request attention or replay on miss.
-                let ready: Vec<_> = rows.iter().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
+                let ready: Vec<_> = rows.iter_mut().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
                     let len = span.iter().take_while(|x| x.is_ok()).count();
-                    let needs_mrope = mm.is_some_and(|m| m.chunk_needs_mrope(*start, len));
-                    (!handled[r] && len != 0).then_some((r, *start, len, state.rope_delta, needs_mrope))
+                    let needs_mrope = mm.is_some_and(|m| state.chunk_needs_mrope_with_qsa(m, *start, len));
+                    (!handled[r] && len != 0 && len <= Self::BATCH_ROWS)
+                        .then_some((r, *start, len, state.rope_delta, needs_mrope))
                 }).collect();
-                for group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
+                for raw_group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
+                    let max_seqs = (Self::BATCH_ROWS / raw_group[0].2).clamp(1, 8);
+                    for group in raw_group.chunks(max_seqs) {
                     let (r0, start, len, _, needs_mrope) = group[0];
                     let final_ids = rows[0].0.final_ids;
                     let lm_head_id = rows[0].0.lm_head_id;
@@ -1078,6 +1110,7 @@ impl Qwen4 {
                         },
                     }
                     for &(r, _, _, _, _) in group { handled[r] = true; }
+                    }
                 }
                 routed.sort_by_key(|entry| entry.0);
                 // The fallback SwiGLU grids still take at most eight inputs per expert.
@@ -1119,9 +1152,14 @@ impl Qwen4 {
             }
             for span in attention.chunk_by(|a, b| a.0 == b.0) {
                 let r = span[0].0;
-                let (state, _, start, _) = &mut rows[r];
+                let (state, _, start, mm) = &mut rows[r];
                 let xs: Vec<_> = span.iter().map(|(_, _, x, _)| x.as_slice()).collect();
-                match state.layers[i].block.attend_span(c, &xs, *start, 1.) {
+                let mrope_buf = mm.and_then(|m| {
+                    m.chunk_needs_mrope(*start, xs.len(), state.rope_delta)
+                        .then(|| (m.chunk_mrope_flat(*start, xs.len()), m.axis_bits))
+                });
+                let mrope = mrope_buf.as_ref().map(|(pos, bits)| (pos.as_slice(), *bits));
+                match state.layers[i].block.attend_span_with_rope(c, &xs, *start, 1., state.rope_delta, mrope) {
                     Err(error) => {
                         // The failed submission may cover several positions.
                         // Discard the whole span without blaming its first token.
@@ -1469,7 +1507,7 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
     for (j, next_ngrams) in ple_commits {
         if j >= advanced { break; }
         for ((layers, _), (ng, group_rows)) in sequences.iter_mut().zip(next_ngrams.into_iter().zip(rows.chunks(span))) {
-            if group_rows[0].failure.is_some() { continue; }
+            if group_rows.iter().any(|r| r.failure.is_some()) { continue; }
             if let Some(ple) = &mut layers[j].ple {
                 ple.ngrams = ng;
                 ple.gpu_pos += span as u32;
@@ -1714,6 +1752,9 @@ impl Ple {
             let mut ng = if idx == 0 {
                 self.ngrams.clone()
             } else {
+                if par < 0 || (par as usize) >= states.len() {
+                    return Err(format!("invalid PLE tree parent {par} for node {idx}"));
+                }
                 states[par as usize].clone()
             };
             for row in ng.rows(token) {
@@ -1874,5 +1915,198 @@ mod tests {
         for ids in [json!([0]), json!([5]), json!([2, 2]), json!([-1])] {
             assert!(ple_layers(&json!({"ple_layer_ids": ids}), 4).is_err());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent SSD prefix cache (`IRXKV001`) state export / import.
+// ---------------------------------------------------------------------------
+
+const QWEN4_SSD_V1: u8 = 1;
+
+/// Validated persistent-SSD import plan for one PLE block.
+struct PleImport {
+    previous: Vec<u32>,
+    history: std::collections::VecDeque<Vec<f32>>,
+    gpu_pos: u32,
+    ring: Option<usize>,
+}
+
+impl Qwen4 {
+    /// Export the complete decoder state at `pos` (same buffer set as `clone_live`)
+    /// as CPU metadata plus CPU-visible buffer copies. `None` if unsupported/unclean.
+    ///
+    /// Layout: per layer the resident attention state (`memory` — GQA KV trimmed to the
+    /// first `pos` token rows, whole Delta state — and whole QSA `raw_k`/`block_k`), then
+    /// the PLE n-gram/conv history, `gpu_pos` and whole ring; then the MTP drafter (CPU
+    /// fields + layer states at its `committed_pos`). Every buffer's total capacity is
+    /// stored so the importer reproduces identical growth behaviour.
+    pub(crate) fn export_state(&mut self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
+        if pos == 0 || pos > self.limit || !self.can_verify() {
+            return None;
+        }
+        let gpu = c.gpu().ok()?;
+        let mut w = crate::kv_store::MetaWriter::default();
+        let mut ptrs = Vec::with_capacity(self.layers.len() * 2 + 4);
+        let mut lens = Vec::with_capacity(self.layers.len() * 2 + 4);
+        w.u8(QWEN4_SSD_V1).usize(self.limit).i32(self.rope_delta).usize(self.layers.len());
+        for l in &mut self.layers {
+            let st = l.block.resident_state()?;
+            if !st.is_clean_for_prefill(pos, 0) {
+                return None;
+            }
+            st.export_ssd(&mut w, &mut ptrs, &mut lens)?;
+            match &l.ple {
+                None => { w.u8(0); }
+                Some(p) => {
+                    w.u8(1);
+                    p.ngrams.put_state(&mut w);
+                    p.conv.put_state(&mut w)?;
+                    w.u32(p.gpu_pos);
+                    let ring = p.gpu_state.ring_ptr();
+                    if ring.is_null() {
+                        if p.gpu_pos > 0 {
+                            return None;
+                        }
+                        w.bool(false);
+                    } else {
+                        let total = crate::linear::Linear::buffer_len(ring);
+                        if total == 0 {
+                            return None;
+                        }
+                        w.bool(true).usize(total);
+                        ptrs.push(ring);
+                        lens.push(total);
+                    }
+                }
+            }
+        }
+        match &mut self.mtp {
+            None => { w.u8(0); }
+            Some(m) => {
+                w.u8(1);
+                m.export_ssd(&mut w, &mut ptrs, &mut lens)?;
+            }
+        }
+        let bufs = if ptrs.is_empty() {
+            crate::linear::SharedBuffers::empty()
+        } else {
+            gpu.snapshot_shared(&ptrs, &lens)?
+        };
+        Some((w.0, bufs))
+    }
+
+    /// Rebuild a fresh decoder's state at `pos` from `export_state` output.
+    pub(crate) fn import_state(&mut self, c: &Checkpoint, pos: usize, meta: &[u8], bufs: &crate::linear::SharedBuffers) -> bool {
+        use crate::kv_store::PayloadSource;
+        let Ok(gpu) = c.gpu() else { return false };
+        let Ok(vocab) = dim(c.text(), "vocab_size") else { return false };
+        let vocab = u32::try_from(vocab).unwrap_or(u32::MAX);
+        if pos == 0 || pos > self.limit || !self.can_verify() {
+            return false;
+        }
+        // Phase 1: parse and validate meta + staged buffer geometry without mutating `self` or allocating.
+        let mut r = crate::kv_store::MetaReader::new(meta);
+        let (Some(QWEN4_SSD_V1), Some(limit), Some(rope_delta), Some(n)) = (r.u8(), r.usize(), r.i32(), r.usize()) else {
+            return false;
+        };
+        if limit != self.limit
+            || n != self.layers.len()
+            || rope_delta > 0
+            || (pos as i64).checked_add(i64::from(rope_delta)).is_none_or(|p| p < 0)
+        {
+            return false;
+        }
+        let ring_bytes = self.width * STREAMS * size_of::<f32>();
+        let mut plans = Vec::with_capacity(n);
+        let mut want = Vec::with_capacity(bufs.len());
+        for l in &mut self.layers {
+            let Some(st) = l.block.resident_state() else { return false };
+            let Some(sp) = st.parse_ssd(&mut r, pos, &mut want) else { return false };
+            let ple = match (r.u8(), &l.ple) {
+                (Some(0), None) => None,
+                (Some(1), Some(p)) => {
+                    if p.gpu_pos != 0 || !p.gpu_state.ring_ptr().is_null() {
+                        return false;
+                    }
+                    let Some(previous) = p.ngrams.parse_state(&mut r, vocab) else { return false };
+                    let Some(history) = p.conv.parse_state(&mut r) else { return false };
+                    let (Some(gpu_pos), Some(has_ring)) = (r.u32(), r.bool()) else { return false };
+                    if gpu_pos as usize > pos || (gpu_pos > 0 && !has_ring) {
+                        return false;
+                    }
+                    let ring = if has_ring {
+                        match r.usize() {
+                            Some(total) if Some(total) == p.meta.ring_cap.checked_mul(ring_bytes) => {
+                                want.push(total);
+                                Some(total)
+                            }
+                            _ => return false,
+                        }
+                    } else {
+                        None
+                    };
+                    Some(PleImport { previous, history, gpu_pos, ring })
+                }
+                _ => return false,
+            };
+            plans.push((sp, ple));
+        }
+        let mtp_plan = match (r.u8(), &mut self.mtp) {
+            (Some(0), None) => None,
+            (Some(1), Some(m)) => match m.parse_ssd(&mut r, pos, rope_delta, vocab as usize, &mut want) {
+                Some(p) => Some(p),
+                None => return false,
+            },
+            _ => return false,
+        };
+        if !r.is_empty() || bufs.len() != want.len() || (0..bufs.len()).any(|i| bufs.bytes(i).len() != want[i]) {
+            return false;
+        }
+        // Phase 2: allocate exact capacities from the decoder pool and adopt them
+        // (so `Drop` always recycles on failure), then blit before committing CPU state.
+        let mut dsts = Vec::with_capacity(want.len());
+        let mut ple_commits = Vec::with_capacity(plans.len());
+        for (l, (sp, ple)) in self.layers.iter_mut().zip(plans) {
+            let Some(st) = l.block.resident_state() else { return false };
+            if !st.apply_ssd(gpu, &sp, &mut dsts) {
+                return false;
+            }
+            if let (Some(p), Some(pi)) = (&mut l.ple, ple) {
+                if let Some(total) = pi.ring {
+                    let b = gpu.alloc_private(total);
+                    if b.is_null() {
+                        return false;
+                    }
+                    p.gpu_state.adopt_cloned_ring(gpu, b);
+                    dsts.push(b);
+                }
+                ple_commits.push(Some(pi));
+            } else {
+                ple_commits.push(None);
+            }
+        }
+        if let (Some(m), Some(mp)) = (&mut self.mtp, &mtp_plan) {
+            if !m.alloc_ssd_buffers(gpu, mp, &mut dsts) {
+                return false;
+            }
+        }
+        // Phase 3: one synchronous blit of all staged sections into the adopted private buffers.
+        debug_assert_eq!(dsts.len(), bufs.len());
+        if !gpu.restore_shared(bufs, &dsts) {
+            return false;
+        }
+        for (l, pi) in self.layers.iter_mut().zip(ple_commits) {
+            if let (Some(p), Some(pi)) = (&mut l.ple, pi) {
+                p.ngrams.set_previous(pi.previous);
+                p.conv.set_history(pi.history);
+                p.gpu_pos = pi.gpu_pos;
+            }
+        }
+        self.set_rope_delta(rope_delta);
+        if let (Some(m), Some(mp)) = (&mut self.mtp, mtp_plan) {
+            m.apply_ssd_cpu(mp);
+        }
+        true
     }
 }

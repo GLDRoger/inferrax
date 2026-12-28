@@ -2,7 +2,7 @@
 """
 Reproducible Apple Silicon benchmark harness comparing:
   1. inferrax   (Rust + Native Metal 4.1, bounded selective MoE residency, DFlash2 / MTP)
-  2. Apple MLX  (mlx-vlm / mlx-lm / omlx full-model load)
+  2. Apple MLX  (mlx-vlm / mlx-lm full-model load)
   3. llama.cpp  (optional: llama-server on a matching GGUF checkpoint)
 
 Examples:
@@ -15,7 +15,7 @@ Examples:
   # Mistral 5 95B-A7B: inferrax (20/23/25 GiB bounded residency) vs Apple MLX
   python3 benchmarks/compare.py mistral5 \
       --model /path/to/Mistral-Large-5-95B-A7B-MLX \
-      --mlx-python /path/to/omlx/python3
+      --mlx-python /path/to/mlx/python3
 
   # Optional llama.cpp GGUF comparison (any OpenAI-compatible llama-server build)
   python3 benchmarks/compare.py llama \
@@ -365,12 +365,12 @@ import json, time
 from pathlib import Path
 import mlx.core as mx
 from mlx_lm.models.cache import make_prompt_cache
-from omlx.patches.mistral_large5.loading import load
+from mlx_vlm import load
 
 mx.set_cache_limit(256 << 20)
 t0 = time.perf_counter()
-model, proc = load(Path({model_dir!r}), load_vision=False, load_mtp=False)
-lm = model.language_model
+model, proc = load(str(Path({model_dir!r})))
+lm = model.language_model if hasattr(model, 'language_model') else model
 mx.synchronize()
 load_s = round(time.perf_counter() - t0, 2)
 tok = proc.tokenizer if hasattr(proc, 'tokenizer') else proc
@@ -401,7 +401,7 @@ for trial in range({trials + 1}):
         'ttft_ms': round((first - ts) * 1000, 1),
         'decode_tok_s': round((len(gen) - 1) / max(end - first, 1e-6), 1),
     }})
-print(json.dumps({{'engine': 'mlx_omlx', 'load_s': load_s, 'peak_mlx_gib': round(mx.get_peak_memory() / (1<<30), 2), 'trials': out_rows}}))
+print(json.dumps({{'engine': 'mlx', 'load_s': load_s, 'peak_mlx_gib': round(mx.get_peak_memory() / (1<<30), 2), 'trials': out_rows}}))
 """
     res = subprocess.run(
         ["/usr/bin/time", "-l", mlx_python, "-c", snippet],

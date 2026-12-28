@@ -58,6 +58,7 @@ pub(crate) struct Packed {
     pub gpu_addr: u64,
     pub quant: Option<(crate::quant::QuantFormat, f32)>,
     pub expanded_g64: bool,
+    pub fractional_q4_group: u32,
     owned: bool,
 }
 
@@ -136,6 +137,7 @@ impl ExpertBuffer {
             gpu_addr: slab.gpu_addr.saturating_add(offset as u64),
             quant: None,
             expanded_g64: false,
+            fractional_q4_group: 0,
             owned: false,
         };
         Self { packed, contents: ptr, slab: Some((slab, slab_id, free)) }
@@ -324,6 +326,41 @@ impl NativeProjection {
                 packed_offset: packed.offset,
             });
         }
+        if let Some(fq) = m.fractional_q4 {
+            let Some(packed) = m.packed else {
+                return Err("fractional_q4 projection requires an uploaded Metal buffer".into());
+            };
+            let out_group = if fq.group >= 64 && fq.group.is_multiple_of(64) {
+                64
+            } else {
+                fq.group
+            };
+            if !m.width.is_multiple_of(out_group) || !(m.width * 4).is_multiple_of(32) {
+                return Err(format!("invalid fractional_q4 width {} for group {out_group}", m.width));
+            }
+            return Ok(Self {
+                layout: Layout {
+                    cols: u32::try_from(m.width).map_err(|_| "fractional_q4 cols overflow")?,
+                    bits: 4,
+                    group: out_group as u32,
+                    format: 2, // BF16 scales/biases
+                    weight_stride: m.width / 2,
+                    param_stride: (m.width / out_group) * 2,
+                    silu_scale: 0.0,
+                    lane_tile: 0,
+                    quant_fmt: 0,
+                    tensor_scale: 1.0,
+                },
+                rows: m.rows,
+                x: ptr::null(),
+                data: m.data.as_ptr(),
+                scales: ptr::null(),
+                biases: ptr::null(),
+                output: ptr::null_mut(),
+                packed: packed.handle.as_ptr(),
+                packed_offset: packed.offset,
+            });
+        }
         let mut layout = Layout::checked(m.width, m.rows, m.dtype, m.data.len(), m.affine)?;
         if m.packed.is_some_and(|p| p.expanded_g64) {
             layout.group = 64;
@@ -370,6 +407,21 @@ impl NativeProjection {
 
     pub(crate) fn is_packed(&self) -> bool {
         !self.packed.is_null()
+    }
+
+    /// Slice a contiguous row range `[start_row .. start_row + sub_rows)` from a packed dense projection.
+    pub(crate) fn slice_dense_rows(&self, start_row: usize, sub_rows: usize) -> Option<Self> {
+        if self.packed.is_null()
+            || self.layout.bits != 0
+            || self.layout.quant_fmt != 0
+            || start_row.checked_add(sub_rows).is_none_or(|e| e > self.rows)
+        {
+            return None;
+        }
+        let mut out = *self;
+        out.rows = sub_rows;
+        out.packed_offset = self.packed_offset.checked_add(start_row.checked_mul(self.layout.weight_stride)?)?;
+        Some(out)
     }
 
     /// Raw GPU buffer + byte offset for packed dense BF16 weights (`bits == 0, format == 2` or `QuantFormat::Bf16`).
@@ -443,6 +495,17 @@ unsafe extern "C" {
         count: usize,
     ) -> bool;
     fn emlx_drop_snapshot(snapshot: *mut c_void);
+    fn emlx_snapshot_shared(
+        handle: *mut c_void,
+        bufs: *const *mut c_void,
+        lens: *const usize,
+        count: usize,
+    ) -> *mut c_void;
+    fn emlx_snapshot_alloc_shared(handle: *mut c_void, lens: *const usize, count: usize) -> *mut c_void;
+    fn emlx_snapshot_count(snapshot: *mut c_void) -> usize;
+    fn emlx_buffer_length(buf: *mut c_void) -> usize;
+    fn emlx_alloc_private(handle: *mut c_void, bytes: usize) -> *mut c_void;
+    fn emlx_snapshot_contents(snapshot: *mut c_void, idx: usize, contents: *mut *mut c_void, length: *mut usize) -> bool;
     fn emlx_memory_stats(
         handle: *mut c_void,
         phys_cur: *mut u64,
@@ -460,6 +523,94 @@ impl Drop for BufferSnapshot {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             // SAFETY: unique owner of retained NSArray<id<MTLBuffer>>.
+            unsafe { emlx_drop_snapshot(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+/// CPU-visible (Shared storage) Metal buffer copies used by the persistent SSD
+/// prefix cache. Contents are plain unified memory once the capturing blit has
+/// completed, so they may be read (writer thread) or filled (restore) from any
+/// thread; ownership is unique.
+pub(crate) struct SharedBuffers {
+    handle: *mut c_void,
+    views: Vec<(*mut u8, usize)>,
+}
+
+// SAFETY: the retained NSArray and its Shared MTLBuffers are immutable objects
+// whose CPU contents are only accessed through this unique owner; Metal objects
+// may be released from any thread.
+unsafe impl Send for SharedBuffers {}
+
+impl SharedBuffers {
+    /// A snapshot without GPU buffers (CPU-only engine state lives in metadata).
+    pub(crate) fn empty() -> Self { Self { handle: ptr::null_mut(), views: Vec::new() } }
+
+    fn from_handle(handle: *mut c_void) -> Option<Self> {
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is a retained NSArray<id<MTLBuffer>> returned by the bridge.
+        let n = unsafe { emlx_snapshot_count(handle) };
+        let mut views = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut p = ptr::null_mut();
+            let mut len = 0usize;
+            // SAFETY: valid snapshot handle and index; outputs are writable locals.
+            if !unsafe { emlx_snapshot_contents(handle, i, &mut p, &mut len) }
+                || p.is_null()
+                || len > isize::MAX as usize
+            {
+                unsafe { emlx_drop_snapshot(handle) };
+                return None;
+            }
+            views.push((p.cast::<u8>(), len));
+        }
+        Some(Self { handle, views })
+    }
+
+    pub(crate) fn len(&self) -> usize { self.views.len() }
+
+    pub(crate) fn buf_len(&self, index: usize) -> Option<usize> {
+        self.views.get(index).map(|v| v.1)
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 { self.views.iter().map(|v| v.1 as u64).sum() }
+
+    pub(crate) fn as_snapshot(&self) -> BufferSnapshotRef<'_> {
+        BufferSnapshotRef { handle: self.handle, _owner: std::marker::PhantomData }
+    }
+}
+
+/// Borrowed native snapshot handle usable with [`Linear::restore_buffers_ref`].
+pub(crate) struct BufferSnapshotRef<'a> {
+    handle: *mut c_void,
+    _owner: std::marker::PhantomData<&'a SharedBuffers>,
+}
+
+impl crate::kv_store::PayloadSource for SharedBuffers {
+    fn count(&self) -> usize { self.views.len() }
+    fn bytes(&self, index: usize) -> &[u8] {
+        let (p, n) = self.views[index];
+        // SAFETY: Shared MTLBuffer contents of length `n`, retained by `self`.
+        unsafe { std::slice::from_raw_parts(p, n) }
+    }
+}
+
+impl crate::kv_store::PayloadSink for SharedBuffers {
+    fn count(&self) -> usize { self.views.len() }
+    fn bytes_mut(&mut self, index: usize) -> &mut [u8] {
+        let (p, n) = self.views[index];
+        // SAFETY: uniquely owned Shared MTLBuffer contents of length `n`, not in use by the GPU.
+        unsafe { std::slice::from_raw_parts_mut(p, n) }
+    }
+}
+
+impl Drop for SharedBuffers {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: unique owner of the retained NSArray<id<MTLBuffer>>.
             unsafe { emlx_drop_snapshot(self.handle) };
             self.handle = ptr::null_mut();
         }
@@ -496,6 +647,7 @@ impl Linear {
             gpu_addr: 0,
             quant: Some((fmt, tensor_scale)),
             expanded_g64: false,
+            fractional_q4_group: 0,
             owned: true,
         })
     }
@@ -515,6 +667,63 @@ impl Linear {
         }
         // SAFETY: `snap.handle` and `dsts` are valid Metal objects; synchronous blit completes before return.
         unsafe { emlx_restore_buffers(self.handle.as_ptr(), snap.handle, dsts.as_ptr(), dsts.len()) }
+    }
+
+    /// Blit each staged buffer (its full length) into the leading bytes of `dsts[i]`.
+    pub(crate) fn restore_buffers_ref(&self, snap: &BufferSnapshotRef<'_>, dsts: &[*mut c_void]) -> bool {
+        if snap.handle.is_null() || dsts.is_empty() || dsts.iter().any(|p| p.is_null()) {
+            return false;
+        }
+        // SAFETY: as for `restore_buffers`; the borrowed snapshot outlives this call.
+        unsafe { emlx_restore_buffers(self.handle.as_ptr(), snap.handle, dsts.as_ptr(), dsts.len()) }
+    }
+
+    /// Copy the leading `lens[i]` bytes (`0` = whole buffer) of each buffer into
+    /// CPU-visible Shared copies (one synchronous blit) for SSD persistence.
+    pub(crate) fn snapshot_shared(&self, bufs: &[*mut c_void], lens: &[usize]) -> Option<SharedBuffers> {
+        if bufs.is_empty() || bufs.len() != lens.len() || bufs.iter().any(|p| p.is_null()) {
+            return None;
+        }
+        // SAFETY: `self.handle` is live and every element of `bufs` is a valid MTLBuffer.
+        let h = unsafe { emlx_snapshot_shared(self.handle.as_ptr(), bufs.as_ptr(), lens.as_ptr(), bufs.len()) };
+        SharedBuffers::from_handle(h)
+    }
+
+    /// Allocate Shared staging buffers of exactly `lens[i]` bytes for an SSD restore.
+    pub(crate) fn alloc_shared(&self, lens: &[usize]) -> Option<SharedBuffers> {
+        if lens.is_empty() || lens.contains(&0) {
+            return None;
+        }
+        // SAFETY: `self.handle` is live; `lens` is a valid slice.
+        let h = unsafe { emlx_snapshot_alloc_shared(self.handle.as_ptr(), lens.as_ptr(), lens.len()) };
+        SharedBuffers::from_handle(h)
+    }
+
+    /// Byte length of a live Metal buffer.
+    pub(crate) fn buffer_len(buf: *mut c_void) -> usize {
+        if buf.is_null() {
+            return 0;
+        }
+        // SAFETY: `buf` is a live MTLBuffer.
+        unsafe { emlx_buffer_length(buf) }
+    }
+
+    /// Allocate a retained Private buffer from this device's state pool (caller owns it;
+    /// release through the model's usual pool-recycle / drop path).
+    pub(crate) fn alloc_private(&self, bytes: usize) -> *mut c_void {
+        // SAFETY: `self.handle` is live.
+        unsafe { emlx_alloc_private(self.handle.as_ptr(), bytes) }
+    }
+
+    /// Blit staged Shared buffers into destination GPU buffers (prefix copies).
+    pub(crate) fn restore_shared(&self, src: &SharedBuffers, dsts: &[*mut c_void]) -> bool {
+        if src.len() != dsts.len() {
+            return false;
+        }
+        if dsts.is_empty() {
+            return true;
+        }
+        self.restore_buffers_ref(&src.as_snapshot(), dsts)
     }
 
     pub(crate) fn memory_stats(&self) -> MemoryStats {
@@ -537,7 +746,7 @@ impl Linear {
             include_str!("../native/resident_moe.metal"), "\n", include_str!("../native/quant.metal"), "\n",
             include_str!("../native/dflash2.metal"), "\n", include_str!("../native/prefill.metal"), "\n",
             include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\n",
-            include_str!("../native/ops.metal"), "\0");
+            include_str!("../native/ops.metal"), "\n", include_str!("../native/deepseek.metal"), "\0");
         let mut error = [0_u8; 4096];
         // SAFETY: the source is NUL-terminated and the error buffer is writable.
         let handle = unsafe {
@@ -589,7 +798,7 @@ impl Linear {
         let handle = unsafe { emlx_expert_storage(self.handle.as_ptr(), weights, params, bytes, &mut data) };
         let handle = NonNull::new(handle)?;
         let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-        let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64: false, owned: true };
+        let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64: false, fractional_q4_group: 0, owned: true };
         Some(ExpertBuffer { packed, contents: NonNull::new(data)?, slab: None })
     }
 
@@ -635,7 +844,7 @@ impl Linear {
             s_slice.as_ptr(), b_slice.as_ptr(), s_slice.len(), budget, &mut bytes, lanes) };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64, owned: true }
+            Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64, fractional_q4_group: 0, owned: true }
         })
     }
 
@@ -652,7 +861,7 @@ impl Linear {
         };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes: data.len(), offset, gpu_addr, quant: None, expanded_g64: false, owned: true }
+            Packed { handle, bytes: data.len(), offset, gpu_addr, quant: None, expanded_g64: false, fractional_q4_group: 0, owned: true }
         })
     }
 
@@ -804,6 +1013,28 @@ impl Linear {
                     quant_fmt: 1 + (fmt as u32),
                     tensor_scale,
                 }
+            } else if let Some(group) = job
+                .packed
+                .and_then(|p| (p.fractional_q4_group > 0).then_some(p.fractional_q4_group as usize))
+            {
+                if !cols.is_multiple_of(group) || !(cols * 4).is_multiple_of(32) {
+                    return Err(format!(
+                        "projection {index}: invalid fractional_q4 width {cols} for group {group}"
+                    ));
+                }
+                Layout {
+                    cols: u32::try_from(cols)
+                        .map_err(|_| format!("projection {index}: fractional_q4 cols overflow"))?,
+                    bits: 4,
+                    group: group as u32,
+                    format: 2, // BF16 scales/biases repacked from fractional_q4
+                    weight_stride: cols / 2,
+                    param_stride: (cols / group) * 2,
+                    silu_scale: 0.0,
+                    lane_tile: 0,
+                    quant_fmt: 0,
+                    tensor_scale: 1.0,
+                }
             } else {
                 let mut layout = Layout::checked(
                     cols, job.rows, job.dtype, job.data.len(), job.affine,
@@ -894,7 +1125,7 @@ mod tests {
             if rows > 512 { values[31] = 7.; values[512] = 7.; }
             let data = encoded(Dtype::F32, &values);
             let packed = gpu.pack(1, &data, None, 8192).unwrap();
-            let m = crate::checkpoint::Matrix { rows, width: 1, dtype: Dtype::F32, data: &data, packed: Some(&packed), affine: None, quant: None, native_quant: None };
+            let m = crate::checkpoint::Matrix { rows, width: 1, dtype: Dtype::F32, data: &data, packed: Some(&packed), affine: None, quant: None, native_quant: None, fractional_q4: None };
             let xs: &[&[f32]] = &[&[1.], &[-1.], &[0.]];
             let logits = gpu.apply_batch(xs, m.packed, rows, m.dtype, m.data, None).unwrap();
             let expected: Vec<_> = logits.iter().map(|y| crate::greedy_token(y).unwrap()).collect();
@@ -1221,7 +1452,7 @@ mod tests {
         let expected: Vec<_> = xs.chunks(8).flat_map(|chunk| {
             gpu.apply_batch(chunk, None, rows, Dtype::U32, &codes, affine).unwrap()
         }).map(|logits| crate::greedy_token(&logits).unwrap()).collect();
-        let mut m = crate::checkpoint::Matrix { rows, width, dtype: Dtype::U32, data: &codes, packed: Some(&packed), affine, quant: None, native_quant: None };
+        let mut m = crate::checkpoint::Matrix { rows, width, dtype: Dtype::U32, data: &codes, packed: Some(&packed), affine, quant: None, native_quant: None, fractional_q4: None };
         for n in 1..=16 {
             let before = gpu.waits();
             assert_eq!(gpu.greedy(&m, &xs[..n]).unwrap(), expected[..n]);
@@ -1678,5 +1909,180 @@ mod tests {
         assert!(linear.apply(&x, 1, Dtype::F16, &data, None).is_err());
         let unaligned = Affine { group: 5, ..params };
         assert!(linear.apply(&x[..10], 1, Dtype::U32, &[0; 5], Some(unaligned)).is_err());
+    }
+
+    #[test]
+    fn same_matrix_distinguishes_packed_offsets_in_shared_slab() {
+        let linear = Linear::new().unwrap();
+        let slab = linear.alloc_slab(16384).unwrap();
+        let free: FreeSlabSlices = Arc::new(Mutex::new(Vec::new()));
+        let (rows, cols) = (4usize, 64usize);
+        let bytes = rows * cols * 4;
+        let mut a = ExpertBuffer::from_slab(slab.clone(), 0, 0, bytes, free.clone());
+        let mut b = ExpertBuffer::from_slab(slab, 0, 4096, bytes, free);
+        let wa: Vec<f32> = (0..rows * cols).map(|i| if i % cols == 0 { 2.0 } else { 0.0 }).collect();
+        let wb: Vec<f32> = (0..rows * cols).map(|i| if i % cols == 0 { -5.0 } else { 0.0 }).collect();
+        let wa_bytes: Vec<u8> = wa.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wb_bytes: Vec<u8> = wb.iter().flat_map(|v| v.to_le_bytes()).collect();
+        a.bytes_mut().copy_from_slice(&wa_bytes);
+        b.bytes_mut().copy_from_slice(&wb_bytes);
+
+        let x = vec![3.0f32; cols];
+        let y = linear.apply_many(&[
+            Projection { x: Input::Host(&x), packed: Some(a.packed()), rows, dtype: Dtype::F32, data: &wa_bytes, affine: None },
+            Projection { x: Input::Host(&x), packed: Some(b.packed()), rows, dtype: Dtype::F32, data: &wb_bytes, affine: None },
+        ]).unwrap();
+        assert_eq!(y[0], vec![6.0; rows]);
+        assert_eq!(y[1], vec![-15.0; rows], "same_matrix merged distinct packed_offsets in shared slab");
+    }
+
+    #[test]
+    fn quant_projection_after_nonzero_staging_cursor_flushes_cleanly() {
+        let linear = Linear::new().unwrap();
+        // First job is a staged F32 matrix using ~31 MiB of staging, pushing cursor near 32 MiB.
+        let (d_rows, d_cols) = (1980usize, 4096usize);
+        let mut dense_w = vec![0u8; d_rows * d_cols * 4];
+        dense_w[0..4].copy_from_slice(&2.0f32.to_le_bytes());
+        let mut dx = vec![0.0f32; d_cols];
+        dx[0] = 3.0;
+
+        // Second job is a direct QuantFormat::Int8Row matrix whose output exceeds remaining staging cursor.
+        let (q_rows, q_cols) = (256_000usize, 64usize);
+        let q_w: Vec<f32> = (0..q_rows * q_cols)
+            .map(|i| if i % q_cols == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let qm = crate::quant::QuantMatrix::from_f32(crate::quant::QuantFormat::Int8Row, q_rows, q_cols, &q_w).unwrap();
+        let mut packed = linear.pack(q_cols, qm.as_bytes(), None, qm.as_bytes().len()).unwrap();
+        packed.quant = Some((qm.format(), qm.tensor_scale()));
+        let mut qx = vec![0.0f32; q_cols];
+        qx[0] = 4.0;
+
+        let y = linear.apply_many(&[
+            Projection { x: Input::Host(&dx), packed: None, rows: d_rows, dtype: Dtype::F32, data: &dense_w, affine: None },
+            Projection { x: Input::Host(&qx), packed: Some(&packed), rows: q_rows, dtype: Dtype::U8, data: qm.as_bytes(), affine: None },
+        ]).unwrap();
+        assert_eq!(y[0][0], 6.0);
+        assert!((y[1][0] - 4.0).abs() < 0.1, "quant job after nonzero cursor got corrupted: {}", y[1][0]);
+        assert!((y[1][q_rows - 1] - 4.0).abs() < 0.1, "quant job tail corrupted: {}", y[1][q_rows - 1]);
+    }
+
+    #[test]
+    fn ssd_snapshot_shared_roundtrip_aligned_unaligned_and_send() {
+        use crate::kv_store::{PayloadSink, PayloadSource};
+        unsafe extern "C" {
+            fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
+            fn emlx_pool_recycle(pool: *mut c_void, memory: *mut c_void);
+            fn emlx_pool_release(pool: *mut c_void);
+        }
+        let gpu = Linear::new().unwrap();
+        let pool = unsafe { emlx_pool_retain(gpu.handle.as_ptr()) };
+        assert!(!pool.is_null());
+
+        // Exercise both unaligned (1, 2, 3, 5, 7, 17, 255, 4097) and aligned (64, 8192) byte sizes.
+        let sizes = [1usize, 2, 3, 5, 7, 17, 64, 255, 4097, 8192];
+        let mut staged = gpu.alloc_shared(&sizes).expect("alloc_shared");
+        assert_eq!(staged.len(), sizes.len());
+        let expected: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(idx, &n)| (0..n).map(|i| ((i.wrapping_mul(37).wrapping_add(idx * 19 + 11)) & 0xFF) as u8).collect())
+            .collect();
+        for (i, pat) in expected.iter().enumerate() {
+            assert_eq!(staged.buf_len(i), Some(pat.len()));
+            staged.bytes_mut(i).copy_from_slice(pat);
+        }
+
+        let priv_ptrs: Vec<*mut c_void> = sizes
+            .iter()
+            .map(|&n| {
+                // Allocate slightly larger destination buffers for prefix-copy coverage.
+                let b = gpu.alloc_private(n + 16);
+                assert!(!b.is_null());
+                b
+            })
+            .collect();
+        assert!(gpu.restore_shared(&staged, &priv_ptrs));
+
+        // 1) Exact prefix lengths -> SharedBuffers -> Send to background writer thread & verify.
+        let exported = gpu.snapshot_shared(&priv_ptrs, &sizes).expect("snapshot_shared prefix");
+        assert_eq!(exported.total_bytes(), sizes.iter().map(|&n| n as u64).sum::<u64>());
+        let exp_clone = expected.clone();
+        let handle = std::thread::spawn(move || {
+            assert_eq!(PayloadSource::count(&exported), exp_clone.len());
+            for (i, pat) in exp_clone.iter().enumerate() {
+                assert_eq!(exported.bytes(i), pat.as_slice(), "mismatch at unaligned/aligned buf {i} len={}", pat.len());
+            }
+            // Drop `exported` on the background thread (just like inferrax-kv-writer).
+            drop(exported);
+        });
+        handle.join().unwrap();
+
+        // 2) `lens[i] == 0` copies the full Private buffer length.
+        let zero_lens = vec![0usize; sizes.len()];
+        let whole = gpu.snapshot_shared(&priv_ptrs, &zero_lens).expect("snapshot_shared whole");
+        for (i, pat) in expected.iter().enumerate() {
+            assert_eq!(whole.buf_len(i), Some(pat.len() + 16));
+            assert_eq!(&whole.bytes(i)[..pat.len()], pat.as_slice());
+        }
+
+        for p in priv_ptrs {
+            unsafe { emlx_pool_recycle(pool, p) };
+        }
+        unsafe { emlx_pool_release(pool) };
+    }
+
+    #[test]
+    fn ssd_snapshot_bridge_rejects_invalid_inputs_cleanly() {
+        unsafe extern "C" {
+            fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
+            fn emlx_pool_recycle(pool: *mut c_void, memory: *mut c_void);
+            fn emlx_pool_release(pool: *mut c_void);
+        }
+        let gpu = Linear::new().unwrap();
+        let pool = unsafe { emlx_pool_retain(gpu.handle.as_ptr()) };
+
+        assert!(gpu.alloc_shared(&[]).is_none());
+        assert!(gpu.alloc_shared(&[0]).is_none());
+        assert!(gpu.alloc_shared(&[64, 0]).is_none());
+        assert!(gpu.alloc_shared(&[usize::MAX]).is_none());
+        assert!(gpu.alloc_shared(&[usize::MAX - 16, 64]).is_none());
+        assert!(gpu.alloc_shared(&[1usize << 50, 1usize << 50]).is_none());
+        assert!(gpu.alloc_private(0).is_null());
+        assert!(gpu.alloc_private(usize::MAX).is_null());
+
+        let priv_small = gpu.alloc_private(32);
+        let priv_large = gpu.alloc_private(128);
+        assert!(!priv_small.is_null() && !priv_large.is_null());
+
+        // snapshot_shared invalid inputs: empty, mismatched lens, NULL ptr, len > src.length.
+        assert!(gpu.snapshot_shared(&[], &[]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_small], &[16, 16]).is_none());
+        assert!(gpu.snapshot_shared(&[ptr::null_mut()], &[16]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_large, ptr::null_mut()], &[16, 16]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_small], &[33]).is_none());
+        assert!(gpu.snapshot_shared(&[priv_large, priv_small], &[64, 33]).is_none());
+
+        // restore_shared / restore_buffers_ref invalid inputs: empty snap, wrong count, NULL dst, dst too small.
+        let staged = gpu.alloc_shared(&[64]).unwrap();
+        assert!(!gpu.restore_shared(&staged, &[]));
+        assert!(!gpu.restore_shared(&staged, &[priv_large, priv_large]));
+        assert!(!gpu.restore_shared(&staged, &[ptr::null_mut()]));
+        assert!(!gpu.restore_shared(&staged, &[priv_small]));
+        assert!(gpu.restore_shared(&SharedBuffers::empty(), &[]));
+        assert!(!gpu.restore_buffers_ref(&SharedBuffers::empty().as_snapshot(), &[priv_large]));
+
+        // Direct FFI null/overflow checks on C entry points.
+        unsafe {
+            assert!(emlx_snapshot_shared(gpu.handle.as_ptr(), ptr::null(), [16usize].as_ptr(), 1).is_null());
+            assert!(emlx_snapshot_alloc_shared(gpu.handle.as_ptr(), [usize::MAX - 8, 16].as_ptr(), 2).is_null());
+            assert!(!emlx_restore_buffers(gpu.handle.as_ptr(), staged.handle, [priv_small].as_ptr(), 1));
+            assert!(emlx_clone_buffers(gpu.handle.as_ptr(), [priv_large, ptr::null_mut()].as_ptr(), 2).is_null());
+        }
+
+        unsafe {
+            emlx_pool_recycle(pool, priv_small);
+            emlx_pool_recycle(pool, priv_large);
+            emlx_pool_release(pool);
+        }
     }
 }
