@@ -99,7 +99,7 @@ impl Block {
                         crate::checkpoint::KvCacheMode::Int8 => 3,
                     },
                     rotary: config.rotary as u32, pos: 0,
-                    eps: config.eps, theta: config.theta, offset: 0., rope_delta: 0,
+                    eps: config.eps, theta: config.theta, offset: 1., rope_delta: 0,
                 }, qsa)
             }
             Attention::Resident(_) => return Err("attention already initialized".into()),

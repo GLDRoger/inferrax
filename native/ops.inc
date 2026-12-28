@@ -767,7 +767,9 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
     if (fnU4ML) st->prefill_u4_nax_multi_128x64 = [dev newComputePipelineStateWithFunction:fnU4ML error:nil];
     id<MTLFunction> fnU4M = [fast newFunctionWithName:@"prefill_u4_nax_multi_64x64"];
     if (fnU4M) st->prefill_u4_nax_multi_64x64 = [dev newComputePipelineStateWithFunction:fnU4M error:nil];
-    if (linear->has_native_nax) {
+    if (linear->has_metal40) {
+        // Metal 4.0 `half` mpp::tensor_ops::matmul2d prefill kernels (run on all Apple Silicon
+        // M1-M5 Macs on macOS 26+, matching `prefill_u4_nax` for large-M prefill).
         id<MTLFunction> fnBfNax = [fast newFunctionWithName:@"ops_dense_bf16_gemm_nax"];
         if (fnBfNax) st->dense_bf16_gemm_nax = [dev newComputePipelineStateWithFunction:fnBfNax error:nil];
         id<MTLFunction> fnMgpNax = [fast newFunctionWithName:@"ops_message_gate_proj_apply_nax"];
@@ -790,6 +792,21 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         if (fnMdn4_32) st->moe_grouped_down_nvfp4_nax_32 = [dev newComputePipelineStateWithFunction:fnMdn4_32 error:nil];
         id<MTLFunction> fnMdn4_16 = [fast newFunctionWithName:@"ops_moe_grouped_down_nvfp4_nax_16"];
         if (fnMdn4_16) st->moe_grouped_down_nvfp4_nax_16 = [dev newComputePipelineStateWithFunction:fnMdn4_16 error:nil];
+        id<MTLFunction> fnAfn = [fast newFunctionWithName:@"ops_attn_flash_nax"];
+        if (fnAfn) st->attn_flash_nax = [dev newComputePipelineStateWithFunction:fnAfn error:nil];
+        id<MTLFunction> fnAfn128 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128"];
+        if (fnAfn128) st->attn_flash_nax_hd128 = [dev newComputePipelineStateWithFunction:fnAfn128 error:nil];
+        id<MTLFunction> fnAfn128Fp16 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_fp16"];
+        if (fnAfn128Fp16) st->attn_flash_nax_hd128_fp16 = [dev newComputePipelineStateWithFunction:fnAfn128Fp16 error:nil];
+        id<MTLFunction> fnAfn128Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_int8"];
+        if (fnAfn128Int8) st->attn_flash_nax_hd128_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Int8 error:nil];
+        id<MTLFunction> fnAfn128Bm64Fp16 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_bm64_fp16"];
+        if (fnAfn128Bm64Fp16) st->attn_flash_nax_hd128_bm64_fp16 = [dev newComputePipelineStateWithFunction:fnAfn128Bm64Fp16 error:nil];
+        id<MTLFunction> fnAfn128Bm64Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_bm64_int8"];
+        if (fnAfn128Bm64Int8) st->attn_flash_nax_hd128_bm64_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Bm64Int8 error:nil];
+    }
+    if (linear->has_native_nax) {
+        // Apple10 (M5+) hardware NAX kernels (Metal 4.1 native MXFP8 + small-M decode/verify NAX).
         id<MTLFunction> fnMgu8 = [fast newFunctionWithName:@"ops_moe_grouped_gate_up_mxfp8_nax"];
         if (fnMgu8) st->moe_grouped_gate_up_mxfp8_nax = [dev newComputePipelineStateWithFunction:fnMgu8 error:nil];
         id<MTLFunction> fnMdn8 = [fast newFunctionWithName:@"ops_moe_grouped_down_mxfp8_nax"];
@@ -806,18 +823,6 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         if (fnDnN16_1) st->moe_dn_mxfp8_nax16_f32 = [dev newComputePipelineStateWithFunction:fnDnN16_1 error:nil];
         id<MTLFunction> fnDnN16_2 = [fast newFunctionWithName:@"ops_moe_dn_aff4_nax16_f32"];
         if (fnDnN16_2) st->moe_dn_aff4_nax16_f32 = [dev newComputePipelineStateWithFunction:fnDnN16_2 error:nil];
-        id<MTLFunction> fnAfn = [fast newFunctionWithName:@"ops_attn_flash_nax"];
-        if (fnAfn) st->attn_flash_nax = [dev newComputePipelineStateWithFunction:fnAfn error:nil];
-        id<MTLFunction> fnAfn128 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128"];
-        if (fnAfn128) st->attn_flash_nax_hd128 = [dev newComputePipelineStateWithFunction:fnAfn128 error:nil];
-        id<MTLFunction> fnAfn128Fp16 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_fp16"];
-        if (fnAfn128Fp16) st->attn_flash_nax_hd128_fp16 = [dev newComputePipelineStateWithFunction:fnAfn128Fp16 error:nil];
-        id<MTLFunction> fnAfn128Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_int8"];
-        if (fnAfn128Int8) st->attn_flash_nax_hd128_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Int8 error:nil];
-        id<MTLFunction> fnAfn128Bm64Fp16 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_bm64_fp16"];
-        if (fnAfn128Bm64Fp16) st->attn_flash_nax_hd128_bm64_fp16 = [dev newComputePipelineStateWithFunction:fnAfn128Bm64Fp16 error:nil];
-        id<MTLFunction> fnAfn128Bm64Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_bm64_int8"];
-        if (fnAfn128Bm64Int8) st->attn_flash_nax_hd128_bm64_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Bm64Int8 error:nil];
         id<MTLFunction> fnAsn = [fast newFunctionWithName:@"ops_attn_split_nax"];
         if (fnAsn) st->attn_split_nax = [dev newComputePipelineStateWithFunction:fnAsn error:nil];
         id<MTLFunction> fnAsnFp16 = [fast newFunctionWithName:@"ops_attn_split_nax_fp16"];

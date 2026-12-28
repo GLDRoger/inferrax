@@ -645,6 +645,25 @@ impl<'a> Scheduler<'a> {
                 best = best.max(sp);
             }
         }
+        if self.prefix_cache_cap > 0 && self.max_sequences > 1 && self.supports_clone_live {
+            for seq in self.sequences.values() {
+                if seq.decoder.is_none() || seq.fed_tokens.len() != seq.computed || seq.fed_tokens.is_empty() {
+                    continue;
+                }
+                let lcp = multimodal_lcp(tokens, image_keys, &seq.fed_tokens, &seq.image_keys);
+                if lcp == seq.fed_tokens.len() && seq.fed_tokens.len() < tokens.len() {
+                    best = best.max(seq.fed_tokens.len());
+                } else if let Some(sp) = seq
+                    .snapshots
+                    .iter()
+                    .map(|s| s.pos())
+                    .filter(|&sp| sp > 0 && sp <= lcp && sp < tokens.len() && sp <= seq.fed_tokens.len())
+                    .max()
+                {
+                    best = best.max(sp);
+                }
+            }
+        }
         if let Some(store) = &self.kv_store {
             let limit = self.context_limit.min(tokens.len().saturating_sub(1));
             let disk_best = store.best_indexed_prefix_len(tokens, image_keys, limit);
@@ -714,10 +733,124 @@ impl<'a> Scheduler<'a> {
                 }
             }
             let ram_len = best.map_or(0, |(_, l, _)| l);
-            if let Some(entry) = self.try_disk_restore(id, &tokens, &new_image_keys, ram_len) {
+            // Also check active sequences whose live GPU state or prompt snapshots already
+            // cover a deeper shared prefix (e.g. a cold leader that finished a single-chunk
+            // prefill and entered decode before queued peers drained from EngineQueue).
+            let mut best_active: Option<(Handle, usize, Option<usize>)> = None;
+            if self.max_sequences > 1 && self.supports_clone_live {
+                for (&h, seq) in &self.sequences {
+                    if seq.decoder.is_none()
+                        || seq.fed_tokens.len() != seq.computed
+                        || seq.fed_tokens.is_empty()
+                    {
+                        continue;
+                    }
+                    let lcp = multimodal_lcp(&tokens, &new_image_keys, &seq.fed_tokens, &seq.image_keys);
+                    if lcp == seq.fed_tokens.len() && seq.fed_tokens.len() < tokens.len() {
+                        if seq.fed_tokens.len() > ram_len
+                            && best_active.is_none_or(|(_, bl, _)| seq.fed_tokens.len() > bl)
+                        {
+                            best_active = Some((h, seq.fed_tokens.len(), None));
+                        }
+                        continue;
+                    }
+                    if let Some((sidx, snap)) = seq
+                        .snapshots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| {
+                            let sp = s.pos();
+                            sp > 0 && sp <= lcp && sp < tokens.len() && sp <= seq.fed_tokens.len()
+                        })
+                        .max_by_key(|(_, s)| s.pos())
+                    {
+                        let sp = snap.pos();
+                        if sp > ram_len && best_active.is_none_or(|(_, bl, _)| sp > bl) {
+                            best_active = Some((h, sp, Some(sidx)));
+                        }
+                    }
+                }
+            }
+            let best_mem_len = ram_len.max(best_active.map_or(0, |(_, l, _)| l));
+            if let Some(entry) = self.try_disk_restore(id, &tokens, &new_image_keys, best_mem_len) {
                 disk_tokens = entry.tokens.len();
                 matched = Some((entry, true, true));
                 best = None;
+                best_active = None;
+            }
+            if let Some((ah, _, active_snap)) = best_active {
+                if let Some(seq) = self.sequences.get_mut(&ah) {
+                    if let Some(mut cloned_dec) = seq.decoder.as_mut().and_then(|d| d.clone_live()) {
+                        let cloned_entry = if let Some(sidx) = active_snap {
+                            let snap_pos = seq.snapshots[sidx].pos();
+                            if cloned_dec.restore_prompt_snapshot(&seq.snapshots[sidx]) {
+                                let toks = seq.fed_tokens[..snap_pos].to_vec();
+                                let mut imgs = seq.image_keys.clone();
+                                imgs.retain(|k| k.start + k.n_tokens <= snap_pos);
+                                let dflash = self.dflash.and_then(|df| {
+                                    df.session().ok().map(|mut s| {
+                                        s.skip_context(snap_pos);
+                                        s.observe_tokens(&toks);
+                                        s.push_history(&toks);
+                                        s
+                                    })
+                                });
+                                let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = seq
+                                    .snapshots
+                                    .iter()
+                                    .filter(|s| s.pos() <= snap_pos)
+                                    .cloned()
+                                    .collect();
+                                if !snaps.iter().any(|s| s.pos() == snap_pos) {
+                                    if let Some(s) = cloned_dec.snapshot_prompt() {
+                                        push_snapshot(&mut snaps, Arc::new(s));
+                                    }
+                                }
+                                trim_entry_snapshots(&mut snaps, 6);
+                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true, true))
+                            } else {
+                                None
+                            }
+                        } else {
+                            let toks = seq.fed_tokens.clone();
+                            let imgs: Vec<ImageSpanKey> = seq
+                                .image_keys
+                                .iter()
+                                .copied()
+                                .filter(|k| k.start + k.n_tokens <= toks.len())
+                                .collect();
+                            let dflash = self.dflash.and_then(|df| {
+                                let cloned = seq.dflash.as_ref().and_then(|src| df.clone_session(src).ok());
+                                let mut s = cloned.or_else(|| {
+                                    df.session().ok().map(|mut fresh| {
+                                        fresh.skip_context(toks.len());
+                                        fresh.observe_tokens(&toks);
+                                        fresh
+                                    })
+                                })?;
+                                s.push_history(&toks);
+                                Some(s)
+                            });
+                            let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = seq
+                                .snapshots
+                                .iter()
+                                .filter(|s| s.pos() <= toks.len())
+                                .cloned()
+                                .collect();
+                            if !snaps.iter().any(|s| s.pos() == toks.len()) {
+                                if let Some(s) = cloned_dec.snapshot_prompt() {
+                                    push_snapshot(&mut snaps, Arc::new(s));
+                                }
+                            }
+                            trim_entry_snapshots(&mut snaps, 6);
+                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false, true))
+                        };
+                        if let Some(ce) = cloned_entry {
+                            matched = Some(ce);
+                            best = None;
+                        }
+                    }
+                }
             }
             if let Some((idx, _, rewind_snap)) = best {
                 // Under concurrent serving (`max_sequences > 1`), clone the warm GPU prefix
@@ -1183,6 +1316,16 @@ impl<'a> Scheduler<'a> {
         self.sequences.is_empty() && self.pending.is_empty() && self.deferred.is_empty()
     }
 
+    /// When exactly one sequence is active and still prefilling, return its request ID
+    /// so the server can abort a long GPU prefill immediately upon client disconnect.
+    pub fn single_prefilling_id(&self) -> Option<String> {
+        if self.sequences.len() != 1 {
+            return None;
+        }
+        let seq = self.sequences.values().next()?;
+        (seq.computed < seq.prompt_len).then(|| seq.id.clone())
+    }
+
     /// Execute one upstream plan and commit its outputs. Partial prompt chunks
     /// emit nothing. A model failure terminates only its request; an internal
     /// core/integration error returns Err and permanently poisons this scheduler.
@@ -1234,22 +1377,29 @@ impl<'a> Scheduler<'a> {
             let c1 = c0.saturating_add(plan.scheduled[idx].max(0) as usize);
             seq.pending_checkpoints.iter().any(|&cp| cp > c0 && cp < c1)
         };
+        let is_long_prefill = |plan: &Plan, idx: usize| -> bool {
+            plan.drafts(idx).is_empty() && (plan.scheduled[idx] >= 64 || plan.emits[idx] == 0)
+        };
         let mut first = 0;
         while first < plan.len() {
             // Keep verification windows intact. Unlike a prompt chunk, every
             // position projects a logit row and the whole window must fit.
             // Also isolate any prefill chunk crossing a semantic/coalescing
-            // checkpoint so `ordinary_with_checkpoints` always captures it even
-            // under concurrent multi-sequence traffic.
+            // checkpoint so `ordinary_with_checkpoints` always captures it, and
+            // isolate long prefill chunks (`>= 64` tokens or non-emitting) from
+            // 1-token decode rows so single-row layer-major `try_prefill` fires
+            // at full prefill speed instead of falling back to batched decode.
             let verify = !plan.drafts(first).is_empty();
-            let first_has_cp = needs_checkpoint_split(&self.sequences, &plan, first);
+            let first_isolated =
+                needs_checkpoint_split(&self.sequences, &plan, first) || is_long_prefill(&plan, first);
             let mut last = first + 1;
             let mut positions = plan.scheduled[first] as usize;
-            if !first_has_cp {
+            if !first_isolated {
                 while last < plan.len()
                     && last - first < group_size
                     && plan.drafts(last).is_empty() != verify
                     && !needs_checkpoint_split(&self.sequences, &plan, last)
+                    && !is_long_prefill(&plan, last)
                 {
                     positions += plan.scheduled[last] as usize;
                     if verify && positions > Qwen4::BATCH_ROWS { break; }
@@ -1607,7 +1757,10 @@ impl<'a> Scheduler<'a> {
                                 let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                                 if let (Some(df), Some(session)) = (self.dflash, &mut sequence.dflash) {
                                     let anchor = *ids.last().expect("nonempty ids");
-                                    let use_tree = seq_count == 1 && cap >= 2 && decoder.supports_tree_verify();
+                                    let use_tree = seq_count == 1
+                                        && cap >= 2
+                                        && decoder.supports_tree_verify()
+                                        && self.checkpoint.has_native_nax();
                                     if use_tree {
                                         match df.propose_tree(
                                             session, self.checkpoint, &self.head, anchor, cap, &self.stop_ids,
@@ -1952,15 +2105,31 @@ fn push_snapshot(snaps: &mut Vec<Arc<crate::decoder::PromptSnapshot>>, snap: Arc
 
 fn trim_cache_snapshots(cache: &mut VecDeque<PrefixEntry<'_>>) {
     // Bound total rolling snapshots across the prefix cache (<= 12 total -> ~380 MiB max
-    // on Mistral 5 GDP) by keeping snapshots on the 2 most recent entries first.
-    let mut budget = 12usize;
-    for (rev_idx, e) in cache.iter_mut().rev().enumerate() {
-        if rev_idx >= 2 || budget == 0 {
-            e.snapshots.clear();
-        } else {
-            trim_entry_snapshots(&mut e.snapshots, budget.min(6));
-            budget = budget.saturating_sub(e.snapshots.len());
+    // on Mistral 5 GDP) while guaranteeing every cached entry keeps its earliest + latest
+    // anchor snapshots (up to 2 per entry) instead of wiping older concurrent entries.
+    let n = cache.len();
+    if n == 0 {
+        return;
+    }
+    let mut caps = vec![0usize; n];
+    let mut rem = 12usize;
+    // Pass 1: reserve up to 2 anchor snapshots per entry (newest first).
+    for i in (0..n).rev() {
+        let want = cache[i].snapshots.len().min(2).min(rem);
+        caps[i] = want;
+        rem -= want;
+    }
+    // Pass 2: distribute remaining snapshot budget (up to 6/entry) to newest entries.
+    for i in (0..n).rev() {
+        if rem == 0 {
+            break;
         }
+        let extra = cache[i].snapshots.len().min(6).saturating_sub(caps[i]).min(rem);
+        caps[i] += extra;
+        rem -= extra;
+    }
+    for (e, cap) in cache.iter_mut().zip(caps) {
+        trim_entry_snapshots(&mut e.snapshots, cap);
     }
 }
 

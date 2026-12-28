@@ -2166,57 +2166,189 @@ kernel void prefill_qsa_topk_fast(constant QsaShape &qsa [[buffer(0)]],
                 if (pos < qsa.block_topk) dst[pos] = tg_b[ci];
             }
         }
+        if (tid == 0u) atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint ci = tid; ci < n_cand; ci += 256u) {
-            if (tg_k[ci] == thresh) {
-                uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-                if (pos < qsa.block_topk) dst[pos] = tg_b[ci];
+        uint strict_cnt = atomic_load_explicit(&out_cnt, memory_order_relaxed);
+        uint need_ties = (strict_cnt < qsa.block_topk) ? (qsa.block_topk - strict_cnt) : 0u;
+        if (need_ties > 0u) {
+            for (uint ci = tid; ci < n_cand; ci += 256u) {
+                if (tg_k[ci] == thresh) {
+                    atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_ties = atomic_load_explicit(&cand_cnt, memory_order_relaxed);
+            if (n_ties <= need_ties) {
+                for (uint ci = tid; ci < n_cand; ci += 256u) {
+                    if (tg_k[ci] == thresh) {
+                        uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                        if (pos < qsa.block_topk) dst[pos] = tg_b[ci];
+                    }
+                }
+            } else {
+                // Deterministic smallest-block-ID tie-breaking via ascending 4-byte radix select.
+                if (tid == 0u) { tg_pfx = 0u; tg_rem = need_ties; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pass = 0u; pass < 4u; ++pass) {
+                    atomic_store_explicit(&h256[tid], 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint sh = 24u - pass * 8u;
+                    uint pfx = tg_pfx;
+                    for (uint ci = tid; ci < n_cand; ci += 256u) {
+                        if (tg_k[ci] == thresh) {
+                            uint bid = tg_b[ci];
+                            if (pass == 0u || (bid >> (sh + 8u)) == pfx) {
+                                atomic_fetch_add_explicit(&h256[(bid >> sh) & 255u], 1u, memory_order_relaxed);
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint rem = tg_rem;
+                        uint chosen = 0u;
+                        for (uint bi = 0u; bi < 256u; ++bi) {
+                            uint c = atomic_load_explicit(&h256[bi], memory_order_relaxed);
+                            if (c >= rem) { chosen = bi; break; }
+                            rem -= c;
+                        }
+                        tg_pfx = (pfx << 8u) | chosen;
+                        tg_rem = rem;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                uint b_thresh = tg_pfx;
+                for (uint ci = tid; ci < n_cand; ci += 256u) {
+                    if (tg_k[ci] == thresh && tg_b[ci] <= b_thresh) {
+                        uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                        if (pos < qsa.block_topk) dst[pos] = tg_b[ci];
+                    }
+                }
             }
         }
-        return;
+    } else {
+        // 3. Degenerate Fallback (> 2048 ties in bin p0): exact remaining passes over DRAM.
+        uint first_pass = mid_bin ? 2u : 0u;
+        if (tid == 0u) tg_pfx = mid_bin ? (0xBC00u + (p0 - 1u)) : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint pass = first_pass; pass < 4u; ++pass) {
+            atomic_store_explicit(&h256[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint sh = 24u - pass * 8u;
+            uint pfx = tg_pfx;
+            for (uint b = tid; b < complete_blocks; b += 256u) {
+                uint k = qsa_float_to_ord(sc[b]);
+                if (qsa_fast_bin(k) == p0 && (pass == first_pass || (k >> (sh + 8u)) == pfx)) {
+                    atomic_fetch_add_explicit(&h256[(k >> sh) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint rem = tg_rem;
+                uint chosen = 0u;
+                for (int bi = 255; bi >= 0; --bi) {
+                    uint c = atomic_load_explicit(&h256[bi], memory_order_relaxed);
+                    if (c >= rem) { chosen = uint(bi); break; }
+                    rem -= c;
+                }
+                tg_pfx = (pfx << 8u) | chosen;
+                tg_rem = rem;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        uint thresh = tg_pfx;
+        for (uint b = tid; b < complete_blocks; b += 256u) {
+            if (qsa_float_to_ord(sc[b]) > thresh) {
+                uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                if (pos < qsa.block_topk) dst[pos] = b;
+            }
+        }
+        if (tid == 0u) atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint strict_cnt = atomic_load_explicit(&out_cnt, memory_order_relaxed);
+        uint need_ties = (strict_cnt < qsa.block_topk) ? (qsa.block_topk - strict_cnt) : 0u;
+        if (need_ties > 0u) {
+            for (uint b = tid; b < complete_blocks; b += 256u) {
+                if (qsa_float_to_ord(sc[b]) == thresh) {
+                    atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_ties = atomic_load_explicit(&cand_cnt, memory_order_relaxed);
+            if (n_ties <= need_ties) {
+                for (uint b = tid; b < complete_blocks; b += 256u) {
+                    if (qsa_float_to_ord(sc[b]) == thresh) {
+                        uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                        if (pos < qsa.block_topk) dst[pos] = b;
+                    }
+                }
+            } else {
+                if (tid == 0u) { tg_pfx = 0u; tg_rem = need_ties; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pass = 0u; pass < 4u; ++pass) {
+                    atomic_store_explicit(&h256[tid], 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint sh = 24u - pass * 8u;
+                    uint pfx = tg_pfx;
+                    for (uint b = tid; b < complete_blocks; b += 256u) {
+                        if (qsa_float_to_ord(sc[b]) == thresh && (pass == 0u || (b >> (sh + 8u)) == pfx)) {
+                            atomic_fetch_add_explicit(&h256[(b >> sh) & 255u], 1u, memory_order_relaxed);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint rem = tg_rem;
+                        uint chosen = 0u;
+                        for (uint bi = 0u; bi < 256u; ++bi) {
+                            uint c = atomic_load_explicit(&h256[bi], memory_order_relaxed);
+                            if (c >= rem) { chosen = bi; break; }
+                            rem -= c;
+                        }
+                        tg_pfx = (pfx << 8u) | chosen;
+                        tg_rem = rem;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                uint b_thresh = tg_pfx;
+                for (uint b = tid; b < complete_blocks; b += 256u) {
+                    if (qsa_float_to_ord(sc[b]) == thresh && b <= b_thresh) {
+                        uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+                        if (pos < qsa.block_topk) dst[pos] = b;
+                    }
+                }
+            }
+        }
     }
 
-    // 3. Degenerate Fallback (> 2048 ties in bin p0): exact remaining passes over DRAM.
-    uint first_pass = mid_bin ? 2u : 0u;
-    if (tid == 0u) tg_pfx = mid_bin ? (0xBC00u + (p0 - 1u)) : 0u;
+    // Sort selected block IDs into strictly ascending order in SRAM for bit-exact
+    // cross-run determinism and sequential KV DRAM streaming locality.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint pass = first_pass; pass < 4u; ++pass) {
-        atomic_store_explicit(&h256[tid], 0u, memory_order_relaxed);
+    uint k_out = qsa.block_topk;
+    if (k_out > 1u && k_out <= 4096u) {
+        uint n_pow2 = 1u;
+        while (n_pow2 < k_out) n_pow2 <<= 1u;
+        for (uint i = tid; i < n_pow2; i += 256u) {
+            smem[i] = (i < k_out) ? dst[i] : 0xFFFFFFFFu;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint sh = 24u - pass * 8u;
-        uint pfx = tg_pfx;
-        for (uint b = tid; b < complete_blocks; b += 256u) {
-            uint k = qsa_float_to_ord(sc[b]);
-            if (qsa_fast_bin(k) == p0 && (pass == first_pass || (k >> (sh + 8u)) == pfx)) {
-                atomic_fetch_add_explicit(&h256[(k >> sh) & 255u], 1u, memory_order_relaxed);
+        for (uint k_sz = 2u; k_sz <= n_pow2; k_sz <<= 1u) {
+            for (uint j = k_sz >> 1u; j > 0u; j >>= 1u) {
+                for (uint i = tid; i < n_pow2; i += 256u) {
+                    uint ixj = i ^ j;
+                    if (ixj > i) {
+                        uint vi = smem[i];
+                        uint vj = smem[ixj];
+                        bool asc = ((i & k_sz) == 0u);
+                        if (asc ? (vi > vj) : (vi < vj)) {
+                            smem[i] = vj;
+                            smem[ixj] = vi;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            uint rem = tg_rem;
-            uint chosen = 0u;
-            for (int bi = 255; bi >= 0; --bi) {
-                uint c = atomic_load_explicit(&h256[bi], memory_order_relaxed);
-                if (c >= rem) { chosen = uint(bi); break; }
-                rem -= c;
-            }
-            tg_pfx = (pfx << 8u) | chosen;
-            tg_rem = rem;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    uint thresh = tg_pfx;
-    for (uint b = tid; b < complete_blocks; b += 256u) {
-        if (qsa_float_to_ord(sc[b]) > thresh) {
-            uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (pos < qsa.block_topk) dst[pos] = b;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint b = tid; b < complete_blocks; b += 256u) {
-        if (qsa_float_to_ord(sc[b]) == thresh) {
-            uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (pos < qsa.block_topk) dst[pos] = b;
+        for (uint i = tid; i < k_out; i += 256u) {
+            dst[i] = smem[i];
         }
     }
 }

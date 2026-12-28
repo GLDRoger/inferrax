@@ -35,11 +35,17 @@ pub use lora::LoraAdapter;
 pub use quant::{ActQuantMode, GpuQuantMatrix, QuantDispatch, QuantEngine, QuantFormat, QuantLayout, QuantMatrix};
 pub use server::{Server, ServerConfig, ServerStats};
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static PREFILL_CANCEL: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
+}
 
 /// Signal in-flight long-running prefills and engine ticks to abort cleanly.
 pub fn request_interrupt() {
@@ -51,10 +57,40 @@ pub fn clear_interrupt() {
     INTERRUPTED.store(false, Ordering::Relaxed);
 }
 
-/// Returns `true` if a clean shutdown interrupt (e.g. Ctrl-C) has been requested.
+/// RAII guard binding a per-request cancellation flag to the current engine thread.
+pub(crate) struct PrefillCancelGuard<'a> {
+    prev: *const AtomicBool,
+    _marker: PhantomData<&'a AtomicBool>,
+}
+
+impl Drop for PrefillCancelGuard<'_> {
+    fn drop(&mut self) {
+        PREFILL_CANCEL.with(|p| p.set(self.prev));
+    }
+}
+
+pub(crate) fn enter_prefill_cancel<'a>(flag: &'a AtomicBool) -> PrefillCancelGuard<'a> {
+    let prev = PREFILL_CANCEL.with(|p| {
+        let old = p.get();
+        p.set(flag as *const AtomicBool);
+        old
+    });
+    PrefillCancelGuard {
+        prev,
+        _marker: PhantomData,
+    }
+}
+
+/// Returns `true` if a clean shutdown interrupt (e.g. Ctrl-C) or active single-request
+/// client cancellation has been requested.
 #[inline]
 pub(crate) fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
+        || PREFILL_CANCEL.with(|p| {
+            let ptr = p.get();
+            // SAFETY: `PrefillCancelGuard` keeps `ptr` live for the guard's dynamic extent.
+            !ptr.is_null() && unsafe { (*ptr).load(Ordering::Relaxed) }
+        })
 }
 
 /// Input/output width and per-expert hidden width must be positive multiples of 32.

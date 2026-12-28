@@ -601,6 +601,7 @@ impl Qwen4 {
             saved.pos,
             saved.span,
             path,
+            1.0,
         )?;
         let rejected = saved.span - accepted_tokens.len();
         for (p, (ngrams, _, saved_pos)) in self.layers.iter_mut().filter_map(|l| l.ple.as_mut()).zip(saved.ple) {

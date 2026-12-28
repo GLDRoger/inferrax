@@ -941,6 +941,14 @@ bool emlx_quant_has_metal41(void *linear_handle) {
     return linear->has_metal41 && linear->has_native_nax;
 }
 
+bool emlx_quant_supports_nax(void *linear_handle, uint32_t fmt) {
+    if (!linear_handle) return false;
+    EmlxLinear *linear = (__bridge EmlxLinear *)linear_handle;
+    if (!linear->has_metal41 || !linear->has_native_nax) return false;
+    if (fmt == QuantFmtMxInt8 && !linear->has_macos_27_3) return false;
+    return quant_nax_k_align(fmt) != 0u;
+}
+
 void *emlx_quant_upload(void *linear_handle, const uint8_t *bytes, size_t len,
                         char *error, size_t capacity) {
     @autoreleasepool {

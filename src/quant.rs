@@ -1541,6 +1541,7 @@ pub(crate) unsafe fn emlx_quant_upload_raw(
 
 unsafe extern "C" {
     fn emlx_quant_has_metal41(linear: *mut c_void) -> bool;
+    fn emlx_quant_supports_nax(linear: *mut c_void, fmt: u32) -> bool;
     fn emlx_quant_upload(
         linear: *mut c_void,
         bytes: *const u8,
@@ -1641,6 +1642,13 @@ impl QuantEngine {
     pub fn has_metal41(&self) -> bool {
         // SAFETY: `self.linear` owns a valid `EmlxLinear` handle.
         unsafe { emlx_quant_has_metal41(self.linear.handle_ptr()) }
+    }
+
+    /// True when Metal 4.1 NAX kernels are active for `fmt` on this device and OS version
+    /// (for example, `MxInt8` NAX is gated off on macOS < 27.3).
+    pub fn supports_nax(&self, fmt: QuantFormat) -> bool {
+        // SAFETY: `self.linear` owns a valid `EmlxLinear` handle.
+        unsafe { emlx_quant_supports_nax(self.linear.handle_ptr(), fmt as u32) }
     }
 
     /// Upload a packed `QuantMatrix` into private GPU memory.
@@ -1916,6 +1924,9 @@ mod tests {
                 QuantFormat::Int4Affine,
                 QuantFormat::Int8Row,
             ] {
+                if !engine.supports_nax(fmt) {
+                    continue;
+                }
                 let qm = QuantMatrix::from_f32(fmt, rows, cols, &w_f32).unwrap();
                 let w_deq = qm.dequantize_f32();
                 let gpu = engine.upload(&qm).unwrap();
@@ -1930,6 +1941,9 @@ mod tests {
         let w_sk = deterministic_data(rows_sk * cols_sk, 0xaaaa1111, 0.04, true);
         let x_sk = deterministic_data(m_sk * cols_sk, 0xbbbb2222, 0.5, false);
         for fmt in QuantFormat::ALL {
+            if !engine.supports_nax(fmt) {
+                continue;
+            }
             let qm = QuantMatrix::from_f32(fmt, rows_sk, cols_sk, &w_sk).unwrap();
             let gpu = engine.upload(&qm).unwrap();
             let ref_y = cpu_matmul(&x_sk, &qm.dequantize_f32(), m_sk, rows_sk, cols_sk);

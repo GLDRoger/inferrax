@@ -1301,6 +1301,7 @@ fn qwen4_resident_moe_oq4e_8bit_g128_and_unsloth_5bit_down_match_host_oracle() {
         }
         cfg["quantization"] = Value::Object(qcfg);
         fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(f.0.join("generation_config.json"), json!({"eos_token_id": []}).to_string()).unwrap();
 
         let mut s = Shard::default();
         let row: Vec<f32> = (0..256).map(|i| (i % 7 + 1) as f32 * 0.2).collect();
@@ -2720,6 +2721,394 @@ fn qwen4_concurrent_shared_prefix_clones_warm_and_coalesces_cold() {
     assert!(sched.is_empty());
     for i in 0..4 {
         assert_eq!(warm_out[i], warm_expected[i].1, "warm cloned output mismatch for peer {i}");
+    }
+}
+
+#[test]
+fn qwen4_active_decoding_leader_clones_and_preserves_all_four_cache_snapshots() {
+    // Regression test for Issue #15 Finding 2 follow-up:
+    // 1) When a cold leader finishes its single-chunk prefill and enters active decoding
+    //    BEFORE queued peers arrive (still in `self.sequences`, not yet in `prefix_cache`),
+    //    the peers must still GPU-clone the active leader's shared prefix snapshot instead
+    //    of missing cache and re-prefilling from scratch.
+    // 2) After 4 concurrent requests complete into a 4-entry prefix cache, `trim_cache_snapshots`
+    //    must preserve anchor snapshots on ALL 4 entries (not wipe entries 0..1).
+    let f = Fixture::with_bad_token(true, false, 0.5);
+    let cfg_path = f.0.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["text_config"]["max_position_embeddings"] = json!(1024);
+    cfg["text_config"]["indexer_budget"] = json!(1024);
+    fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    let ckpt = f.open();
+    let shared_prefix: Vec<u32> = (0..540).map(|i| ((i * 3 + (i / 11)) % 3) as u32).collect();
+    let suffixes: [Vec<u32>; 4] = [
+        vec![0, 1, 2, 0],
+        vec![1, 2, 0, 1],
+        vec![2, 0, 1, 2],
+        vec![0, 2, 1, 0],
+    ];
+    let prompts: Vec<Vec<u32>> = suffixes
+        .iter()
+        .map(|suf| {
+            let mut p = shared_prefix.clone();
+            p.extend_from_slice(suf);
+            p
+        })
+        .collect();
+
+    let mut expected: Vec<Vec<u32>> = Vec::new();
+    for p in &prompts {
+        let mut d = ckpt.decoder().unwrap();
+        let mut l = d.prefill(p).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            let t = greedy_token(&l).unwrap();
+            out.push(t);
+            l = d.step(t).unwrap();
+        }
+        expected.push(out);
+    }
+
+    // Large token budget (> 544) so leader finishes full prefill in ONE tick and enters decode.
+    let mut sched = Scheduler::new(&ckpt, 4, 1024).unwrap();
+    sched.set_prefix_cache_capacity(4);
+
+    // Submit leader alone with semantic checkpoint at 540 and tick ONCE -> leader is now decoding!
+    sched.submit_with_checkpoints("late-0", prompts[0].clone(), 4, &[540]).unwrap();
+    let mut outs: [Vec<u32>; 4] = Default::default();
+    for ev in sched.tick().unwrap() {
+        assert!(ev.error.is_none());
+        if let Some(tok) = ev.token {
+            outs[0].push(tok);
+        }
+    }
+    assert_eq!(outs[0].len(), 1, "leader must have finished prefill and entered decode");
+
+    // Now submit peers 1..3 while leader 0 is actively decoding (not yet in prefix_cache).
+    for i in 1..4 {
+        let hit = sched
+            .submit_with_checkpoints(&format!("late-{i}"), prompts[i].clone(), 4, &[540])
+            .unwrap();
+        assert_eq!(
+            hit.cached_tokens, 540,
+            "peer {i} must GPU-clone active decoding leader's 540-token snapshot"
+        );
+    }
+
+    for _ in 0..100 {
+        if sched.is_empty() { break; }
+        for ev in sched.tick().unwrap() {
+            assert!(ev.error.is_none(), "unexpected error on {}: {:?}", ev.id, ev.error);
+            if let Some(tok) = ev.token {
+                let idx: usize = ev.id.strip_prefix("late-").unwrap().parse().unwrap();
+                outs[idx].push(tok);
+            }
+        }
+    }
+    assert!(sched.is_empty());
+    for i in 0..4 {
+        assert_eq!(outs[i], expected[i], "active-leader cloned output mismatch for peer {i}");
+    }
+
+    // Now submit 4 warm requests with distinct suffixes matching entries across the full 4-entry
+    // cache; all 4 must hit >= 540 cached tokens because `trim_cache_snapshots` preserves anchors.
+    for i in 0..4 {
+        let mut p = shared_prefix.clone();
+        p.extend_from_slice(&[2, (i as u32) % 3, 1, 2]);
+        let hit = sched
+            .submit_with_checkpoints(&format!("warm4-{i}"), p, 2, &[540])
+            .unwrap();
+        assert!(
+            hit.cached_tokens >= 540,
+            "warm request {i} should hit preserved snapshot >= 540, got {}",
+            hit.cached_tokens
+        );
+    }
+}
+
+#[test]
+fn qwen4_qsa_tree_accept_offset_and_deterministic_topk() {
+    // Regression test for Issue #44:
+    // Exact production Qwen4 shapes (`width=2048, nq=8, nk=1, dk=256, indexer_n_heads=4,
+    // indexer_head_dim=128, compress_ratio=4, block_topk=4`) exercising `qsa_score_blocks_nax`,
+    // `qsa_topk_blocks`, `qsa_union_verify_blocks`, `gqa_qsa_sparse_split_nax`, `gqa_tree_compact`,
+    // and `qsa_pool_blocks` across BOTH FP16 and INT8 KV cache:
+    //  1) 3 consecutive multi-step `verify_tree_greedy` rounds with near-zero `k_layernorm`
+    //     weights (`1 + w`) must match the serial single-step oracle across generated blocks.
+    //  2) Single-token QSA sparse attention must be bit-exact deterministic even under ties.
+    let dir = std::env::temp_dir().join(format!("emlx-qwen4-qsa-issue44-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let f = Fixture(dir);
+    let cfg = r#"{
+        "model_type": "qwen4_moe",
+        "quantization": {"bits": 4, "group_size": 64, "mode": "affine"},
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "vocab_size": 8,
+            "hidden_size": 2048,
+            "hc_count": 4,
+            "attn_output_gate": true,
+            "tie_word_embeddings": false,
+            "eos_token_id": 7,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": 2,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 16,
+            "indexer_compress_ratio": 4,
+            "max_position_embeddings": 256,
+            "rms_norm_eps": 1e-6,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "ple_layer_ids": [],
+            "ngram_size": 2,
+            "heads_per_ngram": 1,
+            "ple_embed_dim": 4,
+            "split_ngram_parts": 1,
+            "ple_conv_kernel_size": 2,
+            "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.25}
+        }
+    }"#;
+    fs::write(f.0.join("config.json"), cfg).unwrap();
+    fs::write(f.0.join("generation_config.json"), r#"{"eos_token_id":[]}"#).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut add = |name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
+        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+        add(name, "F32", shape, &bytes);
+    };
+    let add_u4 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), base: &str, rows: usize, cols: usize, seed: usize| {
+        let codes: Vec<u8> = (0..rows * (cols / 2))
+            .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 29) ^ (seed * 31)) & 0xff) as u8)
+            .collect();
+        let groups = cols / 64;
+        let scales: Vec<u8> = (0..rows * groups)
+            .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+            .collect();
+        let biases: Vec<u8> = (0..rows * groups)
+            .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+            .collect();
+        add(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
+        add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+        add(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+    };
+
+    let mut emb = Vec::with_capacity(8 * 2048);
+    for tok in 0..8usize {
+        for c in 0..2048usize {
+            let sgn = if ((tok * 5 + c) % 3) == 0 { -1.0 } else { 1.0 };
+            emb.push(sgn * (((tok * 19 + c * 7) % 13 + 1) as f32) * 0.04);
+        }
+    }
+    add_f32(&mut add, "model.embed_tokens.weight", &[8, 2048], &emb);
+    add_f32(&mut add, "lm_head.weight", &[8, 2048], &emb);
+    add_f32(&mut add, "model.hyper_connection_mixer.hc_norm.weight", &[8192], &[0.0; 8192]);
+    let down: Vec<f32> = (0..64 * 8192).map(|i| (((i * 7) % 11) as f32 - 5.0) * 0.0002).collect();
+    let up: Vec<f32> = (0..8192 * 64).map(|i| (((i * 5) % 9) as f32 - 4.0) * 0.0005).collect();
+    add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_down.weight", &[64, 8192], &down);
+    add_f32(&mut add, "model.hyper_connection_mixer.input_mix_weight_up.weight", &[8192, 64], &up);
+
+    for li in 0..2usize {
+        let layer = format!("model.layers.{li}");
+        for (si, suffix) in ["attn_hyper_connection", "mlp_hyper_connection"].into_iter().enumerate() {
+            let base = format!("{layer}.{suffix}");
+            add_f32(&mut add, &format!("{base}.hc_norm.weight"), &[8192], &[0.0; 8192]);
+            add_u4(&mut add, &format!("{base}.input_mix_weight_down"), 64, 8192, 1 + li * 6 + si * 3);
+            add_u4(&mut add, &format!("{base}.input_mix_weight_up"), 8192, 64, 2 + li * 6 + si * 3);
+            add_u4(&mut add, &format!("{base}.block_inject_weight"), 4, 8192, 3 + li * 6 + si * 3);
+        }
+        if li == 0 {
+            let qkv_w: Vec<f32> = (0..1024 * 2048).map(|i| (((i * 13 + i / 31) % 19) as f32 - 9.0) * 0.002).collect();
+            let z_w: Vec<f32> = (0..512 * 2048).map(|i| (((i * 11 + i / 23) % 17) as f32 - 8.0) * 0.002).collect();
+            let b_w: Vec<f32> = (0..4 * 2048).map(|i| (((i * 7 + i / 13) % 15) as f32 - 7.0) * 0.003).collect();
+            let a_w: Vec<f32> = (0..4 * 2048).map(|i| (((i * 5 + i / 19) % 13) as f32 - 6.0) * 0.003).collect();
+            let o_w: Vec<f32> = (0..2048 * 512).map(|i| (((i * 17 + i / 29) % 17) as f32 - 8.0) * 0.002).collect();
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_qkv.weight"), &[1024, 2048], &qkv_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_z.weight"), &[512, 2048], &z_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_b.weight"), &[4, 2048], &b_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.in_proj_a.weight"), &[4, 2048], &a_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.out_proj.weight"), &[2048, 512], &o_w);
+            let conv_w: Vec<f32> = (0..1024 * 4).map(|i| (((i * 3) % 7) as f32 - 3.0) * 0.08).collect();
+            add_f32(&mut add, &format!("{layer}.linear_attn.conv1d.weight"), &[1024, 4, 1], &conv_w);
+            add_f32(&mut add, &format!("{layer}.linear_attn.dt_bias"), &[4], &[-0.5, -0.2, 0.1, 0.4]);
+            add_f32(&mut add, &format!("{layer}.linear_attn.A_log"), &[4], &[-1.2, -0.8, -0.4, 0.2]);
+            add_f32(&mut add, &format!("{layer}.linear_attn.norm.weight"), &[128], &[1.0; 128]);
+        } else {
+            for name in ["q", "k"] {
+                add_f32(&mut add, &format!("{layer}.self_attn.{name}_norm.weight"), &[256], &[0.0; 256]);
+            }
+            for (name, rows, cols, scale) in [
+                ("q", 4096usize, 2048usize, 0.004f32),
+                ("k", 256, 2048, 0.004),
+                ("v", 256, 2048, 0.015),
+                ("o", 2048, 2048, 0.004),
+            ] {
+                let vals: Vec<f32> = (0..rows * cols)
+                    .map(|i| (((i * 13 + i / 37) % 17) as f32 - 8.0) * scale)
+                    .collect();
+                add_f32(&mut add, &format!("{layer}.self_attn.{name}_proj.weight"), &[rows, cols], &vals);
+            }
+            // Qwen4 real indexer shape: n_heads=4, head_dim=128 -> 5*128 = 640 rows.
+            let idx_w: Vec<f32> = (0..(5 * 128) * 2048)
+                .map(|i| ((((i * 29 + i / 17) % 23) as f32) - 11.0) * 0.006)
+                .collect();
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.index_qk_proj.weight"), &[5 * 128, 2048], &idx_w);
+            // Near-zero k_layernorm weights (`1 + w` parameterization): dropping offset=1.0
+            // shrinks pooled block_k by ~20x and drops generated blocks from top-k!
+            let qnw: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.0005).collect();
+            let knw: Vec<f32> = (0..128).map(|i| (64.0 - i as f32) * 0.0005).collect();
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.q_layernorm.weight"), &[128], &qnw);
+            add_f32(&mut add, &format!("{layer}.self_attn.indexer.k_layernorm.weight"), &[128], &knw);
+        }
+        let router: Vec<f32> = (0..256 * 2048)
+            .map(|i| {
+                let e = i / 2048;
+                let base = if e < 4 { 0.05 } else { 0.0 };
+                base + ((((e * 31 + (i % 2048) * 7 + li) % 19) as f32) - 9.0) * 0.002
+            })
+            .collect();
+        add_f32(&mut add, &format!("{layer}.mlp.gate.weight"), &[256, 2048], &router);
+        add_f32(&mut add, &format!("{layer}.mlp.shared_expert_gate.weight"), &[1, 2048], &[0.002; 2048]);
+        for (pi, (name, rows, cols)) in [("gate", 512usize, 2048usize), ("up", 512, 2048), ("down", 2048, 512)]
+            .into_iter()
+            .enumerate()
+        {
+            add_u4(&mut add, &format!("{layer}.mlp.shared_expert.{name}_proj"), rows, cols, 10 + li * 4 + pi);
+        }
+        for (pi, (name, rows, cols)) in [("gate", 512usize, 2048usize), ("up", 512, 2048), ("down", 2048, 512)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = format!("{layer}.mlp.switch_mlp.{name}_proj");
+            let row_bytes = (cols / 8) * 4;
+            let groups = cols / 64;
+            let mut codes = vec![0u8; 256 * rows * row_bytes];
+            for e in 0..256usize {
+                let seed = (e * 29 + pi * 41 + li * 7 + 3) as u8;
+                for (j, b) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                    *b = seed.wrapping_add((j * 11 + j / 23) as u8);
+                }
+            }
+            let scales = 0x3a80_u16.to_le_bytes().repeat(256 * rows * groups);
+            let biases = 0xbc40_u16.to_le_bytes().repeat(256 * rows * groups);
+            add(&format!("{base}.weight"), "U32", &[256, rows, cols / 8], &codes);
+            add(&format!("{base}.scales"), "BF16", &[256, rows, groups], &scales);
+            add(&format!("{base}.biases"), "BF16", &[256, rows, groups], &biases);
+        }
+    }
+    let mut hdr = Value::Object(header).to_string();
+    while !hdr.len().is_multiple_of(8) {
+        hdr.push(' ');
+    }
+    let mut st_bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+    st_bytes.extend_from_slice(hdr.as_bytes());
+    st_bytes.extend_from_slice(&data);
+    fs::write(f.0.join("model.safetensors"), &st_bytes).unwrap();
+
+    // 78-token prompt (> indexer_budget=16 -> sparse QSA active) + 3 consecutive multi-step
+    // non-contiguous branching-tree rounds crossing QSA blocks 19, 20, 21, 22!
+    let prefix: Vec<u32> = (0..78).map(|i| ((i * 5 + i / 3 + (i % 7)) % 8) as u32).collect();
+    for kv_mode in [inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
+        let mut ckpt = unsafe { Checkpoint::open(&f.0) }.unwrap();
+        ckpt.set_kv_cache(kv_mode);
+        ckpt.set_shared_cache_bytes(256 << 20);
+        ckpt.set_expert_cache_bytes(512 << 20).unwrap();
+
+        let mut serial = ckpt.decoder().unwrap();
+        let mut ref_l = serial_prompt(&mut serial, &prefix);
+        let mut exp_toks = Vec::new();
+        let mut exp_logits = Vec::new();
+        for _ in 0..20 {
+            let tok = greedy_token(&ref_l).unwrap();
+            exp_toks.push(tok);
+            ref_l = serial.step(tok).unwrap();
+            exp_logits.push(ref_l.clone());
+        }
+
+        let mut dec = ckpt.decoder().unwrap();
+        let _ = dec.prefill(&prefix).unwrap();
+        let mut cursor = 0usize;
+        for round in 0..3 {
+            let r0 = exp_toks[cursor];
+            let r1 = exp_toks[cursor + 1];
+            let r2 = exp_toks[cursor + 2];
+            let r3 = exp_toks[cursor + 3];
+            let r4 = exp_toks[cursor + 4];
+            let wrong = |t: u32, d: u32| (t + d) % 8;
+            let tree = vec![
+                r0,
+                wrong(r1, 1), r1, wrong(r1, 2),
+                0, 1, wrong(r2, 1), r2,
+                2, 3, wrong(r3, 1), r3,
+                4, 5, wrong(r4, 1), r4,
+            ];
+            let parents = vec![-1, 0, 0, 0, 1, 1, 2, 2, 3, 3, 7, 7, 4, 6, 11, 11];
+            let emitted = dec.verify_tree_greedy(&tree, &parents).unwrap();
+            assert_eq!(
+                emitted,
+                exp_toks[cursor + 1..cursor + 6],
+                "{kv_mode:?} round {round}: tree emitted mismatch"
+            );
+            cursor += 5;
+        }
+        let mut cur_tok = exp_toks[cursor];
+        for step in 0..4 {
+            let got_l = dec.step(cur_tok).unwrap();
+            let want_l = &exp_logits[cursor + step];
+            let err = got_l.iter().zip(want_l).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                err < 5e-2,
+                "{kv_mode:?} post-tree step {step} logit drift {err:.5} (got={got_l:?}, want={want_l:?})"
+            );
+            assert_eq!(greedy_token(&got_l).unwrap(), greedy_token(want_l).unwrap());
+            cur_tok = greedy_token(&got_l).unwrap();
+        }
+    }
+
+    // Determinism check under exact tied QSA block scores (repeated 4-token blocks).
+    let mut ckpt = unsafe { Checkpoint::open(&f.0) }.unwrap();
+    ckpt.set_kv_cache(inferrax::KvCacheMode::Int8);
+    ckpt.set_shared_cache_bytes(256 << 20);
+    ckpt.set_expert_cache_bytes(512 << 20).unwrap();
+    let tied_prompt: Vec<u32> = [0u32, 1, 2, 3].iter().copied().cycle().take(80).collect();
+    let run_once = || -> Vec<u32> {
+        let mut d = ckpt.decoder().unwrap();
+        let l = d.prefill(&tied_prompt).unwrap();
+        let t0 = greedy_token(&l).unwrap();
+        let l1 = d.step(t0).unwrap();
+        l1.iter().map(|v| v.to_bits()).collect()
+    };
+    let bits0 = run_once();
+    for trial in 1..=5 {
+        assert_eq!(
+            run_once(),
+            bits0,
+            "single-token QSA sparse attention must be bit-exact deterministic (trial {trial})"
+        );
     }
 }
 

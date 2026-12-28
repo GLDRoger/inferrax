@@ -3967,6 +3967,11 @@ impl Checkpoint {
         self.has_deepseek_v41_mtp() || self.has_mistral5_mtp() || self.has_qwen4_mtp() || self.has_inkling2_mtp()
     }
 
+    /// True when the active Metal GPU supports native Apple10 (M5+) hardware NAX.
+    pub fn has_native_nax(&self) -> bool {
+        self.gpu().ok().is_some_and(crate::ops::OpsTape::has_native_nax)
+    }
+
     /// Total effective layer visits (equals `num_hidden_layers` for non-looped models,
     /// or `num_hidden_layers + (num_loops - 1) * (loop_end - loop_start)` for `inkling2_loop`).
     pub fn num_layer_visits(&self) -> usize {

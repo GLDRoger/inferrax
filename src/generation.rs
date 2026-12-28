@@ -483,18 +483,12 @@ pub(super) fn run(cmd: &str, model_spec: &str, raw_args: &[String]) -> Result<()
         let budget = parse_token_count("TOKEN_BUDGET", budget, i32::MAX as usize)?;
         let t = tokenizer(dir)?;
         if let Some(dpath) = resolved_draft.as_deref() {
-            let fmt = draft_fmt.unwrap_or_else(|| {
-                if model.is_inkling2_mtp_target() {
-                    QuantFormat::MxFp8
-                } else {
-                    QuantFormat::MxFp4
-                }
-            });
+            let fmt = draft_fmt.unwrap_or_else(|| inferrax::server::default_dflash2_format(&model));
             // SAFETY: immutable DFlash2 draft checkpoint directory.
             let mut draft = unsafe { DFlash2::open_with_format(dpath, &model, fmt) }?;
             let draft_limit = draft.max_tree_drafts();
             let max_drafts = lookahead
-                .unwrap_or(draft_limit)
+                .unwrap_or_else(|| inferrax::server::default_dflash2_lookahead(&model, &draft))
                 .min(draft_limit);
             match draft_clip.unwrap_or(None) {
                 None => draft.set_throughput_sizing(true, 0),
@@ -1378,10 +1372,8 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             } else {
                 let fmt = if draft_format_explicit {
                     draft_format
-                } else if model.is_inkling2_mtp_target() {
-                    QuantFormat::MxFp8
                 } else {
-                    draft_format
+                    inferrax::server::default_dflash2_format(&model)
                 };
                 let mut d = unsafe { DFlash2::open_with_format(dpath, &model, fmt) }?;
                 d.set_use_selector(true);
@@ -1426,7 +1418,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
             let max_d = if lookahead > 0 {
                 lookahead.min(df.max_tree_drafts())
             } else {
-                df.max_tree_drafts()
+                inferrax::server::default_dflash2_lookahead(&model, df)
             };
             (
                 max_d,

@@ -141,7 +141,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         linear->resident_down_nax.maxTotalThreadsPerThreadgroup >= 64;
     bool nax_mid = false;
     bool overlap_shared = !is_serial && s.hidden &&
-        (count == 1 || (s.hidden % 2 == 0 && count >= 2 && count <= 4));
+        (count == 1 || (s.hidden % 2 == 0 && count >= 2 && count <= (use_compact_ind ? 4 : 8)));
     {
         SharedGate4 sg_cfg = (shared_gate && shared_gate->enabled) ? *shared_gate : (SharedGate4){0};
         sg_cfg.pad = (overlap_shared ? 1u : 0u) | (use_compact_ind ? 4u : 0u)

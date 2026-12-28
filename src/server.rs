@@ -30,6 +30,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -183,6 +185,108 @@ pub fn available_memory_bytes() -> u64 {
         }
     }
     0
+}
+
+/// Choose the recommended default DFlash2 lookahead depth for the current Mac.
+/// Apple10 (M5+) hardware NAX with >= 44 GiB RAM uses the full branching-tree budget;
+/// pre-M5 (Metal 4.0/3.2 without native NAX) and <= 36 GiB Macs default to 5 drafts
+/// to avoid linear-verify / SLRU expert-cache thrashing.
+pub fn default_dflash2_lookahead(model: &Checkpoint, draft: &DFlash2) -> usize {
+    let gib = total_memory_bytes() >> 30;
+    let enough_ram = gib == 0 || gib >= 44;
+    if model.has_native_nax() && enough_ram {
+        draft.max_tree_drafts()
+    } else {
+        5.min(draft.max_drafts())
+    }
+}
+
+/// Choose the recommended default DFlash2 quantization format when the caller did not
+/// pass `--draft-format`. Uses `MxFp8` for Inkling-2 and `MxFp4` otherwise (fastest
+/// measured format on both Apple10 NAX and pre-M5 SIMT paths).
+pub fn default_dflash2_format(model: &Checkpoint) -> QuantFormat {
+    if model.is_inkling2_mtp_target() {
+        QuantFormat::MxFp8
+    } else {
+        QuantFormat::MxFp4
+    }
+}
+
+/// Non-destructive check for whether the remote HTTP client has closed or reset its TCP
+/// socket (`MSG_PEEK | MSG_DONTWAIT`). Consumes zero bytes and returns `false` while live.
+pub(crate) fn is_peer_disconnected(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn recv(
+                fd: std::ffi::c_int,
+                buf: *mut std::ffi::c_void,
+                len: usize,
+                flags: std::ffi::c_int,
+            ) -> isize;
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+        const FLAGS: std::ffi::c_int = 0x2 | 0x80; // MSG_PEEK | MSG_DONTWAIT
+        #[cfg(target_os = "linux")]
+        const FLAGS: std::ffi::c_int = 0x2 | 0x40; // MSG_PEEK | MSG_DONTWAIT
+        let mut byte = 0u8;
+        let n = unsafe { recv(stream.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, FLAGS) };
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            let kind = std::io::Error::last_os_error().kind();
+            return !matches!(
+                kind,
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            );
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        false
+    }
+}
+
+enum RecvPoll {
+    Event(TokenEvent),
+    Disconnected,
+    PeerDisconnected,
+}
+
+const PEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+fn recv_token_or_disconnect<F>(
+    rx: &mpsc::Receiver<TokenEvent>,
+    stream: &mut TcpStream,
+    keepalive_every: Option<Duration>,
+    mut on_keepalive: F,
+) -> RecvPoll
+where
+    F: FnMut(&mut TcpStream) -> bool,
+{
+    let mut last_keepalive = Instant::now();
+    loop {
+        match rx.recv_timeout(PEER_POLL_INTERVAL) {
+            Ok(ev) => return RecvPoll::Event(ev),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return RecvPoll::Disconnected,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if is_peer_disconnected(stream) {
+                    return RecvPoll::PeerDisconnected;
+                }
+                if let Some(interval) = keepalive_every {
+                    if last_keepalive.elapsed() >= interval {
+                        if !on_keepalive(stream) {
+                            return RecvPoll::PeerDisconnected;
+                        }
+                        last_keepalive = Instant::now();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Query physical unified memory (`hw.memsize`) to choose a sensible bounded
@@ -989,7 +1093,8 @@ impl ChatTokenizer {
                             };
                             let keep_reasoning = preserve_thinking
                                 || last_user.is_none_or(|lu| idx >= lu);
-                            let reasoning = if keep_reasoning { raw_reasoning } else { "" };
+                            let reasoning = if keep_reasoning { raw_reasoning.trim() } else { "" };
+                            let content = raw_content.trim();
                             ids.push(im_s);
                             ids.extend(self.encode_plain("assistant\n")?);
                             ids.push(th_s);
@@ -997,8 +1102,8 @@ impl ChatTokenizer {
                                 ids.extend(self.encode_plain(reasoning)?);
                             }
                             ids.push(th_e);
-                            if !raw_content.is_empty() {
-                                ids.extend(self.encode_plain(raw_content)?);
+                            if !content.is_empty() {
+                                ids.extend(self.encode_plain(content)?);
                             }
                             if !msg.tool_calls.is_empty() {
                                 ids.extend(self.encode_plain(&render_qwen_tool_calls(&msg.tool_calls))?);
@@ -3915,6 +4020,9 @@ struct SharedState {
     disk_dir: Option<PathBuf>,
     /// Live handle to the persistent SSD store (for non-stale `/health` & HUD telemetry).
     kv_store: Option<Arc<crate::kv_store::KvStore>>,
+    /// Active single-sequence prefill cancel signal (`(req_id, cancelled)`), allowing immediate
+    /// mid-prefill abort when the remote TCP client disconnects.
+    active_single_prefill: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
     /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
     bound_loopback: bool,
 }
@@ -3943,8 +4051,10 @@ impl SharedState {
             .map_err(|_| "inference engine stopped".to_owned())?
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit(
         &self,
+        peer: &TcpStream,
         id: String,
         method: &'static str,
         path: &'static str,
@@ -3957,7 +4067,7 @@ impl SharedState {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
         self.queue.push(EngineMsg::Submit {
-            id,
+            id: id.clone(),
             prompt,
             checkpoints,
             multimodal,
@@ -3968,13 +4078,33 @@ impl SharedState {
             ack: ack_tx,
             tx,
         });
-        let lookup = ack_rx
-            .recv()
-            .map_err(|_| "inference engine stopped".to_owned())??;
-        Ok((lookup, rx))
+        loop {
+            match ack_rx.recv_timeout(PEER_POLL_INTERVAL) {
+                Ok(res) => {
+                    let lookup = res?;
+                    return Ok((lookup, rx));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("inference engine stopped".to_owned());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if is_peer_disconnected(peer) {
+                        self.cancel(id);
+                        return Err("client disconnected".to_owned());
+                    }
+                }
+            }
+        }
     }
 
     fn cancel(&self, id: String) {
+        if let Ok(active) = self.active_single_prefill.lock() {
+            if let Some((active_id, flag)) = active.as_ref() {
+                if active_id == &id {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         if let Ok(mut st) = self.stats.lock() {
             st.in_flight.retain(|r| r.id != id);
         }
@@ -4069,9 +4199,12 @@ impl Server {
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
+        let shared_prefill_cancel: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>> =
+            Arc::new(Mutex::new(None));
         let q_thread = Arc::clone(&shared_queue);
         let stats_thread = Arc::clone(&shared_stats);
         let tokens_thread = Arc::clone(&shared_tokens);
+        let prefill_cancel_thread = Arc::clone(&shared_prefill_cancel);
         let mut cfg_for_thread = config.clone();
 
         let engine_thread = thread::Builder::new()
@@ -4128,10 +4261,8 @@ impl Server {
                         } else {
                             let fmt = if cfg_for_thread.draft_format_explicit {
                                 cfg_for_thread.draft_format
-                            } else if model.is_inkling2_mtp_target() {
-                                QuantFormat::MxFp8
                             } else {
-                                cfg_for_thread.draft_format
+                                default_dflash2_format(&model)
                             };
                             cfg_for_thread.draft_format = fmt;
                             let mut d = unsafe {
@@ -4185,7 +4316,7 @@ impl Server {
                         let max_d = if cfg_for_thread.lookahead > 0 {
                             cfg_for_thread.lookahead.min(draft_limit)
                         } else {
-                            draft_limit
+                            default_dflash2_lookahead(&model, df)
                         };
                         Scheduler::with_options(
                             &model,
@@ -4490,7 +4621,21 @@ impl Server {
                         }
                         continue;
                     }
-                    match sched.tick() {
+                    let tick_res = if let Some(single_id) = sched.single_prefilling_id() {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        if let Ok(mut slot) = prefill_cancel_thread.lock() {
+                            *slot = Some((single_id, Arc::clone(&flag)));
+                        }
+                        let _cancel_guard = crate::enter_prefill_cancel(&flag);
+                        let res = sched.tick();
+                        if let Ok(mut slot) = prefill_cancel_thread.lock() {
+                            *slot = None;
+                        }
+                        res
+                    } else {
+                        sched.tick()
+                    };
+                    match tick_res {
                         Ok(events) => {
                             flush_deferred_acks(&mut sched, &mut clients, &mut pending_acks, &mut total_requests);
                             let mut disconnected = Vec::new();
@@ -4616,6 +4761,7 @@ impl Server {
             lora_meta,
             disk_dir,
             kv_store,
+            active_single_prefill: shared_prefill_cancel,
             bound_loopback: addr.ip().is_loopback(),
         });
 
@@ -6150,7 +6296,12 @@ fn resolve_anthropic_effort<'a>(body: &'a Value, default: &'a str) -> &'a str {
                 {
                     return eff;
                 }
-                return "high";
+                if let Some(budget) = th.get("budget_tokens").and_then(Value::as_u64) {
+                    if budget > 0 && budget <= 2048 {
+                        return "low";
+                    }
+                }
+                return if default == "off" { "high" } else { default };
             }
             _ => {}
         }
@@ -6544,6 +6695,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
+        stream,
         req_id.clone(),
         "POST",
         "/v1/chat/completions",
@@ -6555,6 +6707,9 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     ) {
         Ok(v) => v,
         Err(e) => {
+            if e == "client disconnected" {
+                return;
+            }
             if e.contains("inference engine stopped") {
                 openai_error(stream, 503, "Service Unavailable", "server_error", &e);
             } else {
@@ -6594,15 +6749,15 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         let mut stopped_by_seq = false;
 
         loop {
-            let ev = match rx.recv_timeout(Duration::from_secs(15)) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let ev = match recv_token_or_disconnect(
+                &rx,
+                stream,
+                Some(Duration::from_secs(15)),
+                |s| s.write_all(b": keepalive\n\n").is_ok() && s.flush().is_ok(),
+            ) {
+                RecvPoll::Event(ev) => ev,
+                RecvPoll::PeerDisconnected => return,
+                RecvPoll::Disconnected => {
                     let err_chunk = json!({"error": {"message": "inference engine closed stream unexpectedly", "type": "server_error"}});
                     let _ = write_sse_data(stream, &err_chunk.to_string());
                     let _ = write_sse_data(stream, "[DONE]");
@@ -6735,7 +6890,12 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     let mut stopped_by_seq = false;
     let mut completed = false;
 
-    while let Ok(ev) = rx.recv() {
+    loop {
+        let ev = match recv_token_or_disconnect(&rx, stream, None, |_| true) {
+            RecvPoll::Event(ev) => ev,
+            RecvPoll::PeerDisconnected => return,
+            RecvPoll::Disconnected => break,
+        };
         if ev.finished {
             guard.disarm();
         }
@@ -7185,6 +7345,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
     let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
+        stream,
         resp_id.clone(),
         "POST",
         "/v1/responses",
@@ -7196,6 +7357,9 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
     ) {
         Ok(v) => v,
         Err(e) => {
+            if e == "client disconnected" {
+                return;
+            }
             if e.contains("inference engine stopped") {
                 openai_error(stream, 503, "Service Unavailable", "server_error", &e);
             } else {
@@ -7440,15 +7604,15 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
         };
 
         loop {
-            let ev = match rx.recv_timeout(Duration::from_secs(15)) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let ev = match recv_token_or_disconnect(
+                &rx,
+                stream,
+                Some(Duration::from_secs(15)),
+                |s| s.write_all(b": keepalive\n\n").is_ok() && s.flush().is_ok(),
+            ) {
+                RecvPoll::Event(ev) => ev,
+                RecvPoll::PeerDisconnected => return,
+                RecvPoll::Disconnected => {
                     let _ = send_ev(stream, "error", json!({"message": "inference engine closed stream unexpectedly"}));
                     return;
                 }
@@ -7554,7 +7718,12 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
     let mut stopped_by_seq = false;
     let mut completed = false;
 
-    while let Ok(ev) = rx.recv() {
+    loop {
+        let ev = match recv_token_or_disconnect(&rx, stream, None, |_| true) {
+            RecvPoll::Event(ev) => ev,
+            RecvPoll::PeerDisconnected => return,
+            RecvPoll::Disconnected => break,
+        };
         if ev.finished {
             guard.disarm();
         }
@@ -7861,6 +8030,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
     let prompt_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
+        stream,
         req_id.clone(),
         "POST",
         "/v1/completions",
@@ -7872,6 +8042,9 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
     ) {
         Ok(v) => v,
         Err(e) => {
+            if e == "client disconnected" {
+                return;
+            }
             if e.contains("inference engine stopped") {
                 openai_error(stream, 503, "Service Unavailable", "server_error", &e);
             } else {
@@ -7896,15 +8069,15 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         let mut stopped_by_seq = false;
 
         loop {
-            let ev = match rx.recv_timeout(Duration::from_secs(15)) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let ev = match recv_token_or_disconnect(
+                &rx,
+                stream,
+                Some(Duration::from_secs(15)),
+                |s| s.write_all(b": keepalive\n\n").is_ok() && s.flush().is_ok(),
+            ) {
+                RecvPoll::Event(ev) => ev,
+                RecvPoll::PeerDisconnected => return,
+                RecvPoll::Disconnected => {
                     let _ = write_sse_data(
                         stream,
                         &json!({"error": {"message": "inference engine closed stream unexpectedly", "type": "server_error"}}).to_string(),
@@ -8028,7 +8201,12 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
     let mut chunks = Vec::new();
     let mut stopped_by_seq = false;
     let mut completed = false;
-    while let Ok(ev) = rx.recv() {
+    loop {
+        let ev = match recv_token_or_disconnect(&rx, stream, None, |_| true) {
+            RecvPoll::Event(ev) => ev,
+            RecvPoll::PeerDisconnected => return,
+            RecvPoll::Disconnected => break,
+        };
         if ev.finished {
             guard.disarm();
         }
@@ -8507,6 +8685,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     let input_tokens = prompt_ids.len();
     let started = Instant::now();
     let (cache_lookup, rx) = match state.submit(
+        stream,
         req_id.clone(),
         "POST",
         "/v1/messages",
@@ -8518,6 +8697,9 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     ) {
         Ok(v) => v,
         Err(e) => {
+            if e == "client disconnected" {
+                return;
+            }
             if e.contains("inference engine stopped") {
                 anthropic_error(stream, 503, "Service Unavailable", "overloaded_error", &e);
             } else {
@@ -8563,15 +8745,15 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         let mut stopped_by_seq = false;
 
         loop {
-            let ev = match rx.recv_timeout(Duration::from_secs(15)) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if write_anthropic_sse(stream, "ping", &json!({"type": "ping"})).is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let ev = match recv_token_or_disconnect(
+                &rx,
+                stream,
+                Some(Duration::from_secs(15)),
+                |s| write_anthropic_sse(s, "ping", &json!({"type": "ping"})).is_ok(),
+            ) {
+                RecvPoll::Event(ev) => ev,
+                RecvPoll::PeerDisconnected => return,
+                RecvPoll::Disconnected => {
                     let _ = write_anthropic_sse(
                         stream,
                         "error",
@@ -8712,7 +8894,12 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     let mut stopped_by_seq = false;
     let mut completed = false;
 
-    while let Ok(ev) = rx.recv() {
+    loop {
+        let ev = match recv_token_or_disconnect(&rx, stream, None, |_| true) {
+            RecvPoll::Event(ev) => ev,
+            RecvPoll::PeerDisconnected => return,
+            RecvPoll::Disconnected => break,
+        };
         if ev.finished {
             guard.disarm();
         }
@@ -10236,5 +10423,62 @@ mod tests {
                 assert_eq!(th, "plan");
             }
         }
+    }
+
+    #[test]
+    fn anthropic_effort_respects_server_default_and_budget() {
+        // Issue #43 Finding 2: enabled/adaptive thinking without output_config.effort
+        // falls back to server --effort (unless server default is "off", where it uses "high").
+        let enabled = json!({"thinking": {"type": "enabled"}});
+        let adaptive = json!({"thinking": {"type": "adaptive"}});
+        assert_eq!(resolve_anthropic_effort(&enabled, "low"), "low");
+        assert_eq!(resolve_anthropic_effort(&adaptive, "low"), "low");
+        assert_eq!(resolve_anthropic_effort(&enabled, "xhigh"), "xhigh");
+        assert_eq!(resolve_anthropic_effort(&enabled, "off"), "high");
+
+        // Explicit output_config.effort always wins.
+        let explicit = json!({"thinking": {"type": "enabled"}, "output_config": {"effort": "low"}});
+        assert_eq!(resolve_anthropic_effort(&explicit, "high"), "low");
+
+        // Small budget_tokens <= 2048 maps to low effort when output_config.effort is omitted.
+        let small_budget = json!({"thinking": {"type": "enabled", "budget_tokens": 1024}});
+        assert_eq!(resolve_anthropic_effort(&small_budget, "high"), "low");
+
+        // Disabled thinking always turns reasoning off.
+        let disabled = json!({"thinking": {"type": "disabled"}});
+        assert_eq!(resolve_anthropic_effort(&disabled, "high"), "off");
+    }
+
+    #[test]
+    fn peer_disconnect_detected_without_consuming_bytes() {
+        // Issue #43 Finding 4: non-destructive MSG_PEEK | MSG_DONTWAIT disconnect probe.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        assert!(!is_peer_disconnected(&server));
+        client.write_all(b"ping").unwrap();
+        client.flush().unwrap();
+        // Give loopback kernel a brief moment to deliver the bytes.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!is_peer_disconnected(&server));
+
+        // Verify zero bytes were consumed by the peek probe.
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        assert!(!is_peer_disconnected(&server));
+
+        drop(client);
+        let mut saw_dead = false;
+        for _ in 0..20 {
+            if is_peer_disconnected(&server) {
+                saw_dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_dead, "peer close must be detected immediately via MSG_PEEK");
     }
 }

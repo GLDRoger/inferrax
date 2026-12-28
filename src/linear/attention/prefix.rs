@@ -168,7 +168,7 @@ impl State {
 
     pub(crate) fn accept_tree<'a>(gpu: &Linear, layers: impl Iterator<Item = &'a mut Self>,
                                   ple_compacts: &[PleCompactItem],
-                                  start: usize, span: usize, path: &[u32]) -> Result<(), String> {
+                                  start: usize, span: usize, path: &[u32], offset: f32) -> Result<(), String> {
         let keep = path.len();
         let mut layers: Vec<_> = layers.collect();
         if !(1..=span).contains(&keep) || path[0] != 0
@@ -189,7 +189,7 @@ impl State {
             src_qk_slot: if start == 0 { 0 } else { s.backup_qk_slot },
         }).collect();
         let gqa_jobs: Vec<_> = layers.iter().filter(|s| s.shape.conv == 0).map(|s| GqaCompactItem {
-            shape: Shape { pos: start as u32, ..s.shape },
+            shape: Shape { pos: start as u32, offset, ..s.shape },
             qsa: s.qsa,
             memory: s.memory,
             qsa_raw_k: s.qsa_raw_k,

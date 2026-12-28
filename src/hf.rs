@@ -671,7 +671,7 @@ fn select_repo_files(
         }
     }
 
-    // Common metadata, tokenizer, vision preprocessor, Prism Hadamard, and companion draft/MTP files.
+    // Common metadata, tokenizer, vision preprocessor, Prism Hadamard, JANG, and companion draft/MTP/Engram files.
     for f in siblings {
         let is_meta = matches!(
             f.as_str(),
@@ -683,11 +683,14 @@ fn select_repo_files(
                 | "chat_template.jinja"
                 | "tokenizer-compat/tokenizer.json"
                 | "hadamard.json"
+                | "jang_config.json"
                 | "mtp.safetensors"
         );
-        let is_companion_draft = f.starts_with("draft/")
+        let is_companion_sidecar = (f.starts_with("draft/")
+            || f.starts_with("engram/")
+            || f.starts_with("dspark/"))
             && (f.ends_with(".json") || f.ends_with(".safetensors") || f.ends_with(".rax"));
-        if is_meta || is_companion_draft {
+        if is_meta || is_companion_sidecar {
             selected.insert(f.clone());
         }
     }
@@ -3058,5 +3061,45 @@ mod tests {
                 ("cdn.other".into(), None),
             ]
         );
+    }
+
+    #[test]
+    fn plan_download_includes_jang_engram_and_dspark_sidecars() {
+        let siblings: Vec<String> = [
+            "model.rax",
+            "manifest.rax.json",
+            "config.json",
+            "tokenizer.json",
+            "jang_config.json",
+            "engram/config.json",
+            "engram/engram_00001.safetensors",
+            "dspark/config.json",
+            "dspark/mtp.safetensors",
+            "draft/model.rax",
+            "README.md",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let plan = select_repo_files(&siblings, None, None).unwrap();
+        for want in [
+            "model.rax",
+            "manifest.rax.json",
+            "config.json",
+            "tokenizer.json",
+            "jang_config.json",
+            "engram/config.json",
+            "engram/engram_00001.safetensors",
+            "dspark/config.json",
+            "dspark/mtp.safetensors",
+            "draft/model.rax",
+        ] {
+            assert!(
+                plan.files.iter().any(|f| f == want),
+                "missing expected file {want:?} in plan: {:?}",
+                plan.files
+            );
+        }
+        assert!(!plan.files.iter().any(|f| f == "README.md"));
     }
 }
