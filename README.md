@@ -40,9 +40,13 @@ cargo build --release --locked
 ./target/release/inferrax serve --model /path/to/Mistral-Large-5-95B-A7B \
   --quant mxfp4 --expert-cap 19g --max-model-len 131k --cc 4 --port 8085
 
-# Serve Qwen4-35B-A3B or Muse Glimmer 1.5 30B with DFlash2 speculative decoding
+# Serve Qwen4-35B-A3B with DFlash2 speculative decoding
 ./target/release/inferrax serve --model /path/to/Qwen4-35B-A3B \
   --draft /path/to/Qwen4-35B-A3B-Dflash2 --draft-format mxfp4 --kv-cache int8 --cc 4 --port 8080
+
+# Serve Muse Glimmer 1.5 30B with DFlash2 (17.3 GiB @ 131K with --kv-cache int8)
+./target/release/inferrax serve --model /path/to/Muse-Glimmer-1.5-30B \
+  --draft /path/to/Muse-Glimmer-1.5-30B-assistant --kv-cache int8 --max-model-len 131k --port 8080
 
 # Serve Inkling-2-Mini with DFlash2 tree speculation or native DSpark/MTP
 ./target/release/inferrax serve --model /path/to/Inkling-2-Mini \
@@ -114,10 +118,15 @@ Measured on **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB unified memory, m
   </picture>
 </p>
 
-Runs all 384 routed experts on a 64 GiB Mac with `0 B` swap using SSD-streamed Engram tables, bounded SLRU slabs, single-pass NAX prefill, and adaptive DSpark MTP (`64/64` bit-exact parity across Metal 4.1 and Metal 3.2):
+Runs all 384 routed experts on a 64 GiB Mac with `0 B` swap using SSD-streamed Engram tables, bounded SLRU slabs, single-pass NAX prefill, and adaptive DSpark MTP (`64/64` bit-exact parity across Metal 4.1 and Metal 3.2; `256/256` identical FP16 vs INT8 KV):
 
-- **1.4-bit JANGHT** (`94.6 GiB` backbone + `189.1 GiB` SSD FP8 Engram): **`36.7 tok/s`** INT8 KV / **`35.4 tok/s`** FP16 KV (`bench-decode`), **`24.9` cold / `29.8 tok/s` warm** live `serve`, **`352` / `362` / `460 tok/s`** 4K/16K/32K Needle prefill.
-- **3-bit affine** (`355 GiB` total): **`230` / `448` / `503 tok/s`** single-pass NAX 4K/16K/32K Needle prefill (`5.1×–6.4×` faster than multi-pass, `18.5 GiB` peak at 32K), **`8.2` cold / `10.6 tok/s` warm** decode (`144 tok/s` PP in `16.7 GiB` under `--expert-cap 12g`).
+| Checkpoint & Workload | Prefill (`pp`) | Decode (`tg`) | Peak RAM / Cap | Swap Δ |
+| --- | ---: | ---: | ---: | ---: |
+| 1.4-bit JANGHT `bench-decode` (256 tok, INT8 / FP16 KV) | — | **36.7 / 35.4 tok/s** | 28.8 GiB dyn cap | 0 B |
+| 1.4-bit JANGHT live `serve` (warm / cold, FP16 KV) | — | **29.8 / 24.9 tok/s** | 28.8 GiB cap | 0 B |
+| 1.4-bit JANGHT 4K / 16K / 32K Needle (`100%` recall) | **352 / 362 / 460 tok/s** | **14.0 / — / 12.4 tok/s** | ~33 GiB | 0 B |
+| 3-bit affine single-pass NAX 4K / 16K / 32K Needle | **230 / 448 / 503 tok/s** | **6.0 tok/s** *(4K)* | **18.5 GiB** *(32K)* | 0 B |
+| 3-bit affine adaptive DSpark (cold / warm) & `12g` cap | **144 tok/s** *(2.3K, 12g)* | **8.2 / 10.6 tok/s** | 16.7 / ~38–39 GiB | 0 B |
 
 ### Muse Glimmer 1.5 30B (30 tokens to 131K)
 
@@ -128,8 +137,18 @@ Runs all 384 routed experts on a 64 GiB Mac with `0 B` swap using SSD-streamed E
   </picture>
 </p>
 
-- **Prefill (30 tok → 131K)**: **`371` / `1,188` / `1,109` / `1,018` / `898` / `770 tok/s`** plain FP16; **`324` / `1,149` / `1,106` / `973` / `875` / `745 tok/s`** with DFlash2 (`+19%` to `+53%` faster than Apple MLX 0.32.5 NAX + DFlash2).
-- **Decode (30 tok → 131K)**: **`85.9` / `87.5` / `87.2` / `79.2` / `78.0` / `68.7 tok/s`** with DFlash2 (`+18%` to `+73%` faster, `0.00001` FP16 / `0.00016` INT8 decode KLD, 100% bit-exact Plain == DFlash2 parity, `0 B` swap; `17.3 GiB` at 131K with INT8 KV).
+4-bit dense MLX checkpoint + DFlash2 (`block_size=16`, `0 B` swap, `100%` needle recall and `100%` bit-exact Plain == DFlash2 parity across all 6 lengths; `0.00001` FP16 / `0.00016` INT8 decode KLD vs MLX):
+
+| Context | MLX 0.32.5 NAX + DF2 (`pp` / `tg`) | Inferrax Plain FP16 (`pp` / `tg`) | **Inferrax DF2 FP16 (`pp` / `tg`)** | DF2 Gain (`pp` / `tg`) | Peak RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 30 tok | 300 / 65.0 | **371 / 32.1** | **324 / 85.9** | **+8% / +32%** | 14.5 / 22.6 GiB |
+| 4K | 782 / 74.4 | **1,188 / 30.8** | **1,149 / 87.5** | **+47% / +18%** | 15.1 / 23.9 GiB |
+| 16K | 724 / 58.3 | **1,109 / 30.3** | **1,106 / 87.2** | **+53% / +49%** | 15.5 / 24.4 GiB |
+| 32K | 647 / 49.6 | **1,018 / 29.7** | **973 / 79.2** | **+50% / +60%** | 16.3 / 24.4 GiB |
+| 65K | 692 / 50.6 | **898 / 28.3** | **875 / 78.0** | **+27% / +54%** | 17.7 / 24.4 GiB |
+| 131K | 628 / 39.6 | **770 / 26.7** | **745 / 68.7** | **+19% / +73%** | 17.5–20.0 / 24.4 GiB |
+
+With `--kv-cache int8`, Plain peaks at **`17.3 GiB`** at 131K (`-2.9 GiB`) and DF2 reaches **`95.3 tok/s`** at 4K (`1.68 s` plain cold boot).
 
 ### Qwen4-35B-A3B, Inkling-2-Mini & Mistral 5 95B-A7B
 
@@ -137,6 +156,13 @@ Runs all 384 routed experts on a 64 GiB Mac with `0 B` swap using SSD-streamed E
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/bench-qwen4-dark.png">
     <img src="docs/bench-qwen4-light.png" alt="Qwen4-35B-A3B short decode and 4K to 113K prefill and decode scaling." width="900">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/bench-qwen4-caps-dark.png">
+    <img src="docs/bench-qwen4-caps-light.png" alt="Qwen4-35B-A3B bounded 4 GB and 8 GB caps and 4x16K concurrent shared-prefix burst." width="900">
   </picture>
 </p>
 
@@ -154,9 +180,12 @@ Runs all 384 routed experts on a 64 GiB Mac with `0 B` swap using SSD-streamed E
   </picture>
 </p>
 
-- **Qwen4-35B-A3B**: **`320.6 tok/s`** INT8 KV + DFlash2 (`288.0 tok/s` FP16, `0.22 s` boot vs `16.7–24.6 s` LM Studio), **`5,771 pp`** at 61K (`10.6 s` TTFT), **`5,014 pp`** at 113K (`22.6 s` TTFT); **`0.31 s`** warm mean TTFT on 4×16K simultaneous bursts (`110.6 tok/s` agg); tight `4 GB` / `8 GB` expert caps hold `31–32` / `47–49 tok/s` in `8.0–13.0 GiB` with `0 B` swap.
-- **Inkling-2-Mini**: **`207.0 tok/s`** short / **`168.4 tok/s`** @ 4K (`1.26 s` TTFT) / **`150.0 tok/s`** @ 16K (`5.27 s` TTFT) with branching-tree DFlash2 (`4.76×` Apple MLX, `3.58×` LM Studio); **`148.1 tok/s`** with `0.43 s` boot via native DSpark; `0.00235` KLD (`100.0%` Top-1).
-- **Mistral 5 95B-A7B**: **`91.1 tok/s`** in **`23.19 GiB`** (`19 GiB` cap, fits 32–36 GiB Macs) and **`160.1 tok/s`** in **`24.95 GiB`** (`28 GiB` cap, `2.72×` Apple MLX at `42.6 GiB` + `5.2 GiB` swap), flat **`1,437–1,585 tok/s`** prefill to `104K`.
+| Model & Mode | Decode (`tg`) | Prefill / TTFT | Peak RAM | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **Qwen4-35B-A3B** (INT8 / FP16 + DF2) | **320.6 / 288.0 tok/s** | **5,771 pp** @ 61K (`10.6 s`) · **5,014 pp** @ 113K (`22.6 s`) | **12.5–25.7 GiB** | `0.22 s` boot (vs `16.7–24.6 s` LM Studio); `0 B` swap |
+| **Qwen4-35B-A3B** (4G / 8G cap & 4×16K) | **31–32 / 47–49 tok/s** · **110.6 agg** | **2.5 s** (9.8K) · **0.31 s** warm 4×16K mean TTFT | **8.0–13.0 / 25.4 GiB** | Ordinary greedy (no draft) on caps; 4/4 warm blit hits |
+| **Inkling-2-Mini** (DFlash2 / DSpark) | **207.0 / 148.1 tok/s** *(150.0 @ 16K)* | **1.26 s** @ 4K · **5.27 s** @ 16K | **16.0–19.0 GiB** | `4.76×` Apple MLX (`46 GiB` @ 16K), `3.58×` LM Studio; `0.00235` KLD |
+| **Mistral 5 95B-A7B** (`19G` / `28G` cap) | **91.1 / 160.1 tok/s** | **1,437–1,585 pp** flat to `104K` | **23.2 / 25.0 GiB** | Fits 32–36 GiB Macs; `2.72×` MLX (`42.6 GiB` + `5.2 GiB` swap) |
 
 ### On-load quantization fidelity (`Qwen3.5-9B-BF16` vs Apple MLX BF16)
 
@@ -166,6 +195,8 @@ Runs all 384 routed experts on a 64 GiB Mac with `0 B` swap using SSD-streamed E
     <img src="docs/kld-summary-light.png" alt="Full-vocabulary KL divergence Pareto curve and exact metrics on Qwen3.5-9B-BF16 plus cross-engine 4-bit fidelity." width="900">
   </picture>
 </p>
+
+On `Qwen3.5-9B-BF16`, on-load `--quant nvfp4` reaches **`71.1 tok/s`** in **`5.9 GiB`** (`0.04895` KLD vs Apple MLX BF16 at `26.2 tok/s` / `15.2 GiB`), and `--quant int8-row` hits **`54.3 tok/s`** in **`8.8 GiB`** (`0.00138` KLD, `98.5%` Top-1). Cross-engine 4-bit KLD vs Apple MLX: **`0.00001`** Muse Glimmer 1.5, **`0.00235`** Inkling-2-Mini, **`0.01862`** Qwen4.
 
 ## Telemetry HUD
 
