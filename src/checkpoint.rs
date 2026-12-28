@@ -2387,7 +2387,11 @@ impl Checkpoint {
         hot_ids: &[u32],
         expected_bytes: [u32; 3],
     ) -> Result<(Vec<[u64; 3]>, Vec<*mut std::ffi::c_void>), String> {
-        self.ensure_experts_resident_vec_ex(
+        // A layer can fit the cache but exceed its probationary segment. Keep
+        // its earlier planes eligible for reuse while loading the remaining ones.
+        let prefix = switch_names[0].rfind('.').map(|i| &switch_names[0][..=i]);
+        self.set_expert_pin(prefix);
+        let result = self.ensure_experts_resident_vec_ex(
             switch_names,
             n_experts,
             unique_ids,
@@ -2395,7 +2399,9 @@ impl Checkpoint {
             expected_bytes,
             true,
             || {},
-        )
+        );
+        self.set_expert_pin(None);
+        result
     }
 
     pub(crate) fn ensure_experts_resident_vec_ex<F: FnMut()>(
@@ -4382,6 +4388,46 @@ mod tests {
         let mut ckpt = unsafe { Checkpoint::open(&dir) }.unwrap();
         ckpt.set_expert_cache_bytes(64 << 20).unwrap();
         (dir, ckpt)
+    }
+
+    #[test]
+    fn bulk_load_keeps_current_experts_when_probation_is_full() {
+        // Each of the nine planes has 2 MiB of weights and 256 KiB of scales
+        // and biases. All fit in 64 MiB, but not the 16 MiB probation segment.
+        let names = ["gate_proj", "up_proj", "down_proj"]
+            .map(|p| format!("layers.1.mlp.switch_mlp.{p}"));
+        let mut header = json!({});
+        let mut offset = 0usize;
+        for name in &names {
+            for (suffix, dtype, cols, width) in [
+                ("weight", "U32", 512, 4),
+                ("scales", "F16", 64, 2),
+                ("biases", "F16", 64, 2),
+            ] {
+                let end = offset + 3 * 1024 * cols * width;
+                header[format!("{name}.{suffix}")] = json!({
+                    "dtype": dtype, "shape": [3, 1024, cols], "data_offsets": [offset, end]
+                });
+                offset = end;
+            }
+        }
+        let config = json!({"quantization": {"bits": 4, "group_size": 64}});
+        let (dir, ckpt) = make_temp_ckpt(config, header, &vec![0; offset]);
+        {
+            let mut cache = ckpt.experts.as_ref().unwrap().borrow_mut();
+            for id in 0..3 {
+                cache.schedule("older", id, vec![(0, 0..16 << 20)], None).unwrap();
+                // A second use moves the plane to the protected segment.
+                cache.get("older", id).unwrap().unwrap();
+                cache.get("older", id).unwrap().unwrap();
+            }
+        }
+        let bytes = ckpt.expert_plane_bytes(&names[0]).unwrap();
+        let result = ckpt.ensure_experts_resident_vec(&names, 3, &[0, 1, 2], &[], [bytes; 3]);
+        std::fs::remove_dir_all(dir).unwrap();
+        let (addrs, _) = result.unwrap();
+        assert!(addrs.iter().flatten().all(|&addr| addr != 0));
+        assert!(ckpt.expert_stats().unwrap().resident_bytes <= 64 << 20);
     }
 
     #[test]
