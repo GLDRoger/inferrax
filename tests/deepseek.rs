@@ -729,15 +729,15 @@ fn engram_primes_and_numpy_pcg64_exact() {
         ]
     );
 
-    // 4. If real checkpoint tokenizer.json is present on disk, verify exact 99092 compressed vocab!
-    let real_tok = PathBuf::from(
-        "/Users/erfan/.cache/huggingface/hub/models--Xylolabs--DeepSeek-V4.1-Flash-1214-Uncensored-MLX-3bit/snapshots/caf5e23b97c2650b9d471321c9454cbbe4d2f3b3/tokenizer.json",
-    );
-    if real_tok.is_file() {
-        let tok = tokenizers::Tokenizer::from_file(&real_tok).expect("load real tokenizer");
-        let (map, vlen) = build_compressed_token_map(&tok).expect("build compressed map");
-        assert_eq!(vlen, 99_092, "Engram compressed vocab size must match config.json");
-        assert_eq!(map.len(), tok.get_vocab_size(true));
+    // 4. If a real checkpoint tokenizer.json is supplied via EMLX_DEEPSEEK_V41_DIR, verify exact 99092 compressed vocab.
+    if let Ok(dir) = std::env::var("EMLX_DEEPSEEK_V41_DIR") {
+        let real_tok = PathBuf::from(dir).join("tokenizer.json");
+        if real_tok.is_file() {
+            let tok = tokenizers::Tokenizer::from_file(&real_tok).expect("load real tokenizer");
+            let (map, vlen) = build_compressed_token_map(&tok).expect("build compressed map");
+            assert_eq!(vlen, 99_092, "Engram compressed vocab size must match config.json");
+            assert_eq!(map.len(), tok.get_vocab_size(true));
+        }
     }
 }
 
@@ -1018,9 +1018,10 @@ fn deepseek_v3_absorbed_mla_and_grouped_moe_oracle_parity() {
 
 #[test]
 fn deepseek_v41_chat_template_and_dsml_stream_parser() {
-    let real_dir = PathBuf::from(
-        "/Users/erfan/.cache/huggingface/hub/models--Xylolabs--DeepSeek-V4.1-Flash-1214-Uncensored-MLX-3bit/snapshots/caf5e23b97c2650b9d471321c9454cbbe4d2f3b3",
-    );
+    let Ok(dir) = std::env::var("EMLX_DEEPSEEK_V41_DIR") else {
+        return;
+    };
+    let real_dir = PathBuf::from(dir);
     if !real_dir.join("tokenizer.json").is_file() {
         return;
     }

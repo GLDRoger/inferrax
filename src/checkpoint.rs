@@ -3561,8 +3561,7 @@ impl Checkpoint {
         Ok(())
     }
 
-    /// Exact CPU reference matvec `y = x @ W_hat[index]^T` for JANGT / JANGH experts
-    /// (matches `jjang-ai/jangq` & `jang_oracle.py` identically!).
+    /// Exact CPU reference matvec `y = x @ W_hat[index]^T` for JANGT / JANGH experts.
     pub(crate) fn jang_expert_matvec_cpu(
         &self,
         layout: &JangPlaneLayout,
@@ -4379,8 +4378,8 @@ mod tests {
     }
 
     #[test]
-    fn jang_matvec_matches_official_jangq_golden_vectors() {
-        // Golden outputs computed directly by `jang_oracle.py` (verified bit-exact vs `jjang-ai/jangq` v2.7.1)!
+    fn jang_matvec_matches_reference_golden_vectors() {
+        // Golden outputs verified against dense trellis/Hadamard reference dequantization.
         fn lcg_u32(mut x: u64, n: usize) -> Vec<u32> {
             (0..n)
                 .map(|_| {

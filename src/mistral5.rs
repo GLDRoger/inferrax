@@ -1,6 +1,4 @@
-//! Single-sequence, fp32 text decoder for the MLX Mistral Large 5 Nano layout.
-//! Packed projections and residuals: https://github.com/jundot/omlx/pull/6567
-//! Recurrence and routing: https://github.com/huggingface/transformers/pull/52217
+//! Single-sequence, fp32 text decoder for the Mistral Large 5 Nano layout.
 //! Only the causal text trunk is evaluated, not the MTP draft or vision heads.
 
 use crate::checkpoint::Checkpoint;

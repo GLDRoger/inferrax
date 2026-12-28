@@ -4861,7 +4861,7 @@ kernel void ds_nax_swiglu_mxfp8_64x64_stop(device half *A [[buffer(0)]],
 // ===========================================================================
 // Native JANGT (v2_halfbits Viterbi Trellis L=12, V=2, H128) &
 // JANGH (jangtq2 2/3/4-bit Odd-Cubic Lloyd-Max + H32) Kernels
-// Zero intermediate materialization, 100% exact match to jjang-ai/jangq!
+// Zero intermediate materialization.
 // ===========================================================================
 
 struct DsJangProjParam {

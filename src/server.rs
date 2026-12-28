@@ -287,8 +287,8 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
         // Dynamically size the expert slab cache from both physical RAM and live Mach
         // `host_statistics64` reclaimable headroom so we maximize Zipf hit rate while
         // guaranteeing 0 B swap growth!
-        // - JANGHT1.4 (~7.8 GiB shared + 2.6 GiB resident DSpark MTP): ~32-36 GiB (~40-44% of all 384 experts!)
-        // - 3-bit Xylolabs (~10.7 GiB shared, or ~8.7 GiB under `--quant mxfp8`): ~28-31 GiB.
+        // - 1.4-bit JANGHT (~7.8 GiB shared + 2.6 GiB resident DSpark MTP): ~32-36 GiB (~40-44% of all 384 experts)
+        // - 3-bit affine (~10.7 GiB shared, or ~8.7 GiB under `--quant mxfp8`): ~28-31 GiB.
         if host_bytes >= (48 << 30) {
             let m3_mode = std::env::var("EMLX_METAL_VERSION").ok().as_deref() == Some("3");
             let avail = available_memory_bytes();

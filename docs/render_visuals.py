@@ -1,1305 +1,1334 @@
 #!/usr/bin/env python3
 """
-Generate 2x Retina light & dark PNG diagrams and zero-dither animated GIFs for Inferrax.
-Uses Apple SF Mono / SF Pro variable fonts, true 2x HiDPI output dimensions, and a single
-deterministic global 256-color palette (dither=NONE) so every glyph and bar renders with
-Retina screenshot crispness and zero GIF speckle on GitHub Web & Mobile.
+Generate publication-grade light & dark 2x Retina PNG charts for Inferrax.
+
+Design grammar:
+- Swiss / editorial grid: flat GitHub-native canvas (#FFFFFF / #0D1117), hairline rules,
+  generous whitespace, zero nested cards, zero pill badges, zero neon gradients.
+- Native Apple SF Pro variable typography (Bold / Semibold / Medium / Regular).
+- Brand-anchored palette matching docs/logo-{light,dark}.png:
+  Light: deep ink (#0F1419) + Inferrax cobalt (#1D5BFF) + neutral slates.
+  Dark:  crisp white (#F0F6FC) + Inferrax cyan (#1CCBFF) + neutral slates.
+- 2x internal supersampling downscaled via LANCZOS for vector-grade lines & markers.
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
+
 from PIL import Image, ImageDraw, ImageFont
 
 OUT = Path(__file__).resolve().parent
-
-SF_MONO = "/System/Library/Fonts/SFNSMono.ttf"
 SF_PRO = "/System/Library/Fonts/SFNS.ttf"
+SF_MONO = "/System/Library/Fonts/SFNSMono.ttf"
+
+# Internal supersampling factor (render at 2x of the already-2x target -> 4x pixel density, then LANCZOS)
+SS = 2
 
 
-def mono(size: int, weight: str = "Regular") -> ImageFont.FreeTypeFont:
-    f = ImageFont.truetype(SF_MONO, size)
-    try:
-        f.set_variation_by_name(weight)
-    except Exception:
-        pass
-    return f
+@dataclass(frozen=True)
+class Theme:
+    name: str
+    bg: tuple[int, int, int]
+    ink: tuple[int, int, int]
+    sub: tuple[int, int, int]
+    muted: tuple[int, int, int]
+    rule: tuple[int, int, int]
+    rule_strong: tuple[int, int, int]
+    track: tuple[int, int, int]
+    band: tuple[int, int, int]
+    accent: tuple[int, int, int]       # Inferrax primary (cobalt / cyan)
+    accent_2: tuple[int, int, int]     # Inferrax secondary (lighter cobalt / deep cyan)
+    accent_soft: tuple[int, int, int]  # Subtle tint for highlight row/fill
+    comp_1: tuple[int, int, int]       # Primary competitor (charcoal / silver)
+    comp_2: tuple[int, int, int]       # Secondary competitor (mid slate)
+    comp_3: tuple[int, int, int]       # Tertiary competitor (light slate)
+    alert: tuple[int, int, int]        # Sparse alert (refusal / swap callout only)
 
 
-def sans(size: int, weight: str = "Regular") -> ImageFont.FreeTypeFont:
-    f = ImageFont.truetype(SF_PRO, size)
-    try:
-        f.set_variation_by_name(weight)
-    except Exception:
-        pass
-    return f
-
-
-def ease_in_out(p: float) -> float:
-    p = max(0.0, min(1.0, p))
-    lo, hi = 0.0, 1.0
-    for _ in range(28):
-        u = (lo + hi) * 0.5
-        x = 3 * (1 - u) ** 2 * u * 0.42 + 3 * (1 - u) * u * u * 0.58 + u ** 3
-        if x < p:
-            lo = u
-        else:
-            hi = u
-    u = (lo + hi) * 0.5
-    return 3 * (1 - u) * u * u + u ** 3
-
-
-def lerp(a: float, b: float, t: float) -> float:
-    return a + (b - a) * t
-
-
-def hex_rgb(h: str) -> tuple[int, int, int]:
+def rgb(h: str) -> tuple[int, int, int]:
     h = h.lstrip("#")
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
-def blend_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], alpha: float) -> tuple[int, int, int]:
-    a = max(0.0, min(1.0, alpha))
-    return (
-        int(round(c1[0] * (1.0 - a) + c2[0] * a)),
-        int(round(c1[1] * (1.0 - a) + c2[1] * a)),
-        int(round(c1[2] * (1.0 - a) + c2[2] * a)),
+LIGHT = Theme(
+    name="light",
+    bg=rgb("#FFFFFF"),
+    ink=rgb("#0F1419"),
+    sub=rgb("#4B5563"),
+    muted=rgb("#7C8696"),
+    rule=rgb("#E5E9F0"),
+    rule_strong=rgb("#0F1419"),
+    track=rgb("#F1F4F8"),
+    band=rgb("#F8FAFC"),
+    accent=rgb("#1D5BFF"),
+    accent_2=rgb("#6B9AFF"),
+    accent_soft=rgb("#EEF3FF"),
+    comp_1=rgb("#1F2937"),
+    comp_2=rgb("#738092"),
+    comp_3=rgb("#AAB4C2"),
+    alert=rgb("#C0392B"),
+)
+
+DARK = Theme(
+    name="dark",
+    bg=rgb("#0D1117"),
+    ink=rgb("#F0F6FC"),
+    sub=rgb("#9AA4B2"),
+    muted=rgb("#6E7887"),
+    rule=rgb("#21262D"),
+    rule_strong=rgb("#E6EDF3"),
+    track=rgb("#161B22"),
+    band=rgb("#131820"),
+    accent=rgb("#1CCBFF"),
+    accent_2=rgb("#0E88B8"),
+    accent_soft=rgb("#0E2230"),
+    comp_1=rgb("#C9D1D9"),
+    comp_2=rgb("#768390"),
+    comp_3=rgb("#484F58"),
+    alert=rgb("#F05E54"),
+)
+
+_FONT_CACHE: dict[tuple[str, int, str], ImageFont.FreeTypeFont] = {}
+
+
+def font(size: float, weight: str = "Regular", mono: bool = False) -> ImageFont.FreeTypeFont:
+    px = max(8, int(round(size * SS)))
+    path = SF_MONO if mono else SF_PRO
+    key = (path, px, weight)
+    f = _FONT_CACHE.get(key)
+    if f is None:
+        f = ImageFont.truetype(path, px)
+        try:
+            f.set_variation_by_name(weight)
+        except Exception:
+            pass
+        _FONT_CACHE[key] = f
+    return f
+
+
+class Canvas:
+    """High-DPI supersampled drawing surface with crisp layout helpers."""
+
+    def __init__(self, width: int, height: int, theme: Theme):
+        self.w = width
+        self.h = height
+        self.t = theme
+        self.img = Image.new("RGB", (width * SS, height * SS), theme.bg)
+        self.d = ImageDraw.Draw(self.img)
+
+    def s(self, v: float) -> float:
+        return v * SS
+
+    def tw(self, text: str, f: ImageFont.FreeTypeFont) -> float:
+        bb = self.d.textbbox((0, 0), text, font=f)
+        return (bb[2] - bb[0]) / SS
+
+    def th(self, text: str, f: ImageFont.FreeTypeFont) -> float:
+        bb = self.d.textbbox((0, 0), text, font=f)
+        return (bb[3] - bb[1]) / SS
+
+    def text(
+        self,
+        x: float,
+        y: float,
+        s: str,
+        size: float,
+        weight: str = "Regular",
+        color: tuple[int, int, int] | None = None,
+        align: str = "left",
+        valign: str = "top",
+        mono: bool = False,
+    ) -> float:
+        f = font(size, weight, mono=mono)
+        c = color if color is not None else self.t.ink
+        anchor_h = {"left": "l", "center": "m", "right": "r"}[align]
+        anchor_v = {"top": "a", "middle": "m", "bottom": "d", "baseline": "s"}[valign]
+        self.d.text((self.s(x), self.s(y)), s, font=f, fill=c, anchor=anchor_h + anchor_v)
+        return self.tw(s, f)
+
+    def hline(
+        self,
+        x0: float,
+        x1: float,
+        y: float,
+        color: tuple[int, int, int] | None = None,
+        width: float = 1.0,
+        dashed: bool = False,
+    ) -> None:
+        c = color if color is not None else self.t.rule
+        pw = max(1, int(round(width * SS)))
+        if not dashed:
+            self.d.line([(self.s(x0), self.s(y)), (self.s(x1), self.s(y))], fill=c, width=pw)
+        else:
+            step = 10.0
+            dash = 5.0
+            x = x0
+            while x < x1:
+                xe = min(x + dash, x1)
+                self.d.line([(self.s(x), self.s(y)), (self.s(xe), self.s(y))], fill=c, width=pw)
+                x += step
+
+    def vline(
+        self,
+        x: float,
+        y0: float,
+        y1: float,
+        color: tuple[int, int, int] | None = None,
+        width: float = 1.0,
+        dashed: bool = False,
+    ) -> None:
+        c = color if color is not None else self.t.rule
+        pw = max(1, int(round(width * SS)))
+        if not dashed:
+            self.d.line([(self.s(x), self.s(y0)), (self.s(x), self.s(y1))], fill=c, width=pw)
+        else:
+            step = 10.0
+            dash = 5.0
+            y = y0
+            while y < y1:
+                ye = min(y + dash, y1)
+                self.d.line([(self.s(x), self.s(y)), (self.s(x), self.s(ye))], fill=c, width=pw)
+                y += step
+
+    def rect(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        fill: tuple[int, int, int] | None = None,
+        outline: tuple[int, int, int] | None = None,
+        width: float = 1.0,
+        radius: float = 0.0,
+    ) -> None:
+        if x1 <= x0 or y1 <= y0:
+            return
+        box = [self.s(x0), self.s(y0), self.s(x1), self.s(y1)]
+        pw = max(1, int(round(width * SS)))
+        if radius > 0:
+            self.d.rounded_rectangle(box, radius=self.s(radius), fill=fill, outline=outline, width=pw if outline else 0)
+        else:
+            self.d.rectangle(box, fill=fill, outline=outline, width=pw if outline else 0)
+
+    def line(
+        self,
+        pts: Sequence[tuple[float, float]],
+        color: tuple[int, int, int],
+        width: float = 2.5,
+        dashed: bool = False,
+    ) -> None:
+        if len(pts) < 2:
+            return
+        pw = max(1, int(round(width * SS)))
+        if not dashed:
+            spts = [(self.s(x), self.s(y)) for x, y in pts]
+            self.d.line(spts, fill=color, width=pw, joint="curve")
+        else:
+            for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
+                dist = math.hypot(x1 - x0, y1 - y0)
+                if dist < 1e-3:
+                    continue
+                ux, uy = (x1 - x0) / dist, (y1 - y0) / dist
+                pos = 0.0
+                while pos < dist:
+                    e = min(pos + 7.0, dist)
+                    self.d.line(
+                        [(self.s(x0 + ux * pos), self.s(y0 + uy * pos)),
+                         (self.s(x0 + ux * e), self.s(y0 + uy * e))],
+                        fill=color,
+                        width=pw,
+                    )
+                    pos += 13.0
+
+    def dot(
+        self,
+        x: float,
+        y: float,
+        r: float,
+        fill: tuple[int, int, int],
+        ring: tuple[int, int, int] | None = None,
+        ring_w: float = 2.0,
+    ) -> None:
+        if ring is not None:
+            rr = r + ring_w
+            self.d.ellipse(
+                [self.s(x - rr), self.s(y - rr), self.s(x + rr), self.s(y + rr)],
+                fill=ring,
+            )
+        self.d.ellipse(
+            [self.s(x - r), self.s(y - r), self.s(x + r), self.s(y + r)],
+            fill=fill,
+        )
+
+    def header(self, title: str, subtitle: str, right_meta: str = "Apple M5 Max · 64 GB · Metal 4.1") -> float:
+        pad = 56
+        # Small crisp brand mark bar on left of title
+        self.rect(pad, 44, pad + 6, 76, fill=self.t.accent)
+        self.text(pad + 18, 42, title, 30, weight="Bold", color=self.t.ink)
+        self.text(self.w - pad, 52, right_meta, 16, weight="Medium", color=self.t.sub, align="right")
+        self.text(pad + 18, 80, subtitle, 15.5, weight="Regular", color=self.t.sub)
+        self.hline(pad, self.w - pad, 114, color=self.t.rule_strong, width=2.0)
+        return 134.0
+
+    def footer(self, lines: Sequence[str]) -> None:
+        pad = 56
+        y = self.h - 24 - len(lines) * 20
+        self.hline(pad, self.w - pad, y - 14, color=self.t.rule, width=1.0)
+        for i, ln in enumerate(lines):
+            self.text(pad, y + i * 20, ln, 13, weight="Regular", color=self.t.muted)
+
+    def legend(self, x: float, y: float, items: Sequence[tuple[str, tuple[int, int, int], bool]]) -> None:
+        """Horizontal minimalist legend: (label, color, is_dashed)."""
+        cx = x
+        for label, col, dashed in items:
+            if dashed:
+                self.hline(cx, cx + 22, y + 9, color=col, width=2.5, dashed=True)
+            else:
+                self.rect(cx, y + 4, cx + 18, y + 14, fill=col, radius=1.5)
+            cx += 26
+            w = self.text(cx, y, label, 14.5, weight="Medium", color=self.t.sub)
+            cx += w + 26
+
+    def save(self, filename: str) -> None:
+        out = self.img.resize((self.w, self.h), Image.Resampling.LANCZOS)
+        path = OUT / filename
+        out.save(path, format="PNG", optimize=True)
+
+
+# ---------------------------------------------------------------------------
+# 1. Overview Scorecard (Hero chart for README)
+# ---------------------------------------------------------------------------
+def render_overview(t: Theme) -> None:
+    w, h = 1520, 870
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Inferrax — Apple Silicon Inference Overview",
+        "Native Rust + Metal 4.1 NAX · greedy decoding · 0 B macOS swap across every Inferrax run",
     )
 
+    # Column anchors
+    col_model = pad
+    col_bar0 = 370
+    col_bar1 = 860
+    col_val = 1090
+    col_sec = 1290
+    col_mem = w - pad
 
-def build_global_palette(key_rgb_frames: list[Image.Image], forced_colors: list[tuple[int, int, int]]) -> Image.Image:
-    """
-    Build a crisp 256-color global palette with ZERO dithering.
-    Starts with exact solid/ramp colors, then fills remaining slots from key frames
-    via FASTOCTREE so anti-aliased SF Mono edges stay smooth with zero speckle.
-    """
-    # Stack sampled key frames into a palette sheet
-    w = key_rgb_frames[0].width
-    h = sum(f.height for f in key_rgb_frames)
-    sheet = Image.new("RGB", (w, h))
-    y = 0
-    for f in key_rgb_frames:
-        sheet.paste(f, (0, y))
-        y += f.height
+    # Column headers
+    c.text(col_model, y, "MODEL & WORKLOAD", 12.5, weight="Semibold", color=t.muted)
+    c.text(col_bar0, y, "THROUGHPUT COMPARISON", 12.5, weight="Semibold", color=t.muted)
+    c.text(col_val, y, "DECODE", 12.5, weight="Semibold", color=t.muted, align="right")
+    c.text(col_sec, y, "PREFILL / TTFT", 12.5, weight="Semibold", color=t.muted, align="right")
+    c.text(col_mem, y, "PEAK RAM", 12.5, weight="Semibold", color=t.muted, align="right")
+    y += 28
+    c.hline(pad, w - pad, y, color=t.rule, width=1.2)
+    y += 16
 
-    # Reserve exact forced colors + smooth 6-step ramps
-    unique: list[tuple[int, int, int]] = []
-    seen = set()
-    for c in forced_colors:
-        if c not in seen:
-            seen.add(c)
-            unique.append(c)
-
-    rem = max(32, 256 - len(unique))
-    q = sheet.quantize(colors=rem, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-    raw = q.getpalette() or []
-    for i in range(0, min(len(raw), rem * 3), 3):
-        c = (raw[i], raw[i + 1], raw[i + 2])
-        if c not in seen and len(unique) < 256:
-            seen.add(c)
-            unique.append(c)
-    while len(unique) < 256:
-        unique.append((0, 0, 0))
-
-    pal_img = Image.new("P", (1, 1))
-    flat = []
-    for r, g, b in unique[:256]:
-        flat.extend([r, g, b])
-    pal_img.putpalette(flat)
-    return pal_img
-
-
-def quantize_crisp(im: Image.Image, palette_img: Image.Image) -> Image.Image:
-    """Map RGB frame onto global palette with ZERO dithering (no speckle, no crawl)."""
-    return im.quantize(palette=palette_img, dither=Image.Dither.NONE)
-
-
-# =============================================================================
-# 1. 2x Retina Zero-Dither Animated Benchmark GIF (`docs/speedup-{dark,light}.gif`)
-# =============================================================================
-SPEEDUP_SLIDES = [
-    (
-        "Qwen4-35B-A3B · coding decode (128 tok, M5 Max)",
-        "tok/s",
-        [
-            ("inferrax + DFlash2", 274.9, "primary", "3.4× faster · 12.5 GiB"),
-            ("inferrax greedy", 182.8, "secondary", "2.2× faster · 12.5 GiB"),
-            ("Apple MLX 0.32.5", 81.5, "baseline", "baseline    · 19.7 GiB"),
-            ("LM Studio Splash", 258.4, "muted", "3.2× faster · DFlash2 ref"),
-        ],
-    ),
-    (
-        "Qwen4-35B-A3B · chat decode (128 tok, M5 Max)",
-        "tok/s",
-        [
-            ("inferrax + DFlash2", 227.5, "primary", "2.7× faster · 12.5 GiB"),
-            ("inferrax greedy", 181.1, "secondary", "2.1× faster · 11.0 GiB"),
-            ("Apple MLX 0.32.5", 84.9, "baseline", "baseline    · 19.7 GiB"),
-            ("LM Studio Splash", None, "muted", "n/a on chat prompt"),
-        ],
-    ),
-    (
-        "Mistral 5 95B-A7B · decode speed (46.5 GiB on disk)",
-        "tok/s",
-        [
-            ("inferrax 28G warm", 160.1, "primary", "2.7× faster · 25.0 GiB"),
-            ("inferrax 19G M5 Pro", 91.1, "secondary", "1.6× faster · 23.2 GiB"),
-            ("Apple MLX (omlx)", 58.8, "baseline", "baseline    · 42.6 GiB"),
-            ("inferrax 16G tight", 52.8, "muted", "0.9× speed  · 20.3 GiB"),
-        ],
-    ),
-    (
-        "Mistral 5 95B-A7B · peak physical RAM (lower is better)",
-        "GiB",
-        [
-            ("inferrax 19G M5 Pro", 23.2, "primary", "46% less RAM · 0 swap"),
-            ("inferrax 28G warm", 25.0, "secondary", "41% less RAM · 0 swap"),
-            ("Apple MLX full load", 42.6, "warn", "1.8× more    · +5.2G swap"),
-            ("Checkpoint on disk", 46.6, "muted", "512 experts/layer"),
-        ],
-    ),
-    (
-        "Mistral 5 95B-A7B · on-load quantization (--quant + MTP)",
-        "tok/s",
-        [
-            ("Int4-Row + MTP", 175.0, "primary", "1.7× vs BF16 · 2.3G shr"),
-            ("NVFP4 + MTP", 171.1, "secondary", "1.6× vs BF16 · 2.4G shr"),
-            ("MXFP4 + MTP", 160.1, "secondary", "1.5× vs BF16 · 2.3G shr"),
-            ("BF16 + MTP", 103.7, "baseline", "baseline     · 9.0G shr"),
-        ],
-    ),
-]
-
-SPEEDUP_THEMES = {
-    "dark": dict(
-        canvas="#0d1117",
-        bg="#151b23",
-        border="#30363d",
-        ink="#f0f6fc",
-        dim="#8b949e",
-        track="#21262d",
-        primary="#00e5ff",
-        secondary="#3fb950",
-        baseline="#6e7681",
-        muted="#484f58",
-        warn="#f85149",
-    ),
-    "light": dict(
-        canvas="#ffffff",
-        bg="#f6f8fa",
-        border="#d0d7de",
-        ink="#1f2328",
-        dim="#59636e",
-        track="#eaeef2",
-        primary="#0969da",
-        secondary="#1a7f37",
-        baseline="#8c959f",
-        muted="#afb8c1",
-        warn="#cf222e",
-    ),
-}
-
-
-def build_speedup_gifs() -> None:
-    # True 2x Retina output! Displayed at width="760" -> 2.0x native sharpness on Retina screens.
-    S = 2
-    W, H = 780, 224
-    PAD = 26
-    X0 = 208
-    BAR_W = 240
-    BAR_H = 18
-    TITLE_Y = 26
-    ROW_Y = 76
-    LINE = 32
-
-    f_title = mono(14 * S, "Semibold")
-    f_lbl = mono(13 * S, "Regular")
-    f_lbl_b = mono(13 * S, "Semibold")
-    f_val = mono(13 * S, "Bold")
-    f_note = mono(11.5 * S, "Regular")
-
-    TRANS_FRAMES = 14
-    TRANS_MS = 32
-    HOLD_MS = 2700
-
-    for mode, th in SPEEDUP_THEMES.items():
-        canvas = hex_rgb(th["canvas"])
-        bg = hex_rgb(th["bg"])
-        border = hex_rgb(th["border"])
-        ink = hex_rgb(th["ink"])
-        dim = hex_rgb(th["dim"])
-        track = hex_rgb(th["track"])
-
-        def kind_col(k: str) -> tuple[int, int, int]:
-            return hex_rgb(th[k])
-
-        def slide_ratios(idx: int) -> list[float]:
-            rows = SPEEDUP_SLIDES[idx][2]
-            mx = max(r[1] for r in rows if r[1] is not None)
-            return [0.0 if r[1] is None else (r[1] / mx) for r in rows]
-
-        rgb_frames: list[Image.Image] = []
-        hold_frames: list[Image.Image] = []
-        durations: list[int] = []
-        n_slides = len(SPEEDUP_SLIDES)
-
-        for s_idx in range(n_slides):
-            prev_idx = (s_idx - 1) % n_slides
-            r_prev = slide_ratios(prev_idx)
-            r_cur = slide_ratios(s_idx)
-            title, unit, rows = SPEEDUP_SLIDES[s_idx]
-
-            steps = [(k / TRANS_FRAMES, TRANS_MS) for k in range(1, TRANS_FRAMES)] + [(1.0, HOLD_MS)]
-            for raw_p, dur in steps:
-                ep = ease_in_out(raw_p)
-                text_alpha = ease_in_out(max(0.0, (raw_p - 0.25) / 0.75)) if raw_p < 1.0 else 1.0
-
-                im = Image.new("RGB", (W * S, H * S), canvas)
-                d = ImageDraw.Draw(im)
-                d.rounded_rectangle(
-                    (1 * S, 1 * S, (W - 2) * S, (H - 2) * S),
-                    radius=11 * S,
-                    fill=bg,
-                    outline=border,
-                    width=1 * S,
-                )
-
-                # Slide dots top-right
-                for di in range(n_slides):
-                    dx = (W - PAD - (n_slides - 1 - di) * 14) * S
-                    dy = (TITLE_Y + 8) * S
-                    dc = kind_col("primary") if di == s_idx else border
-                    rr = 3.5 * S if di == s_idx else 2.5 * S
-                    d.ellipse((dx - rr, dy - rr, dx + rr, dy + rr), fill=dc)
-
-                d.text((PAD * S, TITLE_Y * S), title, font=f_title, fill=blend_rgb(bg, ink, text_alpha))
-                d.line(
-                    (PAD * S, (TITLE_Y + 28) * S, (W - PAD) * S, (TITLE_Y + 28) * S),
-                    fill=border,
-                    width=1 * S,
-                )
-
-                for r_i, (label, val, kind, note) in enumerate(rows):
-                    y = (ROW_Y + r_i * LINE) * S
-                    is_hi = kind in ("primary", "secondary")
-                    lbl_col = blend_rgb(bg, ink if is_hi else dim, text_alpha)
-                    d.text(
-                        (PAD * S, y),
-                        label,
-                        font=f_lbl_b if kind == "primary" else f_lbl,
-                        fill=lbl_col,
-                    )
-
-                    d.rounded_rectangle(
-                        (X0 * S, y + 1 * S, (X0 + BAR_W) * S, y + (BAR_H + 1) * S),
-                        radius=4 * S,
-                        fill=track,
-                    )
-                    frac = lerp(r_prev[r_i], r_cur[r_i], ep)
-                    if frac > 0.005:
-                        bw = max(5 * S, int(round(frac * BAR_W * S)))
-                        d.rounded_rectangle(
-                            (X0 * S, y + 1 * S, X0 * S + bw, y + (BAR_H + 1) * S),
-                            radius=4 * S,
-                            fill=kind_col(kind),
-                        )
-
-                    vx = (X0 + BAR_W + 14) * S
-                    if val is not None:
-                        val_s = f"{val:5.1f} {unit}"
-                        vc = blend_rgb(bg, kind_col(kind) if kind in ("primary", "warn") else ink, text_alpha)
-                        d.text((vx, y), val_s, font=f_val, fill=vc)
-                        d.text(
-                            (vx + 100 * S, y + 2 * S),
-                            note,
-                            font=f_note,
-                            fill=blend_rgb(bg, dim, text_alpha),
-                        )
-                    else:
-                        d.text((vx, y + 2 * S), note, font=f_note, fill=blend_rgb(bg, dim, text_alpha))
-
-                rgb_frames.append(im)
-                if raw_p == 1.0:
-                    hold_frames.append(im)
-                durations.append(dur)
-
-        # Build ONE exact global 256-color palette (exact solid colors + smooth AA ramps)
-        forced = [canvas, bg, border, ink, dim, track]
-        for k in ("primary", "secondary", "baseline", "muted", "warn"):
-            c = kind_col(k)
-            forced.append(c)
-            for step in range(1, 7):
-                forced.append(blend_rgb(bg, c, step / 7.0))
-        for step in range(1, 10):
-            forced.append(blend_rgb(bg, ink, step / 10.0))
-            forced.append(blend_rgb(bg, dim, step / 10.0))
-
-        pal = build_global_palette(hold_frames, forced)
-        q_frames = [quantize_crisp(f, pal) for f in rgb_frames]
-        q_frames[0].save(
-            OUT / f"speedup-{mode}.gif",
-            save_all=True,
-            append_images=q_frames[1:],
-            duration=durations,
-            loop=0,
-            optimize=True,
-        )
-
-
-# =============================================================================
-# 2. 2x Retina Architecture Pipeline PNGs (`docs/pipeline-{dark,light}.png`)
-# =============================================================================
-def build_pipeline_pngs() -> None:
-    # Saved at full 2x Retina resolution (1840x1040) for razor-sharp display at width="880"
-    S = 2
-    W, H = 920, 520
-    themes = {
-        "dark": dict(
-            canvas="#0d1117", card="#151b23", border="#30363d", ink="#f0f6fc", dim="#8b949e",
-            kw="#ff7b72", fn="#d2a8ff", strc="#a5d6ff", num="#79c0ff", ok="#3fb950",
-            arrow="#8b949e", accent="#00e5ff",
-            pills={
-                "disk": ("#30363d", "#c9d1d9"),
-                "metal": ("#1f3a5f", "#58a6ff"),
-                "slru": ("#133a2c", "#3fb950"),
-                "spec": ("#3a1f5f", "#d2a8ff"),
-            },
-        ),
-        "light": dict(
-            canvas="#ffffff", card="#f6f8fa", border="#d0d7de", ink="#1f2328", dim="#57606a",
-            kw="#cf222e", fn="#8250df", strc="#0a3069", num="#0550ae", ok="#1a7f37",
-            arrow="#57606a", accent="#0969da",
-            pills={
-                "disk": ("#eaeef2", "#24292f"),
-                "metal": ("#ddf4ff", "#0969da"),
-                "slru": ("#dafbe1", "#1a7f37"),
-                "spec": ("#fbefff", "#8250df"),
-            },
-        ),
-    }
-
-    f_hdr = sans(15 * S, "Semibold")
-    f_pill = mono(11 * S, "Semibold")
-    f_code = mono(12.5 * S, "Regular")
-    f_sub = sans(12 * S, "Regular")
-    f_arr = sans(12 * S, "Medium")
-
-    for mode, th in themes.items():
-        im = Image.new("RGB", (W * S, H * S), hex_rgb(th["canvas"]))
-        d = ImageDraw.Draw(im)
-
-        def draw_card(x: int, y: int, cw: int, ch: int, title: str, pill_txt: str, pill_key: str, code_lines: list[list[tuple[str, str]]], footer: str):
-            d.rounded_rectangle(
-                (x * S, y * S, (x + cw) * S, (y + ch) * S),
-                radius=12 * S,
-                fill=hex_rgb(th["card"]),
-                outline=hex_rgb(th["border"]),
-                width=1 * S,
-            )
-            d.line(((x + 14) * S, (y + 39) * S, (x + cw - 14) * S, (y + 39) * S), fill=hex_rgb(th["border"]), width=1 * S)
-            d.text(((x + 18) * S, (y + 11) * S), title, font=f_hdr, fill=hex_rgb(th["ink"]))
-            pbg, pfg = th["pills"][pill_key]
-            pw = max(64, len(pill_txt) * 8 + 20)
-            px = x + cw - pw - 14
-            d.rounded_rectangle((px * S, (y + 9) * S, (px + pw) * S, (y + 31) * S), radius=10 * S, fill=hex_rgb(pbg))
-            tb = d.textbbox((0, 0), pill_txt, font=f_pill)
-            tw = tb[2] - tb[0]
-            d.text((px * S + (pw * S - tw) // 2, (y + 13) * S), pill_txt, font=f_pill, fill=hex_rgb(pfg))
-
-            cy = y + 52
-            for segs in code_lines:
-                cx = (x + 18) * S
-                for txt, col_key in segs:
-                    d.text((cx, cy * S), txt, font=f_code, fill=hex_rgb(th[col_key]))
-                    bb = d.textbbox((0, 0), txt, font=f_code)
-                    cx += bb[2] - bb[0]
-                cy += 21
-
-            d.text(((x + 18) * S, (y + ch - 27) * S), footer, font=f_sub, fill=hex_rgb(th["dim"]))
-
-        def arrow_h(x1: int, y: int, x2: int, top_lbl: str = "", bot_lbl: str = ""):
-            c = hex_rgb(th["arrow"])
-            d.line((x1 * S, y * S, x2 * S, y * S), fill=c, width=2 * S)
-            d.polygon([(x2 * S, y * S), ((x2 - 8) * S, (y - 5) * S), ((x2 - 8) * S, (y + 5) * S)], fill=c)
-            mx = (x1 + x2) // 2
-            if top_lbl:
-                tb = d.textbbox((0, 0), top_lbl, font=f_arr)
-                d.text((mx * S - (tb[2] - tb[0]) // 2, (y - 21) * S), top_lbl, font=f_arr, fill=hex_rgb(th["accent"]))
-            if bot_lbl:
-                tb = d.textbbox((0, 0), bot_lbl, font=f_arr)
-                d.text((mx * S - (tb[2] - tb[0]) // 2, (y + 7) * S), bot_lbl, font=f_arr, fill=c)
-
-        def arrow_v(x: int, y1: int, y2: int, lbl1: str, lbl2: str = ""):
-            c = hex_rgb(th["arrow"])
-            d.line((x * S, y1 * S, x * S, y2 * S), fill=c, width=2 * S)
-            d.polygon([(x * S, y2 * S), ((x - 5) * S, (y2 - 8) * S), ((x + 5) * S, (y2 - 8) * S)], fill=c)
-            my = (y1 + y2) // 2
-            d.text(((x + 12) * S, (my - 15) * S), lbl1, font=f_arr, fill=c)
-            if lbl2:
-                d.text(((x + 12) * S, (my + 2) * S), lbl2, font=f_arr, fill=hex_rgb(th["dim"]))
-
-        draw_card(
-            20, 20, 395, 202, "SafeTensors Checkpoint", "disk", "disk",
-            [
-                [("let ", "kw"), ("ckpt = ", "ink"), ("Checkpoint::open", "fn"), ("(dir)?;", "ink")],
-                [("ckpt.", "ink"), ("set_target_quant", "fn"), ("(", "ink"), ("MXFP4", "num"), (");", "ink")],
-                [("ckpt.", "ink"), ("set_expert_cache", "fn"), ("(", "ink"), ("19_456 MiB", "num"), (");", "ink")],
-                [("// zero eager routed-expert load", "dim")],
-                [("// shared weights: 4.3G -> 2.27G", "dim")],
-            ],
-            "46.55 GiB on disk · read-only mmap · zero Python",
-        )
-        draw_card(
-            505, 20, 395, 202, "Route-Only Prefill & Overlap", "Metal 4.1", "metal",
-            [
-                [("phase 1: ", "kw"), ("route_topk", "fn"), ("(x) -> ", "ink"), ("10 / 512", "num"), (" ids", "ink")],
-                [("async:   ", "kw"), ("prefetch_selected", "fn"), ("(missing_ids);", "ink")],
-                [("phase 2: ", "kw"), ("gpu_attn_and_shared_ffn", "fn"), ("();", "ink")],
-                [("// storage I/O hides behind GPU", "dim")],
-                [("// 0.8 ms route · 55% stays cold", "dim")],
-            ],
-            "Only routed experts ever leave SSD",
-        )
-        draw_card(
-            20, 290, 395, 206, "Bounded SLRU Expert Pool", "19 GiB cap", "slru",
-            [
-                [("shared_mxfp4 : ", "ink"), (" 2.27 GiB", "num"), (" (fixed)", "dim")],
-                [("slru_slabs   : ", "ink"), ("19.00 GiB", "ok"), (" (hard bound)", "dim")],
-                [("kv_fp16+gdp  : ", "ink"), (" 1.92 GiB", "num"), (" (rolling snaps)", "dim")],
-                [("total_peak   : ", "kw"), ("23.19 GiB", "ok"), (" · 0 B swap", "ok")],
-                [("// fits 32-36 GiB M5 Pro cleanly", "dim")],
-            ],
-            "Hot experts stay GPU-pinned · cold scans evicted safely",
-        )
-        draw_card(
-            505, 290, 395, 206, "Metal 4.1 NAX + Verified Spec", "DFlash2 / MTP", "spec",
-            [
-                [("prefill: ", "kw"), ("quant_nax_hyb_128x64", "fn"), ("()", "ink")],
-                [("decode:  ", "kw"), ("quant_simt_q512", "fn"), ("(4-row SIMD)", "ink")],
-                [("draft:   ", "kw"), ("propose_dflash2_or_mtp", "fn"), ("()", "ink")],
-                [("verify:  ", "kw"), ("target_verify_rollback", "fn"), ("()", "ink")],
-                [("// 91-160 tok/s 95B · 275 tok/s 35B", "ok")],
-            ],
-            "Target model stays 100% authoritative · bit-exact greedy",
-        )
-
-        arrow_h(417, 121, 502, "top_k routes", "mmap slices")
-        arrow_v(217, 224, 287, "selected planes", "SLRU admission")
-        arrow_v(702, 224, 287, "resident slab ptrs", "zero-copy bind")
-        arrow_h(417, 393, 502, "GPU addresses", "1-CB dispatch")
-
-        im.save(OUT / f"pipeline-{mode}.png", optimize=True)
-
-
-# =============================================================================
-# 3. 2x Retina Stacked Memory Breakdown (`docs/memory-{dark,light}.png`)
-# =============================================================================
-def build_memory_pngs() -> None:
-    S = 2
-    W, H = 880, 390
-    themes = {
-        "dark": dict(
-            bg="#151b23", border="#30363d", ink="#f0f6fc", dim="#8b949e",
-            track="#21262d", grid="#262c36",
-            shared="#d2a8ff", exp_warm="#00e5ff", exp_pro="#3fb950",
-            kv="#d29922", mlx="#f85149", disk="#484f58", cap="#ff2a85",
-            cap_bg="#2b1222",
-        ),
-        "light": dict(
-            bg="#f6f8fa", border="#d0d7de", ink="#1f2328", dim="#57606a",
-            track="#eaeef2", grid="#dde3ea",
-            shared="#8250df", exp_warm="#0969da", exp_pro="#1a7f37",
-            kv="#bf8700", mlx="#cf222e", disk="#8c959f", cap="#cf222e",
-            cap_bg="#ffebe9",
-        ),
-    }
-
+    # (model_title, model_sub, bars: [(label, val, max_val, is_inferrax)], primary_str, sec_str, mem_str, note_alert)
     rows = [
-        ("Checkpoint on disk", [(46.55, "disk")], "46.6 GiB", "512 experts/layer"),
-        ("Apple MLX (full load)", [(42.62, "mlx")], "42.6 GiB", "58.8 tok/s · +5.2G swap"),
-        ("inferrax 28G warm", [(2.27, "shared"), (21.03, "exp_warm"), (1.65, "kv")], "25.0 GiB", "160.1 tok/s · 0 swap"),
-        ("inferrax 19G (M5 Pro)", [(2.27, "shared"), (19.00, "exp_pro"), (1.92, "kv")], "23.2 GiB", "91.1 tok/s · -46% RAM"),
-        ("inferrax 16G (tight)", [(2.27, "shared"), (16.00, "exp_pro"), (2.05, "kv")], "20.3 GiB", "52.8 tok/s · -52% RAM"),
-        ("inferrax 12G (ultra)", [(2.27, "shared"), (12.00, "exp_pro"), (1.81, "kv")], "16.1 GiB", "25.5 tok/s · -62% RAM"),
+        (
+            "Qwen4-35B-A3B",
+            "4-bit MoE · 128 tok · INT8 KV + DFlash2",
+            [
+                ("Inferrax", 320.6, 330.0, True),
+                ("LM Studio", 258.4, 330.0, False),
+                ("Apple MLX", 81.5, 330.0, False),
+            ],
+            "320.6 tok/s",
+            "4,918 pp · 0.22s boot",
+            "12.5–19.0 GiB",
+            None,
+        ),
+        (
+            "Inkling-2-Mini",
+            "48-visit looped MoE · DFlash2 tree",
+            [
+                ("Inferrax", 207.0, 220.0, True),
+                ("LM Studio", 57.8, 220.0, False),
+                ("Apple MLX", 43.5, 220.0, False),
+            ],
+            "207.0 tok/s",
+            "1.26s @ 4K · 5.27s @ 16K",
+            "17.0–19.0 GiB",
+            None,
+        ),
+        (
+            "Mistral 5 95B-A7B",
+            "46.6 GiB MoE · MXFP4 + MTP (bounded SLRU)",
+            [
+                ("Inferrax (28G cap)", 160.1, 170.0, True),
+                ("Inferrax (19G cap)", 91.1, 170.0, True),
+                ("Apple MLX (full)", 58.8, 170.0, False),
+            ],
+            "91–160 tok/s",
+            "1,585 pp @ 56K",
+            "23.2–25.0 GiB",
+            "MLX: 42.6 GiB (+5.2G swap)",
+        ),
+        (
+            "Muse Glimmer 1.5 30B",
+            "4-bit dense · 131K context · DFlash2",
+            [
+                ("Inferrax 4K", 87.5, 95.0, True),
+                ("Inferrax 131K", 68.7, 95.0, True),
+                ("MLX 0.32.5 131K", 39.6, 95.0, False),
+            ],
+            "68.7–87.5 tok/s",
+            "1,188 pp @ 4K · 745 @ 131K",
+            "15.1–24.4 GiB",
+            None,
+        ),
+        (
+            "DeepSeek-V4.1 763B",
+            "1.4-bit (all 384 experts) · SSD Engram + DSpark",
+            [
+                ("Inferrax bench", 36.7, 42.0, True),
+                ("Inferrax serve", 29.8, 42.0, True),
+                ("Inferrax 3-bit", 10.6, 42.0, False),
+            ],
+            "29.8–36.7 tok/s",
+            "460 pp @ 32K",
+            "~33–39 GiB",
+            "763B in 64 GiB · 0 B swap",
+        ),
     ]
 
-    f_title = mono(14 * S, "Semibold")
-    f_lbl = mono(12.5 * S, "Semibold")
-    f_lbl_r = mono(12.5 * S, "Regular")
-    f_val = mono(12.5 * S, "Bold")
-    f_note = mono(11 * S, "Regular")
-    f_cap = mono(10.5 * S, "Semibold")
+    row_h = 114
+    for idx, (m_title, m_sub, bars, v_dec, v_pp, v_mem, extra_note) in enumerate(rows):
+        if idx > 0:
+            c.hline(pad, w - pad, y - 8, color=t.rule, width=1.0)
 
-    for mode, th in themes.items():
-        im = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-        d = ImageDraw.Draw(im)
-        d.rounded_rectangle((1 * S, 1 * S, (W - 2) * S, (H - 2) * S), radius=11 * S, fill=hex_rgb(th["bg"]) + (255,), outline=hex_rgb(th["border"]) + (255,), width=1 * S)
-        d.text((24 * S, 20 * S), "Mistral 5 95B-A7B · peak physical memory vs 36 GiB M5 Pro ceiling", font=f_title, fill=hex_rgb(th["ink"]))
+        # Left label
+        c.text(col_model, y + 8, m_title, 19, weight="Bold", color=t.ink)
+        c.text(col_model, y + 36, m_sub, 13.5, weight="Regular", color=t.sub)
+        if extra_note:
+            c.text(col_model, y + 58, extra_note, 12.5, weight="Medium", color=t.muted)
 
-        lx = 24
-        for col_k, name in [("shared", "MXFP4 shared (2.3G)"), ("exp_pro", "SLRU expert pool"), ("kv", "FP16 KV + GDP + arena"), ("mlx", "MLX full load")]:
-            d.rounded_rectangle((lx * S, 48 * S, (lx + 11) * S, 59 * S), radius=3 * S, fill=hex_rgb(th[col_k]))
-            d.text(((lx + 16) * S, 46 * S), name, font=f_note, fill=hex_rgb(th["dim"]))
-            lx += len(name) * 7 + 34
+        # Stacked clean mini comparison bars
+        by = y + 8
+        bar_h = 17
+        gap = 9
+        for bi, (blabel, bval, bmax, is_inf) in enumerate(bars):
+            bar_end = col_bar1 - 155
+            bw = max(6.0, (bval / bmax) * (bar_end - col_bar0))
+            fill = (t.accent if bi == 0 else t.accent_2) if is_inf else (t.comp_1 if bi == 1 else t.comp_2)
+            # Track
+            c.rect(col_bar0, by, bar_end, by + bar_h, fill=t.track)
+            # Bar
+            c.rect(col_bar0, by, col_bar0 + bw, by + bar_h, fill=fill)
+            # Direct value + tiny label on right of track
+            val_col = t.accent if (is_inf and bi == 0) else (t.ink if is_inf else t.sub)
+            c.text(
+                bar_end + 12,
+                by + 1,
+                f"{bval:.1f}  {blabel}",
+                12.5,
+                weight="Semibold" if (is_inf and bi == 0) else "Regular",
+                color=val_col,
+            )
+            by += bar_h + gap
 
-        x0, bar_w, max_g = 212, 404, 50.0
-        y_start = 106
-        row_h = 41
+        # Right-hand numeric scorecard columns
+        c.text(col_val, y + 18, v_dec, 20, weight="Bold", color=t.accent, align="right")
+        c.text(col_sec, y + 22, v_pp, 14.5, weight="Medium", color=t.ink, align="right")
+        c.text(col_mem, y + 22, v_mem, 15, weight="Semibold", color=t.ink, align="right")
 
-        for tick in [0, 10, 20, 30, 40, 50]:
-            gx = int(round((x0 + (tick / max_g) * bar_w) * S))
-            d.line((gx, 90 * S, gx, (y_start + len(rows) * row_h) * S), fill=hex_rgb(th["grid"]), width=1 * S)
-            lbl = f"{tick}G"
-            tb = d.textbbox((0, 0), lbl, font=f_note)
-            d.text((gx - (tb[2] - tb[0]) // 2, (y_start + len(rows) * row_h + 6) * S), lbl, font=f_note, fill=hex_rgb(th["dim"]))
+        y += row_h
 
-        gx_cap = int(round((x0 + (27.0 / max_g) * bar_w) * S))
-        for yy in range(98 * S, (y_start + len(rows) * row_h) * S, 10 * S):
-            d.line((gx_cap, yy, gx_cap, min(yy + 5 * S, (y_start + len(rows) * row_h) * S)), fill=hex_rgb(th["cap"]), width=2 * S)
-        cap_txt = "36G M5 Pro GPU cap (~27G)"
-        tb = d.textbbox((0, 0), cap_txt, font=f_cap)
-        cw = (tb[2] - tb[0]) + 18 * S
-        d.rounded_rectangle((gx_cap - cw // 2, 72 * S, gx_cap + cw // 2, 93 * S), radius=5 * S, fill=hex_rgb(th["cap_bg"]), outline=hex_rgb(th["cap"]), width=1 * S)
-        d.text((gx_cap - (tb[2] - tb[0]) // 2, 75 * S), cap_txt, font=f_cap, fill=hex_rgb(th["cap"]))
-
-        for i, (label, segs, val_s, note) in enumerate(rows):
-            y = (y_start + i * row_h) * S
-            is_inf = label.startswith("inferrax")
-            d.text((24 * S, y + 3 * S), label, font=f_lbl if is_inf else f_lbl_r, fill=hex_rgb(th["ink"] if is_inf else th["dim"]))
-            d.rounded_rectangle((x0 * S, y + 2 * S, (x0 + bar_w) * S, y + 22 * S), radius=4 * S, fill=hex_rgb(th["track"]))
-            cx = float(x0 * S)
-            for sv, ck in segs:
-                sw = (sv / max_g) * bar_w * S
-                d.rounded_rectangle((int(round(cx)), y + 2 * S, int(round(cx + sw)), y + 22 * S), radius=3 * S, fill=hex_rgb(th[ck]))
-                cx += sw
-            vx = (x0 + bar_w + 14) * S
-            vc = hex_rgb(th["mlx"] if "MLX" in label else (th["exp_pro"] if "19G" in label else th["ink"]))
-            d.text((vx, y + 3 * S), val_s, font=f_val, fill=vc)
-            d.text((vx + 76 * S, y + 4 * S), note, font=f_note, fill=hex_rgb(th["dim"]))
-
-        im.save(OUT / f"memory-{mode}.png", optimize=True)
+    c.footer([
+        "All numbers measured on Apple M5 Max (40-core GPU, 64 GiB unified memory, macOS 27.3, Metal 4.1), release builds, greedy decoding.",
+        "Peak memory is macOS Mach phys_footprint. Every Inferrax run recorded 0 B macOS swap growth. Full sweeps and KLD tables in BENCHMARKS.md.",
+    ])
+    c.save(f"bench-overview-{t.name}.png")
 
 
-# =============================================================================
-# 4. 2x Retina Zero-Dither Live Terminal HUD GIF (`docs/hud-dark.gif`)
-# =============================================================================
-def build_hud_gif() -> None:
-    # True 2x Retina output (1704x792) displayed at width="820" — crisp SF Mono + vector bars!
-    S = 2
-    W, H = 852, 396
-    f_hdr = mono(12 * S, "Bold")
-    f_txt = mono(10.5 * S, "Regular")
-    f_txt_b = mono(10.5 * S, "Semibold")
-    f_sm = mono(9.8 * S, "Regular")
-    f_sm_b = mono(9.8 * S, "Semibold")
-
-    canvas = hex_rgb("#0d1117")
-    bg = hex_rgb("#070b14")
-    panel = hex_rgb("#0c1322")
-    chrome = hex_rgb("#11192c")
-    border = hex_rgb("#1e3554")
-    border_hi = hex_rgb("#00b8d9")
-    cyan = hex_rgb("#00f0ff")
-    cyan_fill = blend_rgb(panel, cyan, 0.14)
-    mag = hex_rgb("#ff2a85")
-    green = hex_rgb("#00e896")
-    green_fill = blend_rgb(panel, green, 0.14)
-    violet = hex_rgb("#a855f7")
-    amber = hex_rgb("#ffb800")
-    white = hex_rgb("#f0f6fc")
-    dim = hex_rgb("#7d8ea8")
-    grid = hex_rgb("#18253a")
-    empty_seg = hex_rgb("#19263c")
-
-    base_tps = [88, 96, 114, 134, 146, 154, 159, 161, 156, 163, 159, 165, 158, 161, 164, 160, 162, 157, 161, 165, 161, 158, 160, 163]
-
-    def draw_seg_bar(d: ImageDraw.ImageDraw, x: int, y: int, n_total: int, n_fill: int, col: tuple[int, int, int]):
-        sw, sh, gap = 7 * S, 8 * S, 2 * S
-        for k in range(n_total):
-            sx = x * S + k * (sw + gap)
-            d.rounded_rectangle((sx, y * S, sx + sw, y * S + sh), radius=2 * S, fill=col if k < n_fill else empty_seg)
-
-    def draw_right(d: ImageDraw.ImageDraw, right_x: int, y: int, txt: str, font: ImageFont.FreeTypeFont, col: tuple[int, int, int]):
-        tb = d.textbbox((0, 0), txt, font=font)
-        d.text((right_x * S - (tb[2] - tb[0]), y * S), txt, font=font, fill=col)
-
-    def draw_pill(d: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, radius: int, fill: tuple[int, int, int], txt: str, font: ImageFont.FreeTypeFont, fg: tuple[int, int, int]):
-        d.rounded_rectangle((x1 * S, y1 * S, x2 * S, y2 * S), radius=radius * S, fill=fill)
-        tb = d.textbbox((0, 0), txt, font=font)
-        tw = tb[2] - tb[0]
-        th = tb[3] - tb[1]
-        tx = x1 * S + ((x2 - x1) * S - tw) // 2 - tb[0]
-        ty = y1 * S + ((y2 - y1) * S - th) // 2 - tb[1]
-        d.text((tx, ty), txt, font=font, fill=fg)
-
-    rgb_frames: list[Image.Image] = []
-    N = 18
-    for f_idx in range(N):
-        im = Image.new("RGB", (W * S, H * S), canvas)
-        d = ImageDraw.Draw(im)
-
-        # Window frame + macOS title bar
-        d.rounded_rectangle((1 * S, 1 * S, (W - 2) * S, (H - 2) * S), radius=10 * S, fill=bg, outline=border, width=1 * S)
-        d.rounded_rectangle((2 * S, 2 * S, (W - 3) * S, 28 * S), radius=9 * S, fill=chrome)
-        d.rectangle((2 * S, 18 * S, (W - 3) * S, 28 * S), fill=chrome)
-        for idx_dot, dc in enumerate([hex_rgb("#ff5f56"), hex_rgb("#ffbd2e"), hex_rgb("#27c93f")]):
-            cx = (18 + idx_dot * 16) * S
-            d.ellipse((cx - 4.5 * S, 10 * S, cx + 4.5 * S, 19 * S), fill=dc)
-        d.text((88 * S, 8 * S), "inferrax serve Mistral-Large-5-95B-A7B --quant mxfp4 --expert-cache-mib 19456 --cc 4", font=f_sm, fill=dim)
-
-        # Top command header
-        d.rounded_rectangle((14 * S, 38 * S, (W - 14) * S, 92 * S), radius=7 * S, fill=panel, outline=border_hi, width=1 * S)
-        d.text((26 * S, 47 * S), "INFERRAX", font=f_hdr, fill=cyan)
-        d.text((98 * S, 47 * S), "v0.1.0", font=f_hdr, fill=mag)
-        draw_pill(d, 154, 46, 226, 63, 4, cyan, "METAL 4.1", f_sm_b, bg)
-
-        # Pulsing live beacon circle
-        dot_col = green if (f_idx % 2 == 0) else cyan
-        d.ellipse((446 * S, 50 * S, 455 * S, 59 * S), fill=dot_col)
-        d.text((462 * S, 47 * S), "LIVE", font=f_hdr, fill=dot_col)
-        d.text((504 * S, 47 * S), "http://127.0.0.1:8085", font=f_hdr, fill=white)
-
-        cur_tps = base_tps[(f_idx + 12) % len(base_tps)] + (f_idx % 3) * 0.3
-        draw_pill(d, 672, 45, 762, 64, 4, mag, f"{cur_tps:5.1f} tok/s", f_sm_b, white)
-        draw_right(d, W - 26, 48, f"00:14:{20 + f_idx:02d}", f_sm, cyan)
-        d.text(
-            (26 * S, 72 * S),
-            "MODEL Mistral-Large-5-95B-A7B   QUANT mxfp4/auto   CTX 131,072   SPEC mtp(d=3)   KV fp16   SLOTS 1/4",
-            font=f_sm,
-            fill=dim,
-        )
-
-        # Left waveform: Throughput
-        d.rounded_rectangle((14 * S, 100 * S, 420 * S, 212 * S), radius=7 * S, fill=panel, outline=border, width=1 * S)
-        d.text((26 * S, 108 * S), "THROUGHPUT WAVEFORM", font=f_txt_b, fill=cyan)
-        draw_right(d, 408, 109, f"{cur_tps:5.1f}  avg 151.4  pk 166", f_sm_b, mag)
-        gx0, gy0, gw, gh = 58, 128, 350, 62
-        for frac, ylbl in [(0.0, "180"), (0.5, " 90"), (1.0, "  0")]:
-            gy = int((gy0 + frac * gh) * S)
-            d.line((gx0 * S, gy, (gx0 + gw) * S, gy), fill=grid, width=1 * S)
-            d.text((26 * S, gy - 5 * S), ylbl, font=f_sm, fill=dim)
-
-        pts = []
-        n_pts = 18
-        for i in range(n_pts):
-            v = base_tps[(f_idx + i) % len(base_tps)] + math.sin((f_idx + i) * 0.65) * 4.0
-            px = int((gx0 + (i / (n_pts - 1)) * gw) * S)
-            py = int((gy0 + (1.0 - min(1.0, v / 180.0)) * gh) * S)
-            pts.append((px, py))
-        area = [(pts[0][0], int((gy0 + gh) * S))] + pts + [(pts[-1][0], int((gy0 + gh) * S))]
-        d.polygon(area, fill=cyan_fill)
-        for i in range(len(pts) - 1):
-            lc = cyan if i < len(pts) - 4 else mag
-            d.line((pts[i], pts[i + 1]), fill=lc, width=2 * S)
-        lx, ly = pts[-1]
-        d.ellipse((lx - 3.5 * S, ly - 3.5 * S, lx + 3.5 * S, ly + 3.5 * S), fill=mag)
-        toks_out = 14820 + f_idx * 18
-        d.text((26 * S, 195 * S), f"TOKENS OUT {toks_out:,}      REQUESTS 18", font=f_sm, fill=dim)
-
-        # Right waveform: Unified Memory & TTFT
-        d.rounded_rectangle((432 * S, 100 * S, (W - 14) * S, 212 * S), radius=7 * S, fill=panel, outline=border, width=1 * S)
-        d.text((444 * S, 108 * S), "UNIFIED MEMORY & TTFT", font=f_txt_b, fill=green)
-        draw_right(d, W - 26, 109, "23.1G  pk 23.2G", f_sm_b, green)
-        mx0 = 476
-        for frac, ylbl in [(0.0, "26G"), (0.5, "13G"), (1.0, " 0G")]:
-            gy = int((gy0 + frac * gh) * S)
-            d.line((mx0 * S, gy, (mx0 + gw) * S, gy), fill=grid, width=1 * S)
-            d.text((444 * S, gy - 5 * S), ylbl, font=f_sm, fill=dim)
-        mpts = []
-        mem_vals = [12, 16.5, 19.4, 21.3, 22.5, 22.9, 23.0, 23.1, 23.1, 23.1, 23.1, 23.2, 23.1, 23.1, 23.2, 23.1]
-        for i, mv in enumerate(mem_vals):
-            px = int((mx0 + (i / (len(mem_vals) - 1)) * gw) * S)
-            py = int((gy0 + (1.0 - mv / 26.0) * gh) * S)
-            mpts.append((px, py))
-        marea = [(mpts[0][0], int((gy0 + gh) * S))] + mpts + [(mpts[-1][0], int((gy0 + gh) * S))]
-        d.polygon(marea, fill=green_fill)
-        for i in range(len(mpts) - 1):
-            d.line((mpts[i], mpts[i + 1]), fill=green, width=2 * S)
-        d.text((444 * S, 195 * S), "TTFT 166ms", font=f_sm_b, fill=violet)
-        # Mini TTFT vector bar sparkline
-        for bi, bh in enumerate([10, 6, 4, 3, 4, 3, 3, 5, 3, 3, 3]):
-            bx = (526 + bi * 7) * S
-            by_bot = 205 * S
-            d.rectangle((bx, by_bot - bh * S, bx + 4 * S, by_bot), fill=mag if bi == 0 else cyan)
-        d.text((626 * S, 195 * S), "0 B swap", font=f_sm_b, fill=green)
-
-        # Subsystem Telemetry Gauges (crisp vector segments)
-        d.rounded_rectangle((14 * S, 220 * S, (W - 14) * S, 280 * S), radius=7 * S, fill=panel, outline=border, width=1 * S)
-        d.text((26 * S, 227 * S), "SUBSYSTEM TELEMETRY", font=f_sm_b, fill=violet)
-        draw_right(d, W - 26, 227, "APPLE SILICON // UNIFIED RAM", f_sm, dim)
-
-        d.text((26 * S, 244 * S), "EXPERTS", font=f_sm_b, fill=amber)
-        draw_seg_bar(d, 80, 246, 12, 11, amber)
-        d.text((196 * S, 244 * S), "19.0/19.0 GiB", font=f_sm_b, fill=white)
-        d.text((288 * S, 244 * S), "hit 96%", font=f_sm, fill=dim)
-
-        d.text((444 * S, 244 * S), "PREFIX ", font=f_sm_b, fill=green)
-        draw_seg_bar(d, 498, 246, 12, 10, green)
-        d.text((614 * S, 244 * S), "3/4 slots", font=f_sm_b, fill=green)
-        d.text((682 * S, 244 * S), "184k tok saved", font=f_sm, fill=dim)
-
-        d.text((26 * S, 262 * S), "SPEC   ", font=f_sm_b, fill=violet)
-        draw_seg_bar(d, 80, 264, 12, 8, violet)
-        d.text((196 * S, 262 * S), "66.4% acc", font=f_sm_b, fill=cyan)
-        d.text((268 * S, 262 * S), "2,140/3,223 (rep 0)", font=f_sm, fill=dim)
-
-        d.text((444 * S, 262 * S), "UNIFIED", font=f_sm_b, fill=cyan)
-        draw_seg_bar(d, 498, 264, 12, 5, green)
-        d.text((614 * S, 262 * S), "23.2/64.0 GiB", font=f_sm_b, fill=white)
-        d.text((710 * S, 262 * S), "shared 2.3G", font=f_sm, fill=dim)
-
-        # Live Neural Stream
-        d.rounded_rectangle((14 * S, 288 * S, (W - 14) * S, 372 * S), radius=7 * S, fill=panel, outline=border, width=1 * S)
-        d.text((26 * S, 295 * S), "LIVE NEURAL STREAM", font=f_sm_b, fill=mag)
-        draw_right(d, W - 26, 295, "1 active · 18 total", f_sm, dim)
-        live_out = 210 + f_idx * 14
-        draw_pill(d, 26, 313, 76, 327, 3, mag, "STREAM", f_sm_b, white)
-        d.text(
-            (86 * S, 314 * S),
-            f"POST /v1/chat/completions  37,627 in (37,292 cache) -> {live_out:>3} out  {cur_tps:5.1f} t/s  [cache][think]",
-            font=f_sm_b,
-            fill=cyan,
-        )
-        d.text(
-            (26 * S, 333 * S),
-            "23:58:14  200  POST /v1/chat/completions  37,292 in (36,800 cache) -> 322 out  160.1 t/s  ttft 166ms  [cache][tool]",
-            font=f_sm,
-            fill=white,
-        )
-        d.text(
-            (26 * S, 351 * S),
-            "23:57:40  200  POST /v1/messages          22,760 in (22,748 cache) -> 418 out  152.7 t/s  ttft 118ms  [cache][think]",
-            font=f_sm,
-            fill=dim,
-        )
-
-        d.text(
-            (20 * S, 378 * S),
-            "OAI http://127.0.0.1:8085/v1   |   ANTHROPIC http://127.0.0.1:8085   |   Ctrl-C: detach & debrief",
-            font=f_sm,
-            fill=dim,
-        )
-
-        rgb_frames.append(im)
-
-    forced = [canvas, bg, panel, chrome, border, border_hi, cyan, cyan_fill, mag, green, green_fill, violet, amber, white, dim, grid, empty_seg]
-    for c in (cyan, mag, green, violet, amber, white, dim):
-        for st in range(1, 6):
-            forced.append(blend_rgb(panel, c, st / 6.0))
-    pal = build_global_palette([rgb_frames[0], rgb_frames[N // 2], rgb_frames[-1]], forced)
-    q_frames = [quantize_crisp(f, pal) for f in rgb_frames]
-    q_frames[0].save(
-        OUT / "hud-dark.gif",
-        save_all=True,
-        append_images=q_frames[1:],
-        duration=140,
-        loop=0,
-        optimize=True,
+# ---------------------------------------------------------------------------
+# 2. Persistent Zero-RAM SSD Prefix KV Cache (Cross-Restart TTFT)
+# ---------------------------------------------------------------------------
+def render_ssd_cache(t: Theme) -> None:
+    w, h = 1520, 740
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Persistent SSD Prefix Cache — Cross-Restart TTFT",
+        "Zero-RAM lazy-loaded IRXKV001 cache (--prefix-cache-entries 0) · kill server, restart fresh, 100% bit-exact greedy parity",
     )
 
+    c.legend(pad, y, [
+        ("Inferrax SSD-Restored TTFT (fresh process)", t.accent, False),
+        ("Cold Prefill TTFT (no cache)", t.comp_2, False),
+    ])
+    y += 40
 
-# =============================================================================
-# 5. 2x Retina Zero-Dither Animated KLD / Quantization Quality GIF (`docs/kld-{dark,light}.gif`)
-# =============================================================================
-KLD_SLIDES = [
-    (
-        "Qwen3.5-9B (True BF16) · Full-Vocab KL Divergence vs Apple MLX BF16 (lower is better)",
-        "KLD",
-        0.25,
-        [
-            ("native bf16", 0.00043, "0.00043", "secondary", "98.5% top-1 · PPL 8.96 (ref 8.94)"),
-            ("int8-row",    0.00138, "0.00138", "secondary", "98.5% top-1 · PPL 9.00 · 54.3 t/s"),
-            ("mxfp8",       0.00415, "0.00415", "secondary", "98.1% top-1 · PPL 9.01 · 56.1 t/s"),
-            ("nvfp4",       0.04895, "0.04895", "primary",   "90.8% top-1 · PPL 9.20 · 71.1 t/s"),
-            ("mxfp4",       0.07928, "0.07928", "primary",   "88.9% top-1 · PPL 10.06 · 65.8 t/s"),
-            ("int4-row",    0.24249, "0.24249", "warn",      "79.7% top-1 · PPL 11.89 · 65.6 t/s"),
-        ],
-    ),
-    (
-        "Qwen3.5-9B (True BF16) · Top-5 & Top-1 Agreement vs Apple MLX BF16 (261 steps)",
-        "%",
-        100.0,
-        [
-            ("native bf16", 100.0, "100.0%", "secondary", "98.5% top-1 · 15.20 GiB peak"),
-            ("int8-row",    100.0, "100.0%", "secondary", "98.5% top-1 ·  8.79 GiB peak"),
-            ("mxfp8",       100.0, "100.0%", "secondary", "98.1% top-1 ·  9.04 GiB peak"),
-            ("mxfp4",       100.0, "100.0%", "primary",   "88.9% top-1 ·  5.71 GiB peak"),
-            ("nvfp4",        99.6, " 99.6%", "primary",   "90.8% top-1 ·  5.92 GiB peak"),
-            ("int4-row",     96.9, " 96.9%", "warn",      "79.7% top-1 ·  5.52 GiB peak"),
-        ],
-    ),
-    (
-        "Qwen3.5-9B (True BF16) · Warm Decode Throughput & Peak Memory (--quant)",
-        "tok/s",
-        76.0,
-        [
-            ("nvfp4",       71.1, "71.1 t/s", "primary",   " 5.92 GiB (-61%) · 0.049 KLD"),
-            ("mxfp4",       65.8, "65.8 t/s", "primary",   " 5.71 GiB (-62%) · 0.079 KLD"),
-            ("int4-row",    65.6, "65.6 t/s", "warn",      " 5.52 GiB (-64%) · 0.242 KLD"),
-            ("mxfp8",       56.1, "56.1 t/s", "secondary", " 9.04 GiB (-41%) · 0.004 KLD"),
-            ("int8-row",    54.3, "54.3 t/s", "secondary", " 8.79 GiB (-42%) · 0.001 KLD"),
-            ("native bf16", 27.1, "27.1 t/s", "baseline",  "15.20 GiB · MLX BF16: 26.2 t/s"),
-        ],
-    ),
-]
+    col_model = pad
+    col_bar0 = 420
+    col_bar1 = 1040
+    col_cold = 1165
+    col_hit = 1280
+    col_mult = 1385
+    col_stat = w - pad
+
+    c.text(col_model, y, "MODEL & RESTORED PREFIX", 12.5, weight="Semibold", color=t.muted)
+    c.text(col_bar0, y, "TIME TO FIRST TOKEN (SECONDS · LOWER IS BETTER)", 12.5, weight="Semibold", color=t.muted)
+    c.text(col_cold, y, "COLD", 12.5, weight="Semibold", color=t.muted, align="right")
+    c.text(col_hit, y, "SSD HIT", 12.5, weight="Semibold", color=t.muted, align="right")
+    c.text(col_mult, y, "SPEEDUP", 12.5, weight="Semibold", color=t.muted, align="right")
+    c.text(col_stat, y, "PARITY", 12.5, weight="Semibold", color=t.muted, align="right")
+    y += 26
+    c.hline(pad, w - pad, y, color=t.rule, width=1.2)
+    y += 16
+
+    rows = [
+        ("DeepSeek-V4.1 763B (1.4-bit)", "25,308 / 25,330 tok · 105.5 MiB read", 71.97, 3.72, "19.3×"),
+        ("Muse Glimmer 1.5 30B", "24,296 / 24,344 tok · 464.5 MiB read", 29.84, 0.65, "45.6×"),
+        ("DeepSeek-V4.1 763B (1.4-bit)", "6,245 / 6,300 tok · 105.4 MiB read", 15.63, 1.60, "9.8×"),
+        ("Muse Glimmer 1.5 30B", "5,883 / 5,900 tok · 253.1 MiB read", 6.99, 0.43, "16.2×"),
+        ("Qwen4-35B-A3B (cross-session)", "6,979 / 7,000 tok · system prompt", 4.54, 1.05, "4.3×"),
+        ("Inkling-2-Mini (48-visit)", "6,787 / 6,800 tok · 844 MiB read", 4.33, 1.41, "3.1×"),
+    ]
+
+    max_s = 74.0
+    row_h = 74
+    for idx, (name, sub, cold_s, hit_s, mult) in enumerate(rows):
+        if idx > 0:
+            c.hline(pad, w - pad, y - 8, color=t.rule, width=1.0)
+        c.text(col_model, y + 4, name, 17, weight="Bold", color=t.ink)
+        c.text(col_model, y + 30, sub, 13, weight="Regular", color=t.sub)
+
+        # Paired horizontal bars (cold top muted, SSD hit bottom accent)
+        bar_span = col_bar1 - col_bar0
+        w_cold = max(8.0, (cold_s / max_s) * bar_span)
+        w_hit = max(5.0, (hit_s / max_s) * bar_span)
+
+        c.rect(col_bar0, y + 6, col_bar1, y + 23, fill=t.track)
+        c.rect(col_bar0, y + 6, col_bar0 + w_cold, y + 23, fill=t.comp_2)
+
+        c.rect(col_bar0, y + 29, col_bar1, y + 46, fill=t.track)
+        c.rect(col_bar0, y + 29, col_bar0 + w_hit, y + 46, fill=t.accent)
+
+        c.text(col_cold, y + 16, f"{cold_s:.2f}s", 15, weight="Medium", color=t.sub, align="right")
+        c.text(col_hit, y + 16, f"{hit_s:.2f}s", 16.5, weight="Bold", color=t.accent, align="right")
+        c.text(col_mult, y + 16, mult, 17, weight="Bold", color=t.ink, align="right")
+        c.text(col_stat, y + 18, "Exact", 13.5, weight="Semibold", color=t.sub, align="right")
+
+        y += row_h
+
+    c.footer([
+        "Protocol: Server #1 prefills and exits cleanly; Server #2 boots cold (disk_bytes_read = 0, ram_entries = 0) and lazily loads matching prefix from SSD.",
+        "Every file is CRC32C-verified, 0o600, atomically written with a hard LRU disk cap (default 32 GiB). Corrupt files unlink and fall back transparently; 0 B swap.",
+    ])
+    c.save(f"bench-ssd-cache-{t.name}.png")
 
 
-def build_kld_gifs() -> None:
-    S = 2
-    W, H = 840, 294
-    PAD = 26
-    X0 = 148
-    BAR_W = 248
-    BAR_H = 18
-    TITLE_Y = 24
-    ROW_Y = 74
-    LINE = 33
+# ---------------------------------------------------------------------------
+# 3. DeepSeek-V4.1 763B (1.4-bit & 3-bit on 64 GiB Mac, 0 B Swap)
+# ---------------------------------------------------------------------------
+def render_deepseek(t: Theme) -> None:
+    w, h = 1520, 700
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "DeepSeek-V4.1 (763B, 384 Experts) on 64 GiB Apple Silicon",
+        "Bounded SLRU expert residency + SSD-streamed Engram + single-pass Metal 4.1 NAX prefill · 0 B macOS swap",
+    )
 
-    f_title = mono(13.5 * S, "Semibold")
-    f_lbl = mono(12.5 * S, "Regular")
-    f_lbl_b = mono(12.5 * S, "Semibold")
-    f_val = mono(12.5 * S, "Bold")
-    f_note = mono(11.2 * S, "Regular")
-    f_foot = mono(10.2 * S, "Regular")
+    mid = w // 2 + 10
+    # Left panel: Decode (TG)
+    lx0, lx1 = pad, mid - 46
+    c.text(lx0, y, "DECODE THROUGHPUT (TOK/S · HIGHER IS BETTER)", 13.5, weight="Bold", color=t.ink)
+    c.text(lx0, y + 22, "DSpark MTP adaptive horizon + resident draft experts · 64/64 bit-exact parity", 13.5, weight="Regular", color=t.sub)
 
-    TRANS_FRAMES = 14
-    TRANS_MS = 32
-    HOLD_MS = 3000
-
-    for mode, th in SPEEDUP_THEMES.items():
-        canvas = hex_rgb(th["canvas"])
-        bg = hex_rgb(th["bg"])
-        border = hex_rgb(th["border"])
-        ink = hex_rgb(th["ink"])
-        dim = hex_rgb(th["dim"])
-        track = hex_rgb(th["track"])
-
-        def kind_col(k: str) -> tuple[int, int, int]:
-            return hex_rgb(th[k])
-
-        def slide_ratios(idx: int) -> list[float]:
-            _, _, mx, rows = KLD_SLIDES[idx]
-            return [max(0.015, min(1.0, r[1] / mx)) for r in rows]
-
-        rgb_frames: list[Image.Image] = []
-        hold_frames: list[Image.Image] = []
-        durations: list[int] = []
-        n_slides = len(KLD_SLIDES)
-
-        for s_idx in range(n_slides):
-            prev_idx = (s_idx - 1) % n_slides
-            r_prev = slide_ratios(prev_idx)
-            r_cur = slide_ratios(s_idx)
-            title, _unit, _mx, rows = KLD_SLIDES[s_idx]
-
-            steps = [(k / TRANS_FRAMES, TRANS_MS) for k in range(1, TRANS_FRAMES)] + [(1.0, HOLD_MS)]
-            for raw_p, dur in steps:
-                ep = ease_in_out(raw_p)
-                text_alpha = ease_in_out(max(0.0, (raw_p - 0.25) / 0.75)) if raw_p < 1.0 else 1.0
-
-                im = Image.new("RGB", (W * S, H * S), canvas)
-                d = ImageDraw.Draw(im)
-                d.rounded_rectangle(
-                    (1 * S, 1 * S, (W - 2) * S, (H - 2) * S),
-                    radius=11 * S,
-                    fill=bg,
-                    outline=border,
-                    width=1 * S,
-                )
-
-                for di in range(n_slides):
-                    dx = (W - PAD - (n_slides - 1 - di) * 14) * S
-                    dy = (TITLE_Y + 8) * S
-                    dc = kind_col("primary") if di == s_idx else border
-                    rr = 3.5 * S if di == s_idx else 2.5 * S
-                    d.ellipse((dx - rr, dy - rr, dx + rr, dy + rr), fill=dc)
-
-                d.text((PAD * S, TITLE_Y * S), title, font=f_title, fill=blend_rgb(bg, ink, text_alpha))
-                d.line(
-                    (PAD * S, (TITLE_Y + 28) * S, (W - PAD) * S, (TITLE_Y + 28) * S),
-                    fill=border,
-                    width=1 * S,
-                )
-
-                for r_i, (label, _val, val_s, kind, note) in enumerate(rows):
-                    y = (ROW_Y + r_i * LINE) * S
-                    is_hi = kind in ("primary", "secondary")
-                    lbl_col = blend_rgb(bg, ink if is_hi else dim, text_alpha)
-                    d.text(
-                        (PAD * S, y),
-                        label,
-                        font=f_lbl_b if kind == "primary" else f_lbl,
-                        fill=lbl_col,
-                    )
-
-                    d.rounded_rectangle(
-                        (X0 * S, y + 1 * S, (X0 + BAR_W) * S, y + (BAR_H + 1) * S),
-                        radius=4 * S,
-                        fill=track,
-                    )
-                    frac = lerp(r_prev[r_i], r_cur[r_i], ep)
-                    bw = max(6 * S, int(round(frac * BAR_W * S)))
-                    d.rounded_rectangle(
-                        (X0 * S, y + 1 * S, X0 * S + bw, y + (BAR_H + 1) * S),
-                        radius=4 * S,
-                        fill=kind_col(kind),
-                    )
-
-                    vx = (X0 + BAR_W + 16) * S
-                    vc = blend_rgb(
-                        bg,
-                        kind_col(kind) if kind in ("primary", "secondary", "warn") else ink,
-                        text_alpha,
-                    )
-                    d.text((vx, y), f"{val_s:>8}", font=f_val, fill=vc)
-                    d.text(
-                        (vx + 90 * S, y + 2 * S),
-                        note,
-                        font=f_note,
-                        fill=blend_rgb(bg, dim, text_alpha),
-                    )
-
-                d.text(
-                    (PAD * S, (H - 22) * S),
-                    "examples/quant_kld.rs · Qwen3.5-9B-MLX-bf16 · ref = Apple MLX BF16 (PPL 8.943) · native lm_head under 4-bit",
-                    font=f_foot,
-                    fill=dim,
-                )
-
-                rgb_frames.append(im)
-                if raw_p == 1.0:
-                    hold_frames.append(im)
-                durations.append(dur)
-
-        forced = [canvas, bg, border, ink, dim, track]
-        for k in ("primary", "secondary", "baseline", "muted", "warn"):
-            c = kind_col(k)
-            forced.append(c)
-            for step in range(1, 7):
-                forced.append(blend_rgb(bg, c, step / 7.0))
-        for step in range(1, 10):
-            forced.append(blend_rgb(bg, ink, step / 10.0))
-            forced.append(blend_rgb(bg, dim, step / 10.0))
-
-        pal = build_global_palette(hold_frames, forced)
-        q_frames = [quantize_crisp(f, pal) for f in rgb_frames]
-        q_frames[0].save(
-            OUT / f"kld-{mode}.gif",
-            save_all=True,
-            append_images=q_frames[1:],
-            duration=durations,
-            loop=0,
-            optimize=True,
+    dec_rows = [
+        ("1.4-bit · INT8 KV", "bench-decode · 256 tok", 36.68, True, False),
+        ("1.4-bit · FP16 KV", "bench-decode · 256 tok", 35.37, True, False),
+        ("1.4-bit · live serve (warm)", "FP16 KV · 28.8G dyn cap", 29.80, True, True),
+        ("1.4-bit · live serve (cold)", "FP16 KV · 0 B swap", 24.94, True, True),
+        ("1.4-bit · 4K / 32K post-PP", "Needle pass · 0 B swap", 13.96, False, False),
+        ("3-bit · warm adaptive", "355 GiB ckpt · 29G cap", 10.56, False, False),
+        ("3-bit · cold adaptive", "355 GiB ckpt · 0 B swap", 8.21, False, False),
+    ]
+    by = y + 60
+    bar_x0 = lx0 + 235
+    bar_x1 = lx1 - 96
+    max_tg = 40.0
+    for label, sub, val, is_primary, is_sec in dec_rows:
+        c.text(lx0, by + 2, label, 15, weight="Semibold" if is_primary else "Regular", color=t.ink if is_primary else t.sub)
+        c.text(lx0, by + 22, sub, 12, weight="Regular", color=t.muted)
+        bw = max(6.0, (val / max_tg) * (bar_x1 - bar_x0))
+        fill = (t.accent_2 if is_sec else t.accent) if is_primary else t.comp_2
+        c.rect(bar_x0, by + 6, bar_x1, by + 26, fill=t.track)
+        c.rect(bar_x0, by + 6, bar_x0 + bw, by + 26, fill=fill)
+        c.text(
+            lx1,
+            by + 7,
+            f"{val:.1f} tok/s",
+            15,
+            weight="Bold" if is_primary else "Medium",
+            color=t.accent if (is_primary and not is_sec) else (t.ink if is_primary else t.sub),
+            align="right",
         )
+        by += 58
+
+    # Subtle vertical separator
+    c.vline(mid - 16, y, h - 102, color=t.rule, width=1.0)
+
+    # Right panel: Long-Context Needle Prefill (PP)
+    rx0, rx1 = mid + 18, w - pad
+    c.text(rx0, y, "LONG-CONTEXT PREFILL (TOK/S · SINGLE-PASS NAX)", 13.5, weight="Bold", color=t.ink)
+    c.text(rx0, y + 22, "Needle-in-a-Haystack at 35% depth · 100% recall · 0 B swap", 13.5, weight="Regular", color=t.sub)
+
+    c.legend(rx0, y + 54, [
+        ("3-bit single-pass NAX", t.accent, False),
+        ("1.4-bit single-pass NAX", t.accent_2, False),
+        ("3-bit prior multi-pass", t.comp_2, True),
+    ])
+
+    px0, px1 = rx0 + 48, rx1 - 24
+    py0, py1 = y + 96, h - 146
+    ymax = 560.0
+    xs_lbl = ["4K", "16K", "32K"]
+    xs_pos = [px0 + i * (px1 - px0) / (len(xs_lbl) - 1) for i in range(len(xs_lbl))]
+
+    for tick in [0, 150, 300, 450, 560]:
+        ty = py1 - (tick / ymax) * (py1 - py0)
+        c.hline(px0, px1, ty, color=t.rule, width=1.0)
+        if tick < 560:
+            c.text(px0 - 10, ty, f"{tick}", 12.5, color=t.muted, align="right", valign="middle")
+
+    for lx, lbl in zip(xs_pos, xs_lbl):
+        c.text(lx, py1 + 12, lbl, 13.5, weight="Medium", color=t.sub, align="center")
+
+    def plot_series(vals: Sequence[float], col: tuple[int, int, int], dashed: bool, dy_offsets: Sequence[float], bold: bool):
+        pts = [(xs_pos[i], py1 - (vals[i] / ymax) * (py1 - py0)) for i in range(len(vals))]
+        c.line(pts, col, width=3.0 if not dashed else 2.2, dashed=dashed)
+        for i, (px, py) in enumerate(pts):
+            c.dot(px, py, 4.5 if not dashed else 3.5, col, ring=t.bg, ring_w=2.0)
+            align = "left" if i == 0 else ("right" if i == len(pts) - 1 else "center")
+            dx = 8 if i == 0 else (-8 if i == len(pts) - 1 else 0)
+            c.text(px + dx, py + dy_offsets[i], f"{vals[i]:.0f}", 13.5, weight="Bold" if bold else "Medium", color=col, align=align)
+
+    plot_series([230.3, 447.9, 502.7], t.accent, False, [12, -28, -28], True)
+    plot_series([351.5, 361.5, 459.9], t.accent_2, False, [-28, 12, 14], True)
+    plot_series([56.5, 73.2, 74.6], t.comp_2, True, [-24, -24, -24], False)
+
+    # Compact verified note under chart
+    c.text(rx0, py1 + 42, "32K single-pass peak RAM: 18.5 GiB (3-bit) · 12g tight-cap 2.3K: 144 tok/s in 16.7 GiB", 12.5, color=t.muted)
+
+    c.footer([
+        "1.4-bit JANGHT backbone: 94.6 GiB (83.7 GiB routed experts + 2.6 GiB resident DSpark MTP) + 189.1 GiB SSD-streamed FP8 Engram tables.",
+        "64/64 bit-exact greedy parity across Metal 4.1 L0 / adaptive and Metal 3.2; 256/256 identical FP16 vs INT8 KV.",
+    ])
+    c.save(f"bench-deepseek-{t.name}.png")
 
 
-# =============================================================================
-# 6. 2x Retina Long-Context 4K-120K Comparison Charts (`docs/long-context-{dark,light}.png`)
-# =============================================================================
-def _draw_dashed_line(d: ImageDraw.ImageDraw, p0: tuple[float, float], p1: tuple[float, float],
-                      color: tuple[int, int, int], width: int, dash: float = 10.0, gap: float = 7.0) -> None:
-    x0, y0 = p0
-    x1, y1 = p1
-    dist = math.hypot(x1 - x0, y1 - y0)
-    if dist < 1e-3:
-        return
-    ux, uy = (x1 - x0) / dist, (y1 - y0) / dist
-    cur = 0.0
-    while cur < dist:
-        nxt = min(dist, cur + dash)
-        d.line((x0 + ux * cur, y0 + uy * cur, x0 + ux * nxt, y0 + uy * nxt), fill=color, width=width)
-        cur = nxt + gap
+# ---------------------------------------------------------------------------
+# 4. Muse Glimmer 1.5 30B (30 tok -> 131K Prefill & Decode)
+# ---------------------------------------------------------------------------
+def render_muse(t: Theme) -> None:
+    w, h = 1520, 680
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Muse Glimmer 1.5 30B — 30 Tokens to 131K Context",
+        "4-bit dense MLX checkpoint + DFlash2 (block_size=16) · 0.00001 decode KLD · 100% bit-exact Plain == DFlash2 · 0 B swap",
+    )
 
+    c.legend(pad, y, [
+        ("Inferrax + DFlash2 (FP16 KV)", t.accent, False),
+        ("Inferrax Plain (FP16 KV)", t.accent_2, False),
+        ("Apple MLX 0.32.5 NAX + DFlash2", t.comp_1, True),
+        ("Apple MLX 0.32.5 NAX Plain", t.comp_3, True),
+    ])
+    y += 42
 
-def build_long_context_pngs() -> None:
-    S = 2
-    W, H = 980, 648
-    themes = {
-        "dark": dict(
-            bg="#0d1117", card="#151b23", border="#30363d", ink="#f0f6fc", dim="#8b949e",
-            grid="#262c36", track="#21262d",
-            inf="#00e5ff", dflash="#3fb950", lms="#d2a8ff", mlx="#d29922",
-            old="#6e7681", err="#f85149", err_bg="#2b1418", ok_bg="#12261e",
-        ),
-        "light": dict(
-            bg="#ffffff", card="#f6f8fa", border="#d0d7de", ink="#1f2328", dim="#57606a",
-            grid="#dde3ea", track="#eaeef2",
-            inf="#0969da", dflash="#1a7f37", lms="#8250df", mlx="#bf8700",
-            old="#8c959f", err="#cf222e", err_bg="#ffebe9", ok_bg="#dafbe1",
-        ),
-    }
+    ctxs = ["30", "4K", "16K", "32K", "65K", "131K"]
+    mid = w // 2
 
-    f_title = mono(14.5 * S, "Semibold")
-    f_sub = mono(10.5 * S, "Regular")
-    f_card = mono(12.0 * S, "Semibold")
-    f_axis = mono(9.5 * S, "Regular")
-    f_val = mono(9.5 * S, "Bold")
-    f_leg = mono(10.0 * S, "Semibold")
-    f_pill = mono(9.5 * S, "Semibold")
-    f_bar_lbl = mono(10.0 * S, "Semibold")
-    f_bar_dim = mono(9.5 * S, "Regular")
+    # Helper for clean editorial line panel
+    def draw_panel(x0: float, x1: float, title: str, unit: str, ymax: float, yticks: list[int], series: list[tuple[list[float], tuple[int, int, int], bool, list[float], bool]]):
+        c.text(x0, y, title, 14, weight="Bold", color=t.ink)
+        c.text(x1, y, unit, 13, weight="Medium", color=t.muted, align="right")
+        px0, px1 = x0 + 52, x1 - 14
+        py0, py1 = y + 36, h - 122
+        xs = [px0 + i * (px1 - px0) / (len(ctxs) - 1) for i in range(len(ctxs))]
 
-    q_xs = ["3.7K", "15.2K", "30.5K", "61.3K", "113.2K"]
-    q_pp = {
-        "lms":    [4979, 4350, 4231, 3588, 3422],
-        "dflash": [3428, 3389, 3275, 3154, None],
-        "inf":    [2775, 2847, 3075, 3075, 2766],
-        "mlx":    [1364, 1935, 1985, 1550, None],
-    }
-    q_tg = {
-        "lms":    [262.0, 178.8, 223.5, 212.3, 237.6],
-        "dflash": [112.8, 138.3, 110.3, 146.6, None],
-        "inf":    [84.3,  99.6,  97.5,  87.2,  97.9],
-        "mlx":    [56.8,  44.6,  53.9,  20.1,  None],
-    }
-    m_xs = ["3.5K", "13.9K", "27.9K", "56.1K", "103.6K"]
-    m_pp_new = [1437, 1537, 1557, 1585, 1532]
-    m_pp_old = [1214, 1375, 1372, 1149, 494]
-    m_ttft_new = ["2.4s", "9.1s", "17.9s", "35.4s", "67.6s"]
+        for tk in yticks:
+            ty = py1 - (tk / ymax) * (py1 - py0)
+            c.hline(px0, px1, ty, color=t.rule, width=1.0)
+            lbl = f"{tk/1000:.1f}k" if tk >= 1000 else f"{tk}"
+            c.text(px0 - 10, ty, lbl, 12.5, color=t.muted, align="right", valign="middle")
 
-    for mode, th in themes.items():
-        im = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-        d = ImageDraw.Draw(im)
-        c_bg = hex_rgb(th["bg"])
-        c_card = hex_rgb(th["card"])
-        c_bdr = hex_rgb(th["border"])
-        c_ink = hex_rgb(th["ink"])
-        c_dim = hex_rgb(th["dim"])
-        c_grid = hex_rgb(th["grid"])
-        c_track = hex_rgb(th["track"])
+        for lx, cl in zip(xs, ctxs):
+            c.text(lx, py1 + 12, cl, 13, weight="Medium", color=t.sub, align="center")
 
-        # Outer container
-        d.rounded_rectangle((1 * S, 1 * S, (W - 2) * S, (H - 2) * S), radius=12 * S,
-                            fill=c_bg + (255,), outline=c_bdr + (255,), width=1 * S)
-        d.text((22 * S, 16 * S), "Long-Context Prefill, Decode & Memory · 4K to 120K Tokens",
-               font=f_title, fill=c_ink)
-        d.text((22 * S, 37 * S),
-               "Apple M5 Max (64 GiB, Metal 4.1) · prefix cache disabled (salted prompts) · 64 out · 0 B swap on inferrax",
-               font=f_sub, fill=c_dim)
-
-        # Shared legend strip
-        legend = [
-            ("inf",    "inferrax (ordinary)",           False),
-            ("dflash", "inferrax + DFlash2",            False),
-            ("lms",    "LM Studio (Splash 1.8 / oMLX)", False),
-            ("mlx",    "Apple MLX (mlx-vlm)",           False),
-            ("old",    "inferrax (pre-opt)",            True),
-        ]
-        lx = 22
-        ly = 60
-        for key, label, dashed in legend:
-            col = hex_rgb(th[key])
-            if dashed:
-                _draw_dashed_line(d, (lx * S, (ly + 6) * S), ((lx + 16) * S, (ly + 6) * S), col, 2 * S, dash=5 * S, gap=3 * S)
-            else:
-                d.rounded_rectangle((lx * S, (ly + 2) * S, (lx + 14) * S, (ly + 10) * S), radius=2 * S, fill=col)
-            d.text(((lx + 20) * S, ly * S), label, font=f_leg, fill=c_dim)
-            tb = d.textbbox((0, 0), label, font=f_leg)
-            lx += (tb[2] - tb[0]) // S + 34
-
-        def draw_line_panel(px: int, py: int, pw: int, ph: int, title: str, subtitle: str,
-                            xlabels: list[str], y_max: float, y_ticks: list[tuple[float, str]],
-                            series: list[tuple[str, list[float | None], bool, dict[int, tuple[str, int]]]],
-                            footer_pill: tuple[str, str, str] | None = None,
-                            bottom_banner: tuple[str, str, str] | None = None):
-            d.rounded_rectangle((px * S, py * S, (px + pw) * S, (py + ph) * S), radius=9 * S,
-                                fill=c_card + (255,), outline=c_bdr + (255,), width=1 * S)
-            d.text(((px + 14) * S, (py + 11) * S), title, font=f_card, fill=c_ink)
-            d.text(((px + 14) * S, (py + 29) * S), subtitle, font=f_axis, fill=c_dim)
-
-            gx0 = px + 48
-            gx1 = px + pw - 22
-            gy0 = py + 54
-            gy1 = py + ph - (50 if bottom_banner else 34)
-
-            # Horizontal gridlines + Y labels
-            for yv, ytxt in y_ticks:
-                yy = gy1 - (yv / y_max) * (gy1 - gy0)
-                d.line((gx0 * S, yy * S, gx1 * S, yy * S), fill=c_grid, width=1 * S)
-                tb = d.textbbox((0, 0), ytxt, font=f_axis)
-                tw = tb[2] - tb[0]
-                th_h = tb[3] - tb[1]
-                d.text((gx0 * S - tw - 7 * S, yy * S - th_h // 2 - 1 * S), ytxt, font=f_axis, fill=c_dim)
-
-            n = len(xlabels)
-            xs_px = [gx0 + i * (gx1 - gx0) / (n - 1) for i in range(n)]
-            for i, xl in enumerate(xlabels):
-                tb = d.textbbox((0, 0), xl, font=f_axis)
-                tw = tb[2] - tb[0]
-                d.text((xs_px[i] * S - tw // 2, (gy1 + 7) * S), xl, font=f_axis, fill=c_dim)
-
-            # Plot series lines + dots + selective callout labels
-            for col_k, vals, dashed, annots in series:
-                col = hex_rgb(th[col_k])
-                pts = [(i, xs_px[i], gy1 - (v / y_max) * (gy1 - gy0)) for i, v in enumerate(vals) if v is not None]
-                for a, b in zip(pts, pts[1:]):
-                    if dashed:
-                        _draw_dashed_line(d, (a[1] * S, a[2] * S), (b[1] * S, b[2] * S), col, 2 * S, dash=8 * S, gap=5 * S)
+        for vals, col, dashed, dys, bold in series:
+            pts = [(xs[i], py1 - (vals[i] / ymax) * (py1 - py0)) for i in range(len(vals))]
+            c.line(pts, col, width=3.0 if not dashed else 2.2, dashed=dashed)
+            for i, (px, py) in enumerate(pts):
+                c.dot(px, py, 4.2 if not dashed else 3.2, col, ring=t.bg, ring_w=1.8)
+                dy = dys[i]
+                if dy is not None:
+                    if i == 0:
+                        al, dx = ("right", -8) if ymax > 200 and vals[i] > 350 else ("left", 6)
+                    elif i == len(pts) - 1:
+                        al, dx = "right", -6
                     else:
-                        d.line((a[1] * S, a[2] * S, b[1] * S, b[2] * S), fill=col, width=int(2.5 * S))
-                r = 3.5 * S
-                for idx, cx, cy in pts:
-                    d.ellipse((cx * S - r, cy * S - r, cx * S + r, cy * S + r), fill=col, outline=c_card, width=1 * S)
-                    if idx in annots:
-                        txt, dy_off = annots[idx]
-                        tb = d.textbbox((0, 0), txt, font=f_val)
-                        tw = tb[2] - tb[0]
-                        th_h = tb[3] - tb[1]
-                        tx = cx * S - tw // 2
-                        # Clamp inside plot card cleanly
-                        tx = max((gx0 + 2) * S, min((gx1 + 10) * S - tw, tx))
-                        ty = cy * S + dy_off * S - (th_h if dy_off < 0 else 0)
-                        d.text((tx, ty), txt, font=f_val, fill=col)
+                        al, dx = "center", 0
+                    txt = f"{vals[i]:,.0f}" if ymax > 200 else f"{vals[i]:.1f}"
+                    c.text(px + dx, py + dy, txt, 12.5, weight="Bold" if bold else "Regular", color=col, align=al)
 
-            if footer_pill:
-                ptxt, fg_k, bg_k = footer_pill
-                tb = d.textbbox((0, 0), ptxt, font=f_pill)
-                pw_pill = (tb[2] - tb[0]) + 14 * S
-                ph_pill = (tb[3] - tb[1]) + 8 * S
-                bx = (px + pw - 14) * S - pw_pill
-                by = (py + 12) * S
-                d.rounded_rectangle((bx, by, bx + pw_pill, by + ph_pill), radius=5 * S,
-                                    fill=hex_rgb(th[bg_k]), outline=hex_rgb(th[fg_k]), width=1 * S)
-                d.text((bx + 7 * S, by + 3 * S), ptxt, font=f_pill, fill=hex_rgb(th[fg_k]))
+    draw_panel(
+        pad,
+        mid - 32,
+        "PREFILL THROUGHPUT",
+        "tokens / sec (higher is better)",
+        1300.0,
+        [0, 300, 600, 900, 1200],
+        [
+            ([371.1, 1187.8, 1109.4, 1018.0, 897.5, 770.2], t.accent_2, False, [-16, -24, -24, -24, -24, -24], True),
+            ([323.5, 1149.3, 1105.5, 972.9, 875.4, 745.3], t.accent, False, [None, None, None, None, None, 10], True),
+            ([299.6, 781.9, 723.6, 646.8, 692.0, 628.4], t.comp_1, True, [None, 12, 12, -22, -22, 12], False),
+            ([230.5, 915.5, 758.0, 618.8, 591.8, 586.3], t.comp_3, True, [12, None, None, None, None, None], False),
+        ],
+    )
 
-            if bottom_banner:
-                btxt, fg_k, bg_k = bottom_banner
-                bx0, by0 = (px + 14) * S, (py + ph - 24) * S
-                bx1, by1 = (px + pw - 14) * S, (py + ph - 7) * S
-                d.rounded_rectangle((bx0, by0, bx1, by1), radius=4 * S,
-                                    fill=hex_rgb(th[bg_k]), outline=hex_rgb(th[fg_k]), width=1 * S)
-                tb = d.textbbox((0, 0), btxt, font=f_pill)
-                d.text(((bx0 + bx1 - (tb[2] - tb[0])) // 2, by0 + 2 * S), btxt, font=f_pill, fill=hex_rgb(th[fg_k]))
+    c.vline(mid, y, h - 102, color=t.rule, width=1.0)
 
-        # Panel 1: Qwen4 Prefill
-        draw_line_panel(
-            20, 86, 462, 266,
-            "Qwen4-35B-A3B · Prefill Speed (pp tok/s)",
-            "Higher is better · Sparse QSA (>2K) · full fresh prefill",
-            q_xs, 5500.0,
-            [(0, "0"), (1500, "1.5K"), (3000, "3K"), (4500, "4.5K"), (5500, "5.5K")],
-            [
-                ("lms",    q_pp["lms"],    False, {0: ("4,979", -7), 2: ("4,231", -7), 3: ("3,588", -7), 4: ("3,422", -7)}),
-                ("dflash", q_pp["dflash"], False, {0: ("3,428", -7), 2: ("3,275", -7)}),
-                ("inf",    q_pp["inf"],    False, {0: ("2,775", 7),  2: ("3,075", 7),  3: ("3,075", 7),  4: ("2,766", 7)}),
-                ("mlx",    q_pp["mlx"],    False, {0: ("1,364", 7),  2: ("1,985", 7),  3: ("1,550", 7)}),
-            ],
-            footer_pill=("2.0× vs MLX @ 61K", "dflash", "ok_bg"),
-        )
+    draw_panel(
+        mid + 32,
+        w - pad,
+        "DECODE THROUGHPUT",
+        "tokens / sec (higher is better)",
+        100.0,
+        [0, 25, 50, 75, 100],
+        [
+            ([85.9, 87.5, 87.2, 79.2, 78.0, 68.7], t.accent, False, [-24, -24, -24, -24, -24, -24], True),
+            ([65.0, 74.4, 58.3, 49.6, 50.6, 39.6], t.comp_1, True, [10, 10, 10, 10, 10, 10], False),
+            ([32.1, 30.8, 30.3, 29.7, 28.3, 26.7], t.accent_2, False, [-22, None, None, None, None, -22], True),
+            ([28.8, 27.9, 29.5, 25.1, 25.0, 19.7], t.comp_3, True, [10, None, None, None, None, 10], False),
+        ],
+    )
 
-        # Panel 2: Qwen4 Decode
-        draw_line_panel(
-            498, 86, 462, 266,
-            "Qwen4-35B-A3B · Decode Speed (tg tok/s)",
-            "Higher is better · Splash uses built-in DFlash2 speculation",
-            q_xs, 290.0,
-            [(0, "0"), (70, "70"), (140, "140"), (210, "210"), (280, "280")],
-            [
-                ("lms",    q_tg["lms"],    False, {0: ("262", -7), 1: ("179", 6),  2: ("224", -7), 4: ("238", -7)}),
-                ("dflash", q_tg["dflash"], False, {0: ("113", -7), 1: ("138", 7),  3: ("147", -7)}),
-                ("inf",    q_tg["inf"],    False, {1: ("100", 7),  2: ("98", 7),   4: ("98", 7)}),
-                ("mlx",    q_tg["mlx"],    False, {0: ("57", 7),   1: ("45", 7),   3: ("20", 7)}),
-            ],
-            footer_pill=("7.3× vs MLX @ 61K", "dflash", "ok_bg"),
-        )
+    c.footer([
+        "Inferrax DFlash2 beats MLX 0.32.5 NAX + DFlash2 at every context from 30 tok to 131K: +19% to +53% faster prefill, +18% to +73% faster decode (+73% at 131K).",
+        "INT8 KV peaks at 17.3 GiB at 131K (-2.9 GiB vs baseline), 0.00016 decode KLD, 100% needle recall across 4K-131K. Cold boot: 1.68s plain / 4.0s warm DF2.",
+    ])
+    c.save(f"bench-muse-{t.name}.png")
 
-        # Panel 3: Mistral 5 95B-A7B Prefill
-        draw_line_panel(
-            20, 366, 462, 264,
-            "Mistral 5 95B-A7B · Prefill Speed (pp tok/s)",
-            "19 GiB SLRU expert cap · mxfp4 shared + MTP · 0 B swap",
-            m_xs, 2000.0,
-            [(0, "0"), (500, "500"), (1000, "1K"), (1500, "1.5K"), (2000, "2K")],
-            [
-                ("inf", m_pp_new, False, {
-                    0: (f"1,437 ({m_ttft_new[0]})", -7),
-                    2: (f"1,557 ({m_ttft_new[2]})", -7),
-                    3: ("1,585", 8),
-                    4: (f"1,532 ({m_ttft_new[4]})", -7),
-                }),
-                ("old", m_pp_old, True, {
-                    0: ("1,214", 7),
-                    3: ("1,149", 7),
-                    4: ("494 (209.9s)", 7),
-                }),
-            ],
-            footer_pill=("3.11× @ 104K", "dflash", "ok_bg"),
-            bottom_banner=("LM Studio (oMLX 0.12): load refused at 55% (48.9 GB > 37.0 GB ceiling)", "err", "err_bg"),
-        )
 
-        # Panel 4: Peak Memory & Cold Boot Time
-        px, py, pw, ph = 498, 366, 462, 264
-        d.rounded_rectangle((px * S, py * S, (px + pw) * S, (py + ph) * S), radius=9 * S,
-                            fill=c_card + (255,), outline=c_bdr + (255,), width=1 * S)
-        d.text(((px + 14) * S, (py + 11) * S), "Peak Memory (phys_footprint) & Boot Time", font=f_card, fill=c_ink)
-        d.text(((px + 14) * S, (py + 29) * S), "Lower is better · 0 B swap vs full-load memory walls", font=f_axis, fill=c_dim)
+# ---------------------------------------------------------------------------
+# 5. Qwen4-35B-A3B Full Sweep (Short, 4K->113K Prefill & Decode, Memory)
+# ---------------------------------------------------------------------------
+def render_qwen4(t: Theme) -> None:
+    w, h = 1520, 880
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Qwen4-35B-A3B — Short Decode & 4K–113K Long-Context Scaling",
+        "4-bit MoE (3B active) · greedy decoding · prefix cache disabled for 4K–113K sweeps · 0 B macOS swap on Inferrax",
+    )
 
-        bx0 = px + 132
-        bar_w = 138
-        max_g = 50.0
-        # Subtle gridlines at 0, 25, 50 GiB
-        for tick in (0, 25, 50):
-            gx = int(round((bx0 + (tick / max_g) * bar_w) * S))
-            d.line((gx, (py + 52) * S, gx, (py + 236) * S), fill=c_grid, width=1 * S)
-            tl = f"{tick}G"
-            tb = d.textbbox((0, 0), tl, font=f_axis)
-            d.text((gx - (tb[2] - tb[0]) // 2, (py + 240) * S), tl, font=f_axis, fill=c_dim)
+    # Top half: Short decode horizontal bars (full width, ultra clean)
+    c.text(pad, y, "SHORT-PROMPT CODING DECODE (128 TOKENS)", 13.5, weight="Bold", color=t.ink)
+    c.text(w - pad, y, "BOOT · PEAK RAM", 12.5, weight="Semibold", color=t.muted, align="right")
+    y += 28
 
-        sections = [
-            ("QWEN4-35B-A3B (4K → 64K)", py + 52, [
-                ("inferrax (20G)",    18.14, 25.39, "inf",  "18.1–25.4G · 0.22s boot"),
-                ("Apple MLX",         20.48, 22.00, "mlx",  "20.5–22.0G · full load"),
-                ("LM Studio Splash",  22.52, 23.49, "lms",  "22.5–23.5G · 17–25s boot"),
-            ]),
-            ("MISTRAL 5 95B-A7B (46.6 GiB ON DISK)", py + 148, [
-                ("inferrax (19G)",    23.74, 28.14, "dflash", "23.7–28.1G · 3.6s · 0 swap"),
-                ("Apple MLX (oMLX)",  42.62, 42.62, "err",    "42.6G · +5.2G swap"),
-                ("LM Studio (oMLX)",  None,  None,  "err",    "REFUSED (48.9G > 37G cap)"),
-            ]),
-        ]
-        for sec_hdr, sy, rows in sections:
-            d.text(((px + 14) * S, sy * S), sec_hdr, font=f_axis, fill=c_dim)
-            for idx, (lbl, v_lo, v_hi, ck, note) in enumerate(rows):
-                ry = sy + 18 + idx * 24
-                d.text(((px + 14) * S, (ry + 2) * S), lbl, font=f_bar_lbl,
-                       fill=c_ink if lbl.startswith("inferrax") else c_dim)
-                if v_lo is None:
-                    d.rounded_rectangle((bx0 * S, (ry + 1) * S, (bx0 + bar_w) * S, (ry + 15) * S),
-                                        radius=3 * S, fill=hex_rgb(th["err_bg"]), outline=hex_rgb(th["err"]), width=1 * S)
-                    rt = "REFUSED AT 55%"
-                    tb = d.textbbox((0, 0), rt, font=f_pill)
-                    d.text((bx0 * S + (bar_w * S - (tb[2] - tb[0])) // 2, (ry + 2) * S),
-                           rt, font=f_pill, fill=hex_rgb(th["err"]))
-                else:
-                    d.rounded_rectangle((bx0 * S, (ry + 1) * S, (bx0 + bar_w) * S, (ry + 15) * S),
-                                        radius=3 * S, fill=c_track)
-                    col = hex_rgb(th[ck])
-                    w_hi = max(4.0, (v_hi / max_g) * bar_w)
-                    w_lo = max(4.0, (v_lo / max_g) * bar_w)
-                    if v_hi > v_lo:
-                        d.rounded_rectangle((bx0 * S, (ry + 1) * S, int(round((bx0 + w_hi) * S)), (ry + 15) * S),
-                                            radius=3 * S, fill=blend_rgb(c_card, col, 0.45))
-                    d.rounded_rectangle((bx0 * S, (ry + 1) * S, int(round((bx0 + w_lo) * S)), (ry + 15) * S),
-                                        radius=3 * S, fill=col)
-                d.text(((bx0 + bar_w + 8) * S, (ry + 2) * S), note, font=f_bar_dim,
-                       fill=hex_rgb(th["err"]) if ck == "err" else (c_ink if lbl.startswith("inferrax") else c_dim))
+    short_rows = [
+        ("Inferrax + DFlash2 (INT8 KV)", 320.6, "0.22s · 19.0 GiB", t.accent, True),
+        ("Inferrax + DFlash2 (FP16 KV)", 288.0, "0.22s · 13.0 GiB", t.accent_2, True),
+        ("LM Studio (Splash 1.8 + DF2)", 258.4, "16.7–24.6s · 22.5 GiB", t.comp_1, False),
+        ("Inferrax (ordinary, no draft)", 182.8, "0.22s · 11.0 GiB", t.accent_2, True),
+        ("Apple MLX (0.32.5, full load)", 81.5, "~4.5s · 19.7 GiB", t.comp_2, False),
+        ("mlx-rs (SSD PLE)", 77.1, "2.7s · 19.8 GiB", t.comp_3, False),
+    ]
+    bx0, bx1 = 365, 1140
+    for name, val, meta, col, is_inf in short_rows:
+        c.text(pad, y + 4, name, 15, weight="Semibold" if is_inf else "Regular", color=t.ink if is_inf else t.sub)
+        bw = (val / 340.0) * (bx1 - bx0)
+        c.rect(bx0, y + 4, bx1, y + 23, fill=t.track)
+        c.rect(bx0, y + 4, bx0 + bw, y + 23, fill=col)
+        c.text(bx1 + 18, y + 3, f"{val:.1f} tok/s", 15, weight="Bold" if is_inf else "Medium", color=col if col == t.accent else (t.ink if is_inf else t.sub))
+        c.text(w - pad, y + 4, meta, 13.5, weight="Regular", color=t.muted, align="right")
+        y += 35
 
-        im.save(OUT / f"long-context-{mode}.png", optimize=True)
+    y += 18
+    c.hline(pad, w - pad, y, color=t.rule, width=1.2)
+    y += 22
+
+    # Bottom half: 2 side-by-side line charts (Prefill 4K-113K | Decode 4K-113K)
+    c.legend(pad, y, [
+        ("Inferrax + DF2 (FP16 KV)", t.accent, False),
+        ("Inferrax (INT8 KV)", t.accent_2, False),
+        ("LM Studio Splash 1.8", t.comp_1, True),
+        ("Apple MLX 0.32.5", t.comp_2, True),
+        ("mlx-rs (stopped @ 15K: +6.6G swap)", t.alert, True),
+    ])
+    y += 38
+
+    ctxs = ["3.7K", "15.2K", "30.5K", "61.3K", "113.2K"]
+    mid = w // 2
+
+    def draw_lc(x0: float, x1: float, title: str, unit: str, ymax: float, ticks: list[int], series):
+        c.text(x0, y, title, 14, weight="Bold", color=t.ink)
+        c.text(x1, y, unit, 12.5, weight="Medium", color=t.muted, align="right")
+        px0, px1 = x0 + 52, x1 - 16
+        py0, py1 = y + 32, h - 108
+        xs = [px0 + i * (px1 - px0) / (len(ctxs) - 1) for i in range(len(ctxs))]
+        for tk in ticks:
+            ty = py1 - (tk / ymax) * (py1 - py0)
+            c.hline(px0, px1, ty, color=t.rule, width=1.0)
+            lbl = f"{tk/1000:.1f}k" if tk >= 1000 else f"{tk}"
+            c.text(px0 - 10, ty, lbl, 12, color=t.muted, align="right", valign="middle")
+        for lx, cl in zip(xs, ctxs):
+            c.text(lx, py1 + 10, cl, 12.5, weight="Medium", color=t.sub, align="center")
+        for vals, col, dashed, dys, bold in series:
+            pts = [(xs[i], py1 - (vals[i] / ymax) * (py1 - py0)) for i in range(len(vals))]
+            c.line(pts, col, width=2.8 if not dashed else 2.0, dashed=dashed)
+            for i, (px, py) in enumerate(pts):
+                c.dot(px, py, 4.0 if not dashed else 3.0, col, ring=t.bg, ring_w=1.8)
+                dy = dys[i]
+                if dy is not None:
+                    if i == 0:
+                        al, dx = "left", 8
+                    elif i == len(pts) - 1:
+                        al, dx = "right", -6
+                    else:
+                        al, dx = "center", 0
+                    txt = f"{vals[i]:,.0f}"
+                    c.text(px + dx, py + dy, txt, 12, weight="Bold" if bold else "Regular", color=col, align=al)
+
+    draw_lc(
+        pad,
+        mid - 30,
+        "PREFILL THROUGHPUT (4K–113K)",
+        "tokens / sec",
+        6200.0,
+        [0, 1500, 3000, 4500, 6000],
+        [
+            ([3157, 3766, 3813, 5771, 5014], t.accent_2, False, [12, None, 12, -22, -22], True),
+            ([4918, 4777, 4646, 4430, 4139], t.accent, False, [-22, -22, -22, -22, 12], True),
+            ([4979, 4350, 4231, 3588, 3422], t.comp_1, True, [None, -19, None, 12, 12], False),
+            ([1364, 1935, 1985, 1550], t.comp_2, True, [-20, -20, -20, -20], False),
+            ([1128, 698], t.alert, True, [10, 10], False),
+        ],
+    )
+
+    c.vline(mid, y, h - 92, color=t.rule, width=1.0)
+
+    draw_lc(
+        mid + 30,
+        w - pad,
+        "DECODE THROUGHPUT (4K–113K)",
+        "tokens / sec",
+        280.0,
+        [0, 70, 140, 210, 280],
+        [
+            ([200.6, 185.9, 231.5, 192.8, 212.6], t.accent, False, [None, -22, -22, None, None], True),
+            ([215.8, 161.5, 214.7, 175.6, 196.3], t.accent_2, False, [-22, 12, 12, 12, 12], True),
+            ([262.0, 178.8, 223.5, 212.3, 237.6], t.comp_1, True, [-20, None, None, -20, -20], False),
+            ([56.8, 44.6, 53.9, 20.1], t.comp_2, True, [-20, -20, -20, -20], False),
+            ([51.4, 15.0], t.alert, True, [10, 10], False),
+        ],
+    )
+
+    c.footer([
+        "Inferrax INT8 KV ordinary prefill reaches 5,771 tok/s at 61K (10.6s TTFT) and 5,014 tok/s at 113K (22.6s TTFT); FP16 KV + DF2 peaks at 25.7 GiB at 113K.",
+        "100% needle recall across 4K-113K; INT8 KV mean KLD = 0.020 (95.3% Top-1, 100% Top-5). mlx-rs spiked to 43.9 GiB (+6.6 GiB swap) at 15K.",
+    ])
+    c.save(f"bench-qwen4-{t.name}.png")
+
+
+# ---------------------------------------------------------------------------
+# 6. Qwen4 Bounded Expert Caps (4 GB / 8 GB) & 4x16K Concurrent Shared Prefix
+# ---------------------------------------------------------------------------
+def render_qwen4_caps(t: Theme) -> None:
+    w, h = 1520, 560
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Qwen4-35B-A3B — Tight Memory Caps & 4×16K Concurrent Burst",
+        "Bounded SLRU expert slab caps (no draft head) and concurrent shared-prefix coalescing + GPU blit-clones",
+    )
+
+    mid = w // 2
+    # Left: 4 GB and 8 GB bounded caps
+    lx0, lx1 = pad, mid - 36
+    c.text(lx0, y, "BOUNDED EXPERT CAPS (ORDINARY GREEDY, 0 B SWAP)", 13.5, weight="Bold", color=t.ink)
+    c.text(lx0, y + 22, "2 rounds × 8 short 200-tok prompts + 9.8K prompt · INT8 KV", 13, color=t.sub)
+
+    cy = y + 66
+    cap_rows = [
+        ("8 GB expert cap", "12.0–13.0 GiB peak", 49.1, "46.8–49.1 tok/s", "9.8K TTFT: 2.47s (3,981 pp)"),
+        ("4 GB expert cap", "8.0–8.6 GiB peak", 32.1, "31.0–32.1 tok/s", "9.8K TTFT: 2.50s (3,928 pp)"),
+    ]
+    bx0, bx1 = lx0 + 180, lx1 - 150
+    for lbl, mem, val, vstr, ppstr in cap_rows:
+        c.text(lx0, cy, lbl, 16, weight="Bold", color=t.ink)
+        c.text(lx0, cy + 22, mem, 13, color=t.sub)
+        bw = (val / 56.0) * (bx1 - bx0)
+        c.rect(bx0, cy + 4, bx1, cy + 26, fill=t.track)
+        c.rect(bx0, cy + 4, bx0 + bw, cy + 26, fill=t.accent)
+        c.text(lx1, cy + 4, vstr, 16, weight="Bold", color=t.accent, align="right")
+        c.text(bx0, cy + 36, ppstr, 13, weight="Medium", color=t.sub)
+        cy += 98
+
+    c.vline(mid, y, h - 94, color=t.rule, width=1.0)
+
+    # Right: 4x16K simultaneous burst
+    rx0, rx1 = mid + 36, w - pad
+    c.text(rx0, y, "4×16K SIMULTANEOUS SHARED-PREFIX BURST (--cc 4)", 13.5, weight="Bold", color=t.ink)
+    c.text(rx0, y + 22, "4 concurrent ~15.2K requests, 64 out each · cold coalescing + GPU blit-clones", 13, color=t.sub)
+
+    ry = y + 66
+    burst_rows = [
+        ("Warm wave (4/4 hits)", "0.31s mean TTFT · 25.4 GiB", 110.6, t.accent, True),
+        ("Cold wave (coalesced)", "7.88s mean TTFT · 23.5 GiB", 22.7, t.accent_2, True),
+        ("v0.1.0 baseline", "78.8s mean TTFT · 29.0 GiB", 7.0, t.comp_2, False),
+    ]
+    rbx0, rbx1 = rx0 + 215, rx1 - 135
+    for lbl, sub, val, col, is_new in burst_rows:
+        c.text(rx0, ry, lbl, 15, weight="Semibold" if is_new else "Regular", color=t.ink if is_new else t.sub)
+        c.text(rx0, ry + 20, sub, 12.5, color=t.muted)
+        bw = max(6.0, (val / 120.0) * (rbx1 - rbx0))
+        c.rect(rbx0, ry + 4, rbx1, ry + 24, fill=t.track)
+        c.rect(rbx0, ry + 4, rbx0 + bw, ry + 24, fill=col)
+        c.text(rx1, ry + 4, f"{val:.1f} tok/s", 15.5, weight="Bold" if is_new else "Medium", color=col if col == t.accent else (t.ink if is_new else t.sub), align="right")
+        ry += 68
+
+    c.footer([
+        "Warm 4×16K wave cuts mean TTFT 256× vs v0.1.0 (78.8s → 0.31s) and raises aggregate throughput 15.8× (7.0 → 110.6 tok/s), with 0 B macOS swap.",
+    ])
+    c.save(f"bench-qwen4-caps-{t.name}.png")
+
+
+# ---------------------------------------------------------------------------
+# 7. Inkling-2-Mini (Decode, TTFT, Memory)
+# ---------------------------------------------------------------------------
+def render_inkling2(t: Theme) -> None:
+    w, h = 1520, 720
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Inkling-2-Mini — Decode, Long-Context TTFT & Peak Memory",
+        "17.3 GiB looped 48-visit MoE (NVFP4 + MXFP8) · 0.00235 KLD · 100% Top-1 · 30/30 bit-exact spec parity · 0 B swap",
+    )
+
+    c.legend(pad, y, [
+        ("Inferrax + DFlash2 (FP16)", t.accent, False),
+        ("Inferrax + DSpark (0.43s boot)", t.accent_2, False),
+        ("Inferrax (ordinary)", t.comp_1, False),
+        ("LM Studio", t.comp_2, False),
+        ("Apple MLX (mlx_vlm)", t.comp_3, False),
+    ])
+    y += 42
+
+    mid = w // 2 + 40
+    # Left: Grouped Decode Bars (Short 128, 4K, 16K)
+    lx0, lx1 = pad, mid - 36
+    c.text(lx0, y, "DECODE THROUGHPUT (TOK/S · HIGHER IS BETTER)", 13.5, weight="Bold", color=t.ink)
+    px0, px1 = lx0 + 46, lx1 - 10
+    py0, py1 = y + 36, h - 122
+    ymax = 230.0
+    for tk in [0, 50, 100, 150, 200]:
+        ty = py1 - (tk / ymax) * (py1 - py0)
+        c.hline(px0, px1, ty, color=t.rule, width=1.0)
+        c.text(px0 - 10, ty, str(tk), 12, color=t.muted, align="right", valign="middle")
+
+    groups = [
+        ("Short (128 tok)", [207.0, 144.7, 75.2, 57.8, 43.5]),
+        ("4K Context", [168.4, 124.2, 73.2, 46.2, 40.6]),
+        ("16K Context", [150.0, 118.4, 67.8, 52.1, 39.1]),
+    ]
+    gcols = [t.accent, t.accent_2, t.comp_1, t.comp_2, t.comp_3]
+    gw = (px1 - px0) / len(groups)
+    bw = 26
+    bgap = 7
+    for gi, (gname, vals) in enumerate(groups):
+        gx_center = px0 + gw * (gi + 0.5)
+        total_w = len(vals) * bw + (len(vals) - 1) * bgap
+        sx = gx_center - total_w / 2
+        for bi, val in enumerate(vals):
+            x0 = sx + bi * (bw + bgap)
+            bh = (val / ymax) * (py1 - py0)
+            c.rect(x0, py1 - bh, x0 + bw, py1, fill=gcols[bi])
+            c.text(
+                x0 + bw / 2,
+                py1 - bh - 18,
+                f"{val:.0f}",
+                12,
+                weight="Bold" if bi == 0 else "Regular",
+                color=t.accent if bi == 0 else t.sub,
+                align="center",
+            )
+        c.text(gx_center, py1 + 12, gname, 13.5, weight="Medium", color=t.sub, align="center")
+
+    c.vline(mid, y, h - 104, color=t.rule, width=1.0)
+
+    # Right top: 16K TTFT horizontal bars
+    rx0, rx1 = mid + 34, w - pad
+    c.text(rx0, y, "16K CONTEXT TTFT (SECONDS · LOWER IS BETTER)", 13.5, weight="Bold", color=t.ink)
+    ty = y + 36
+    ttft_rows = [
+        ("Inferrax (ord / DF2 / DSpark)", 5.27, "5.12–5.55s", t.accent, True),
+        ("Apple MLX (mlx_vlm)", 11.51, "11.51s", t.comp_2, False),
+        ("LM Studio", 21.16, "21.16s (4.0× slower)", t.comp_3, False),
+    ]
+    tb0, tb1 = rx0 + 225, rx1 - 140
+    for lbl, val, s, col, is_inf in ttft_rows:
+        c.text(rx0, ty + 3, lbl, 13.5, weight="Semibold" if is_inf else "Regular", color=t.ink if is_inf else t.sub)
+        wbar = (val / 22.5) * (tb1 - tb0)
+        c.rect(tb0, ty + 3, tb1, ty + 21, fill=t.track)
+        c.rect(tb0, ty + 3, tb0 + wbar, ty + 21, fill=col)
+        c.text(rx1, ty + 3, s, 13.5, weight="Bold" if is_inf else "Regular", color=t.accent if is_inf else t.sub, align="right")
+        ty += 38
+
+    ty += 22
+    c.hline(rx0, rx1, ty, color=t.rule, width=1.0)
+    ty += 22
+
+    # Right bottom: Peak Memory at 16K + 8 GB cap
+    c.text(rx0, ty, "PEAK MEMORY AT 16K CONTEXT (GiB · LOWER IS BETTER)", 13.5, weight="Bold", color=t.ink)
+    ty += 36
+    mem_rows = [
+        ("Inferrax 8G cap (4K, fits 16G Mac)", 10.0, "10.0 GiB", t.accent_2, True),
+        ("Inferrax + DFlash2 (INT8 KV)", 18.0, "18.0 GiB (2.6× less)", t.accent, True),
+        ("Inferrax + DFlash2 (FP16 KV)", 19.0, "19.0 GiB", t.accent_2, True),
+        ("LM Studio", 19.0, "19.0 GiB", t.comp_2, False),
+        ("Apple MLX (mlx_vlm)", 46.0, "46.0 GiB", t.alert, False),
+    ]
+    for lbl, val, s, col, is_inf in mem_rows:
+        c.text(rx0, ty + 3, lbl, 13.5, weight="Semibold" if is_inf else "Regular", color=t.ink if is_inf else t.sub)
+        wbar = (val / 48.0) * (tb1 - tb0)
+        c.rect(tb0, ty + 3, tb1, ty + 21, fill=t.track)
+        c.rect(tb0, ty + 3, tb0 + wbar, ty + 21, fill=col)
+        c.text(rx1, ty + 3, s, 13.5, weight="Bold" if is_inf else "Regular", color=col if col in (t.accent, t.alert) else t.sub, align="right")
+        ty += 36
+
+    c.footer([
+        "Inferrax + DFlash2 reaches 207 tok/s short (4.76× MLX / 3.58× LM Studio) and 150 tok/s at 16K; native DSpark boots in 0.43s and hits 148 tok/s (512 tok).",
+        "Cross-engine fidelity vs mlx_vlm (64 full-vocab 200,058-token steps): 0.00235 FP16 / 0.00548 INT8 KLD, 100.0% Top-1 on both.",
+    ])
+    c.save(f"bench-inkling2-{t.name}.png")
+
+
+# ---------------------------------------------------------------------------
+# 8. Mistral 5 95B-A7B (Bounded Residency + 4K->104K Long Context)
+# ---------------------------------------------------------------------------
+def render_mistral5(t: Theme) -> None:
+    w, h = 1520, 740
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Mistral 5 95B-A7B — Bounded Residency in 23 GiB & 104K Context",
+        "46.55 GiB MoE (512 experts/layer, 10 active) · MXFP4 shared + SLRU GPU slabs + native MTP · 0 B swap",
+    )
+
+    mid = w // 2 + 20
+    # Left: Memory vs Decode table-bars against 36 GiB Mac GPU ceiling
+    lx0, lx1 = pad, mid - 34
+    c.text(lx0, y, "PEAK PHYSICAL MEMORY VS 36 GiB MAC CEILING", 13.5, weight="Bold", color=t.ink)
+    c.text(lx0, y + 22, "Fits 24–36 GiB Macs cleanly; full load overflows and swaps on 64 GiB", 13, color=t.sub)
+
+    bx0, bx1 = lx0 + 215, lx1 - 155
+    by = y + 66
+    max_g = 50.0
+    # 27 GiB M5 Pro 36G wired GPU ceiling dashed guide
+    cap_x = bx0 + (27.0 / max_g) * (bx1 - bx0)
+    c.vline(cap_x, by - 14, by + 5 * 62 + 12, color=t.alert, width=1.5, dashed=True)
+    c.text(cap_x + 6, by - 16, "36G Mac wired cap (~27 GiB)", 12, weight="Semibold", color=t.alert)
+
+    mem_rows = [
+        ("Inferrax 28G warm", "160.1 tok/s · 0 B swap", 24.95, t.accent, True),
+        ("Inferrax 19G (32–36G Mac)", "91.1 tok/s · 0 B swap", 23.19, t.accent, True),
+        ("Inferrax 16G tight", "52.8 tok/s · 0 B swap", 20.32, t.accent_2, True),
+        ("Inferrax 12G ultra", "25.5 tok/s · 0 B swap", 16.08, t.accent_2, True),
+        ("Apple MLX (full load)", "58.8 tok/s · +5.2G swap", 42.62, t.comp_2, False),
+        ("Checkpoint on disk", "LM Studio refused @ 55%", 46.55, t.comp_3, False),
+    ]
+    for lbl, sub, gb, col, is_inf in mem_rows:
+        c.text(lx0, by + 2, lbl, 14.5, weight="Semibold" if is_inf else "Regular", color=t.ink if is_inf else t.sub)
+        c.text(lx0, by + 22, sub, 12, color=t.muted)
+        bw = (gb / max_g) * (bx1 - bx0)
+        c.rect(bx0, by + 6, bx1, by + 26, fill=t.track)
+        c.rect(bx0, by + 6, bx0 + bw, by + 26, fill=col)
+        c.text(lx1, by + 7, f"{gb:.1f} GiB", 14.5, weight="Bold" if is_inf else "Medium", color=t.accent if col == t.accent else (t.ink if is_inf else t.sub), align="right")
+        by += 62
+
+    c.vline(mid, y, h - 100, color=t.rule, width=1.0)
+
+    # Right: Long-Context 4K -> 104K Prefill (flat DSA sparse attention!)
+    rx0, rx1 = mid + 34, w - pad
+    c.text(rx0, y, "4K–104K PREFILL THROUGHPUT (19 GiB CAP, 0 B SWAP)", 13.5, weight="Bold", color=t.ink)
+    c.text(rx0, y + 22, "DSA sparse indexer keeps prefill flat at 1,437–1,585 tok/s to 104K", 13, color=t.sub)
+
+    px0, px1 = rx0 + 54, rx1 - 16
+    py0, py1 = y + 70, y + 325
+    ymax = 1800.0
+    xs_lbl = ["3.5K", "13.9K", "27.9K", "56.1K", "103.6K"]
+    xs = [px0 + i * (px1 - px0) / (len(xs_lbl) - 1) for i in range(len(xs_lbl))]
+    for tk in [0, 600, 1200, 1800]:
+        ty = py1 - (tk / ymax) * (py1 - py0)
+        c.hline(px0, px1, ty, color=t.rule, width=1.0)
+        c.text(px0 - 10, ty, f"{tk:,}", 12, color=t.muted, align="right", valign="middle")
+    for lx, cl in zip(xs, xs_lbl):
+        c.text(lx, py1 + 10, cl, 12.5, weight="Medium", color=t.sub, align="center")
+
+    pp_vals = [1437.2, 1537.1, 1557.3, 1584.7, 1532.4]
+    pts = [(xs[i], py1 - (pp_vals[i] / ymax) * (py1 - py0)) for i in range(len(pp_vals))]
+    c.line(pts, t.accent, width=3.0)
+    for i, (px, py) in enumerate(pts):
+        c.dot(px, py, 4.2, t.accent, ring=t.bg, ring_w=2.0)
+        al = "left" if i == 0 else ("right" if i == len(pts) - 1 else "center")
+        dx = 6 if i == 0 else (-6 if i == len(pts) - 1 else 0)
+        c.text(px + dx, py - 24, f"{pp_vals[i]:,.0f}", 12.5, weight="Bold", color=t.accent, align=al)
+
+    # Compact decode & memory summary table below the right plot
+    sy = py1 + 48
+    c.hline(rx0, rx1, sy - 8, color=t.rule, width=1.0)
+    c.text(rx0, sy, "19 GiB CAP LONG-CONTEXT SUMMARY", 12, weight="Semibold", color=t.muted)
+    sy += 24
+    cols_x = [rx0, rx0 + 135, rx0 + 280, rx0 + 425, rx1]
+    headers = ["CONTEXT", "TTFT", "DECODE", "PEAK RAM", "SWAP"]
+    for i, hd in enumerate(headers):
+        c.text(cols_x[i], sy, hd, 11.5, weight="Semibold", color=t.muted, align="left" if i == 0 else "right")
+    sy += 22
+    for ctx_s, ttft_s, tg_s, ram_s in [
+        ("3.5K", "2.41 s", "40.8 tok/s", "23.7 GiB"),
+        ("27.9K", "17.94 s", "58.2 tok/s", "24.9 GiB"),
+        ("103.6K", "67.61 s", "59.4 tok/s", "28.1 GiB"),
+    ]:
+        c.text(cols_x[0], sy, ctx_s, 13, weight="Medium", color=t.ink)
+        c.text(cols_x[1], sy, ttft_s, 13, color=t.sub, align="right")
+        c.text(cols_x[2], sy, tg_s, 13, weight="Semibold", color=t.accent, align="right")
+        c.text(cols_x[3], sy, ram_s, 13, color=t.ink, align="right")
+        c.text(cols_x[4], sy, "0 B", 13, color=t.sub, align="right")
+        sy += 22
+
+    c.footer([
+        "23.19 GiB profile breakdown: 2.27 GiB MXFP4 shared + native MTP/routers, 19.00 GiB SLRU expert slab pool, 1.92 GiB FP16 KV/GDP/arenas.",
+        "On the same 64 GiB M5 Max, Apple MLX full load peaked at 42.62 GiB (+5.20 GiB swap) and LM Studio refused to load at 55% (48.9 GB > 37.0 GB ceiling).",
+    ])
+    c.save(f"bench-mistral5-{t.name}.png")
+
+
+# ---------------------------------------------------------------------------
+# 9. Full-Vocabulary Quantization Fidelity (KLD Pareto + Metrics)
+# ---------------------------------------------------------------------------
+def render_kld(t: Theme) -> None:
+    w, h = 1520, 720
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Full-Vocabulary Quantization Fidelity (KL Divergence vs True BF16)",
+        "261 steps in f64 log_softmax on Qwen3.5-9B-BF16 (Apple MLX BF16 reference, PPL 8.943) + cross-engine fidelity",
+    )
+
+    mid = w // 2 - 20
+    # Left: Log-scale KLD vs Warm Decode Pareto curve
+    lx0, lx1 = pad, mid - 30
+    c.text(lx0, y, "SPEED VS MEAN KLD (LEFT & UP IS BETTER)", 13.5, weight="Bold", color=t.ink)
+    c.text(lx0, y + 22, "Routers, norms, and 4-bit lm_head remain at native precision", 13, color=t.sub)
+
+    px0, px1 = lx0 + 48, lx1 - 24
+    py0, py1 = y + 66, h - 122
+    log_min, log_max = math.log10(0.0002), math.log10(0.45)
+    ymin, ymax = 20.0, 80.0
+
+    def x_of(kld: float) -> float:
+        return px0 + (math.log10(kld) - log_min) / (log_max - log_min) * (px1 - px0)
+
+    def y_of(tps: float) -> float:
+        return py1 - (tps - ymin) / (ymax - ymin) * (py1 - py0)
+
+    for tk in [20, 40, 60, 80]:
+        ty = y_of(tk)
+        c.hline(px0, px1, ty, color=t.rule, width=1.0)
+        c.text(px0 - 10, ty, f"{tk}", 12, color=t.muted, align="right", valign="middle")
+    for xk, xlbl in [(0.0004, "0.0004"), (0.001, "0.001"), (0.01, "0.01"), (0.05, "0.05"), (0.25, "0.25")]:
+        tx = x_of(xk)
+        c.vline(tx, py0, py1, color=t.rule, width=1.0)
+        c.text(tx, py1 + 10, xlbl, 12, color=t.muted, align="center")
+
+    # Apple MLX BF16 reference horizontal baseline
+    ref_y = y_of(26.2)
+    c.hline(px0, px1, ref_y, color=t.comp_2, width=1.6, dashed=True)
+    c.text(px1, ref_y - 18, "Apple MLX BF16: 26.2 tok/s", 12, weight="Medium", color=t.sub, align="right")
+
+    pareto = [
+        ("native", 0.00043, 27.1, 10, -22, "left"),
+        ("int8-row", 0.00138, 54.3, 0, -24, "center"),
+        ("mxfp8", 0.00415, 56.1, 10, 10, "left"),
+        ("nvfp4", 0.04895, 71.1, 0, -24, "center"),
+        ("mxfp4", 0.07928, 65.8, 0, 12, "center"),
+        ("int4-row", 0.24249, 65.6, 0, -24, "right"),
+    ]
+    # Connect frontier (native -> int8-row -> mxfp8 -> nvfp4)
+    fpts = [(x_of(k), y_of(s)) for _, k, s, _, _, _ in pareto[:4]]
+    c.line(fpts, t.accent, width=2.8)
+    for idx, (lbl, kld, tps, dx, dy, al) in enumerate(pareto):
+        px, py = x_of(kld), y_of(tps)
+        col = t.accent if idx < 4 else t.comp_2
+        c.dot(px, py, 5.0 if idx < 4 else 4.2, col, ring=t.bg, ring_w=2.0)
+        c.text(px + dx, py + dy, f"{lbl} ({tps:.1f})", 12.5, weight="Bold" if idx == 3 else "Medium", color=col if idx == 3 else t.ink, align=al)
+
+    c.vline(mid, y, h - 100, color=t.rule, width=1.0)
+
+    # Right top: Clean hairline table for Qwen3.5-9B BF16
+    rx0, rx1 = mid + 32, w - pad
+    c.text(rx0, y, "QWEN3.5-9B-BF16 EXACT METRICS VS APPLE MLX BF16", 13.5, weight="Bold", color=t.ink)
+    ty = y + 32
+    cols = [rx0, rx0 + 185, rx0 + 295, rx0 + 415, rx0 + 555, rx1]
+    for i, hd in enumerate(["FORMAT", "PEAK RAM", "DECODE", "MEAN KLD", "TOP-1 / TOP-5", "PPL"]):
+        c.text(cols[i], ty, hd, 11.5, weight="Semibold", color=t.muted, align="left" if i == 0 else "right")
+    ty += 22
+    c.hline(rx0, rx1, ty, color=t.rule, width=1.2)
+    ty += 10
+
+    trows = [
+        ("Apple MLX BF16 (ref)", "—", "26.2", "0.00000", "100 / 100%", "8.943", False),
+        ("native (BF16)", "15.2 GiB", "27.1", "0.00043", "98.5 / 100%", "8.958", False),
+        ("int8-row", "8.8 GiB", "54.3", "0.00138", "98.5 / 100%", "8.996", True),
+        ("mxfp8", "9.0 GiB", "56.1", "0.00415", "98.1 / 100%", "9.009", False),
+        ("nvfp4 (native head)", "5.9 GiB", "71.1", "0.04895", "90.8 / 99.6%", "9.195", True),
+        ("mxfp4 (native head)", "5.7 GiB", "65.8", "0.07928", "88.9 / 100%", "10.060", False),
+        ("int4-row (native head)", "5.5 GiB", "65.6", "0.24249", "79.7 / 96.9%", "11.890", False),
+    ]
+    for fmt, ram, tps, kld, acc, ppl, hi in trows:
+        if hi:
+            c.rect(rx0 - 6, ty - 3, rx1 + 6, ty + 25, fill=t.accent_soft)
+        col_main = t.accent if hi else t.ink
+        c.text(cols[0], ty + 2, fmt, 13.5, weight="Semibold" if hi else "Regular", color=col_main)
+        c.text(cols[1], ty + 2, ram, 13.5, color=t.sub, align="right")
+        c.text(cols[2], ty + 2, tps, 13.5, weight="Bold" if hi else "Medium", color=col_main, align="right")
+        c.text(cols[3], ty + 2, kld, 13.5, color=col_main if hi else t.sub, align="right", mono=True)
+        c.text(cols[4], ty + 2, acc, 13.5, color=t.sub, align="right")
+        c.text(cols[5], ty + 2, ppl, 13.5, color=t.sub, align="right")
+        ty += 31
+
+    # Right bottom: Cross-Engine Fidelity summary across 4-bit checkpoints
+    ty += 22
+    c.hline(rx0, rx1, ty, color=t.rule, width=1.2)
+    ty += 18
+    c.text(rx0, ty, "CROSS-ENGINE FIDELITY ON 4-BIT CHECKPOINTS VS APPLE MLX", 13, weight="Bold", color=t.ink)
+    ty += 28
+    for m_name, kld_s, top1_s in [
+        ("Muse Glimmer 1.5 30B (FP16 / INT8 KV)", "0.00001 / 0.00016", "100.0% / 98.4% Top-1"),
+        ("Inkling-2-Mini (FP16 / INT8 KV)", "0.00235 / 0.00548", "100.0% / 100.0% Top-1"),
+        ("Qwen4-35B-A3B (FP32 / FP16 KV vs MLX FP32)", "0.01862 / 0.02029", "94.3% / 93.1% Top-1"),
+        ("Apple MLX default BF16 on Qwen4-4bit", "0.06750 (3.3× higher)", "90.4% Top-1"),
+    ]:
+        is_mlx = m_name.startswith("Apple MLX")
+        c.text(rx0, ty, m_name, 13, weight="Medium" if not is_mlx else "Regular", color=t.ink if not is_mlx else t.muted)
+        c.text(rx0 + 515, ty, kld_s, 13, weight="Semibold" if not is_mlx else "Regular", color=t.accent if not is_mlx else t.muted, align="right", mono=True)
+        c.text(rx1, ty, top1_s, 12.5, color=t.sub if not is_mlx else t.muted, align="right")
+        ty += 28
+
+    c.footer([
+        "Reproduce with: cargo run --release --locked --example quant_kld -- /path/to/checkpoint native,int8-row,mxfp8,nvfp4,mxfp4,int4-row 16384",
+        "Full FP32 residual streams, RMSNorm, softmax, and DeltaNet recurrence keep Inferrax 3.3×–3.6× closer to FP32 reference than default BF16 compute.",
+    ])
+    c.save(f"kld-summary-{t.name}.png")
+
+
+# ---------------------------------------------------------------------------
+# 10. Clean Architectural Pipeline Diagram (Zero Fake Code Boxes!)
+# ---------------------------------------------------------------------------
+def render_pipeline(t: Theme) -> None:
+    w, h = 1520, 440
+    c = Canvas(w, h, t)
+    pad = 56
+    y = c.header(
+        "Execution Architecture",
+        "Zero-Python Rust + Metal 4.1 NAX pipeline · bounded SLRU GPU slabs · zero-RAM persistent SSD prefix cache",
+        right_meta="Apple Silicon · Metal 4.1 / 3.2",
+    )
+
+    stages = [
+        ("01", "Zero-Eager Storage", [
+            "Read-only SafeTensors mmap",
+            "Pre-packed .rax & HF Hub pull",
+            "On-load MXFP4 / NVFP4 / INT8",
+            "Zero eager routed-expert loads",
+        ]),
+        ("02", "Route-Only & Async I/O", [
+            "~0.8 ms Metal top-k router pass",
+            "Overlapped NVMe expert prefetch",
+            "Single-pass NAX MoE prefill",
+            "SSD-streamed Engram tables",
+        ]),
+        ("03", "Bounded SLRU + SSD KV", [
+            "Hard-capped GPU slab pool",
+            "Ghost-LFU-SLRU eviction",
+            "Zero-RAM lazy SSD KV cache",
+            "CRC32C + atomic 0o600 writes",
+        ]),
+        ("04", "Metal 4.1 NAX + Spec", [
+            "MTL4 concurrent OpsTape",
+            "Fused NAX & 4-row SIMD decode",
+            "DFlash2 tree & native DSpark",
+            "100% bit-exact target verify",
+        ]),
+    ]
+
+    gap = 38
+    box_w = (w - 2 * pad - 3 * gap) / 4
+    box_y0 = y + 12
+    box_y1 = h - 78
+
+    for i, (num, stitle, bullets) in enumerate(stages):
+        x0 = pad + i * (box_w + gap)
+        x1 = x0 + box_w
+
+        # Minimal top accent stripe + subtle flat surface (no heavy borders, no glow)
+        c.rect(x0, box_y0, x1, box_y1, fill=t.band)
+        c.rect(x0, box_y0, x1, box_y0 + 3.5, fill=t.accent if i in (2, 3) else t.rule_strong)
+
+        c.text(x0 + 20, box_y0 + 20, num, 13, weight="Bold", color=t.accent, mono=True)
+        c.text(x0 + 50, box_y0 + 18, stitle, 17, weight="Bold", color=t.ink)
+        c.hline(x0 + 20, x1 - 20, box_y0 + 50, color=t.rule, width=1.0)
+
+        by = box_y0 + 66
+        for b in bullets:
+            c.rect(x0 + 20, by + 7, x0 + 25, by + 12, fill=t.accent)
+            c.text(x0 + 34, by, b, 14, weight="Regular", color=t.sub)
+            by += 32
+
+        # Clean geometric arrow to next stage
+        if i < len(stages) - 1:
+            ay = (box_y0 + box_y1) / 2
+            ax0, ax1 = x1 + 6, x1 + gap - 8
+            c.hline(ax0, ax1, ay, color=t.muted, width=2.0)
+            c.line([(ax1 - 7, ay - 6), (ax1, ay), (ax1 - 7, ay + 6)], color=t.muted, width=2.0)
+
+    c.footer([
+        "Supports DeepSeek-V4.1/V3, Muse Glimmer 1.0/1.5, Inkling-2/Mini, Mistral 5 95B-A7B, Qwen4 MoE, and Qwen3.5 with Metal 3.2 fallback.",
+    ])
+    c.save(f"pipeline-{t.name}.png")
+
+
+def main() -> None:
+    generators = [
+        render_overview,
+        render_ssd_cache,
+        render_deepseek,
+        render_muse,
+        render_qwen4,
+        render_qwen4_caps,
+        render_inkling2,
+        render_mistral5,
+        render_kld,
+        render_pipeline,
+    ]
+    for theme in (LIGHT, DARK):
+        for fn in generators:
+            fn(theme)
+    print(f"Rendered {len(generators) * 2} editorial PNG charts into {OUT}")
 
 
 if __name__ == "__main__":
-    import sys
-    only = sys.argv[1] if len(sys.argv) > 1 else None
-    if only == "long-context":
-        build_long_context_pngs()
-    else:
-        build_speedup_gifs()
-        build_pipeline_pngs()
-        build_memory_pngs()
-        build_hud_gif()
-        build_kld_gifs()
-        build_long_context_pngs()
-    for p in sorted(OUT.glob("*")):
-        if p.suffix in (".png", ".gif"):
-            print(f"{p.name:24s} {p.stat().st_size / 1024:6.1f} KB")
+    main()
