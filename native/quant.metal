@@ -1416,6 +1416,220 @@ kernel void quant_apply_m5_clamp_f32_to_f16(device const float *src [[buffer(0)]
 }
 
 // ============================================================================
+// 3b. HARDWARE SIMDGROUP_MATRIX (Metal 3.1+ / Apple7-10) 64x64 TILED GEMM
+//     - Zero emulated Metal 4 matmul2d; uses native simdgroup_half8x8 AMX/MMA
+//       on M1/M2/M3/M4 (macOS 15/26/27) and Metal 3.2 fallback for all 12 formats!
+//     - 16 KB total threadgroup memory (A_tg[64x64] + W_tg[64x64], reused as
+//       float C_tg[64x64] in epilogue) -> 2-3 resident TGs per GPU core.
+//     - Directly loads FP16 or FP32 activations and optionally fuses clamp + f16 out.
+// ============================================================================
+#if __METAL_VERSION__ >= 310
+
+template <int FMT>
+inline void quant_m3_gemm_64x64_impl(device const uchar *A,
+                                     device const uchar *W,
+                                     device const uchar *S,
+                                     device const uchar *B,
+                                     device uchar *C,
+                                     constant QuantMatParams &p,
+                                     threadgroup half *smem,
+                                     uint2 tgid, uint tid) {
+    if (quant_stopped(p)) return;
+    uint m0 = tgid.y * 64u;
+    uint n0 = tgid.x * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    uint m_rem = min(64u, p.M - m0);
+    uint n_rem = min(64u, p.N - n0);
+    uint K = p.K;
+
+    // 16 KB: A_tg[4096] + W_tg[4096], reused as float C_tg[4096] in epilogue
+    threadgroup half *A_tg = smem;
+    threadgroup half *W_tg = smem + 4096;
+
+    uint sg = tid >> 5;
+    uint sg_m = (sg >> 1) * 32u;
+    uint sg_n = (sg & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < 4u; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0u; in < 4u; ++in) {
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    uint a_rbase = tid >> 2;  // 0..31
+    uint a_chunk = tid & 3u;  // 0..3 (16 elems = 4 x half4)
+    uint w_rbase = tid >> 3;  // 0..15
+    uint w_cgrp  = tid & 7u;  // 0..7 (8 elems/grp -> 64 elems)
+    ulong w_stride = quant_row_stride_bytes<FMT>(K);
+    ulong s_stride = quant_scale_row_stride_bytes<FMT>(K);
+
+    for (uint k = 0u; k < K; k += 64u) {
+        // 1. Load A_tg[64][64] (coalesced half4 or float4->half4)
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint r = a_rbase + pass * 32u;
+            threadgroup half4 *dst = reinterpret_cast<threadgroup half4 *>(A_tg + r * 64u + a_chunk * 16u);
+            if (r < m_rem) {
+                ulong a_off = ulong(m0 + r) * K + k + a_chunk * 16u;
+                if (p.x_f16 != 0u) {
+                    device const half4 *src = reinterpret_cast<device const half4 *>(
+                        reinterpret_cast<device const half *>(A) + a_off);
+                    dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+                } else {
+                    device const float4 *src = reinterpret_cast<device const float4 *>(
+                        reinterpret_cast<device const float *>(A) + a_off);
+                    dst[0] = half4(src[0]); dst[1] = half4(src[1]); dst[2] = half4(src[2]); dst[3] = half4(src[3]);
+                }
+            } else {
+                dst[0] = half4(0.0h); dst[1] = half4(0.0h); dst[2] = half4(0.0h); dst[3] = half4(0.0h);
+            }
+        }
+
+        // 2. Cooperative dequant W_tg[64][64]
+        if constexpr (FMT == 6 || FMT == 8 || FMT == 10) {
+            // Fast 16-elem/thread coalesced uint2 + native FP16 scale path for 4-bit MX/NV formats:
+            // 2 passes instead of 4, 1 scale load per 16 weights, zero FP32 conversions.
+            uint c16 = a_chunk; // 0..3 -> 16-elem chunk in [0..63]
+            uint wi = (k >> 4) + c16;
+            uint si = (FMT == 10) ? wi : ((k >> 5) + (c16 >> 1));
+            #pragma clang loop unroll(full)
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint r = a_rbase + pass * 32u;
+                threadgroup half4 *wdst = reinterpret_cast<threadgroup half4 *>(W_tg + r * 64u + c16 * 16u);
+                if (r < n_rem) {
+                    uint row = n0 + r;
+                    uint2 pk = reinterpret_cast<device const uint2 *>(W + ulong(row) * w_stride)[wi];
+                    uchar sb = S[ulong(row) * s_stride + si];
+                    half sc = (FMT == 10) ? quant_decode_fp8_e4m3(sb) : half(quant_ue8m0_to_float(sb));
+                    half4 v0, v1, v2, v3;
+                    quant_q512_unpack16_h4<FMT>(pk, v0, v1, v2, v3);
+                    wdst[0] = v0 * sc;
+                    wdst[1] = v1 * sc;
+                    wdst[2] = v2 * sc;
+                    wdst[3] = v3 * sc;
+                } else {
+                    wdst[0] = half4(0.0h); wdst[1] = half4(0.0h);
+                    wdst[2] = half4(0.0h); wdst[3] = half4(0.0h);
+                }
+            }
+        } else {
+            uint g = (k >> 3) + w_cgrp;
+            #pragma clang loop unroll(full)
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint r = w_rbase + pass * 16u;
+                threadgroup half4 *wdst = reinterpret_cast<threadgroup half4 *>(W_tg + r * 64u + w_cgrp * 8u);
+                if (r < n_rem) {
+                    uint row = n0 + r;
+                    device const uchar *w_row = W + ulong(row) * w_stride;
+                    device const uchar *s_row = S + ulong(row) * s_stride;
+                    device const uchar *b_row = B + ulong(row) * s_stride;
+                    uint4 raw = quant_fetch8<FMT>(w_row, g);
+                    float4 lo, hi;
+                    quant_unpack8_f32<FMT>(raw, s_row, b_row, g, lo, hi);
+                    wdst[0] = half4(lo);
+                    wdst[1] = half4(hi);
+                } else {
+                    wdst[0] = half4(0.0h);
+                    wdst[1] = half4(0.0h);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Hardware 8x8 simdgroup MMA across BK=64
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 a[4], b[4];
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < 4u; ++im) {
+                simdgroup_load(a[im], A_tg + (sg_m + im * 8u) * 64u + kk, 64u);
+            }
+            #pragma clang loop unroll(full)
+            for (uint in = 0u; in < 4u; ++in) {
+                simdgroup_load(b[in], W_tg + (sg_n + in * 8u) * 64u + kk, 64u, ulong2(0, 0), true);
+            }
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < 4u; ++im) {
+                #pragma clang loop unroll(full)
+                for (uint in = 0u; in < 4u; ++in) {
+                    simdgroup_multiply_accumulate(acc[im][in], a[im], b[in], acc[im][in]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 4. Epilogue: stage acc -> C_tg (reusing smem), apply row/tensor scale & clamp, store C
+    threadgroup float *C_tg = reinterpret_cast<threadgroup float *>(smem);
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < 4u; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0u; in < 4u; ++in) {
+            simdgroup_store(acc[im][in], C_tg + (sg_m + im * 8u) * 64u + (sg_n + in * 8u), 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 4096u; idx += 128u) {
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        if (r < m_rem && c < n_rem) {
+            uint col = n0 + c;
+            float v = C_tg[idx];
+            if constexpr (FMT == 3 || FMT == 9 || FMT == 11) {
+                v *= reinterpret_cast<device const float *>(S)[col];
+            } else if constexpr (FMT == 10) {
+                v *= p.tensor_scale;
+            }
+            v = quant_maybe_clamp(v, p.clamp_scale);
+            quant_store_y(C, ulong(m0 + r) * p.N + col, v, p.out_f16);
+        }
+    }
+}
+
+#define DEF_M3_GEMM_DENSE(NAME, FMT) \
+kernel void NAME(device const uchar *A [[buffer(0)]], device const uchar *W [[buffer(1)]], \
+                 device uchar *C [[buffer(2)]], constant QuantMatParams &p [[buffer(3)]], \
+                 uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup half smem[8192]; \
+    quant_m3_gemm_64x64_impl<FMT>(A, W, W, W, C, p, smem, tgid, tid); \
+}
+
+#define DEF_M3_GEMM_SCALED(NAME, FMT) \
+kernel void NAME(device const uchar *A [[buffer(0)]], device const uchar *W [[buffer(1)]], \
+                 device const uchar *S [[buffer(2)]], device uchar *C [[buffer(3)]], \
+                 constant QuantMatParams &p [[buffer(4)]], \
+                 uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup half smem[8192]; \
+    quant_m3_gemm_64x64_impl<FMT>(A, W, S, S, C, p, smem, tgid, tid); \
+}
+
+#define DEF_M3_GEMM_AFFINE(NAME, FMT) \
+kernel void NAME(device const uchar *A [[buffer(0)]], device const uchar *W [[buffer(1)]], \
+                 device const uchar *S [[buffer(2)]], device const uchar *B [[buffer(3)]], \
+                 device uchar *C [[buffer(4)]], constant QuantMatParams &p [[buffer(5)]], \
+                 uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup half smem[8192]; \
+    quant_m3_gemm_64x64_impl<FMT>(A, W, S, B, C, p, smem, tgid, tid); \
+}
+
+DEF_M3_GEMM_DENSE (quant_m3_fp16_64x64,     0)
+DEF_M3_GEMM_DENSE (quant_m3_bf16_64x64,     1)
+DEF_M3_GEMM_AFFINE(quant_m3_int8_g64_64x64, 2)
+DEF_M3_GEMM_SCALED(quant_m3_int8_row_64x64, 3)
+DEF_M3_GEMM_SCALED(quant_m3_mxint8_64x64,   4)
+DEF_M3_GEMM_AFFINE(quant_m3_int4_g64_64x64, 5)
+DEF_M3_GEMM_SCALED(quant_m3_mxint4_64x64,   6)
+DEF_M3_GEMM_SCALED(quant_m3_mxfp8_64x64,    7)
+DEF_M3_GEMM_SCALED(quant_m3_mxfp4_64x64,    8)
+DEF_M3_GEMM_SCALED(quant_m3_nvfp8_64x64,    9)
+DEF_M3_GEMM_SCALED(quant_m3_nvfp4_64x64,    10)
+DEF_M3_GEMM_SCALED(quant_m3_int4_row_64x64, 11)
+#endif
+
+// ============================================================================
 // 4. METAL 4.1 NAX HARDWARE MATMUL2D & FUSED SwiGLU KERNELS (M >= 1..2048+)
 //    - Supports Split-K via tgid.z (saturates all 40 M5 Max cores on small N!)
 //    - Hardware multi-plane tensor_blockwise for MXFP4/MXFP8/MXINT4/MXINT8

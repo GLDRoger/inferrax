@@ -120,13 +120,17 @@ static id<MTLComputePipelineState> quant_get_pso(EmlxLinear *linear, NSString *n
         id<MTLComputePipelineState> cached = linear->quant_psos[key];
         if (cached) return cached;
         id<MTLFunction> fn = nil;
+        id<MTLLibrary> lib = (!m_tile && [name hasPrefix:@"quant_m3_"] && linear->nax_library)
+            ? linear->nax_library
+            : linear->library;
         if (m_tile) {
             MTLFunctionConstantValues *vals = [MTLFunctionConstantValues new];
             [vals setConstantValue:&m_tile type:MTLDataTypeUInt atIndex:2];
             [vals setConstantValue:&x_f16 type:MTLDataTypeBool atIndex:3];
-            fn = [linear->library newFunctionWithName:name constantValues:vals error:nil];
+            fn = [lib newFunctionWithName:name constantValues:vals error:nil];
         } else {
-            fn = [linear->library newFunctionWithName:name];
+            fn = [lib newFunctionWithName:name];
+            if (!fn && lib != linear->library) fn = [linear->library newFunctionWithName:name];
         }
         if (!fn) return nil;
         id<MTLComputePipelineState> pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:nil];
@@ -514,6 +518,53 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
 
 simt_fallback:
     if (force_mode == 2) return false;
+    // Hardware Metal 3.1+ simdgroup_matrix 64x64 tiled GEMM for prefill / large-M on
+    // pre-M5 Apple Silicon (M1-M4 on macOS 15/26/27) and Metal 3.2 fallback!
+    // Reuses every weight tile across 64 tokens via native AMX/simdgroup_half8x8 MMA
+    // without touching emulated Metal 4 matmul2d. (force_mode == 3 forces this path for tests.)
+    if ((force_mode == 3 || (force_mode == 0 && inputs >= 16u && rows >= 16u)) &&
+        cols >= 64u && (cols % 64u) == 0u) {
+        NSString *m3_name = nil;
+        switch (fmt) {
+            case QuantFmtFp16:       m3_name = @"quant_m3_fp16_64x64"; break;
+            case QuantFmtBf16:       m3_name = @"quant_m3_bf16_64x64"; break;
+            case QuantFmtInt8Affine: m3_name = @"quant_m3_int8_g64_64x64"; break;
+            case QuantFmtInt8Row:    m3_name = @"quant_m3_int8_row_64x64"; break;
+            case QuantFmtMxInt8:     m3_name = @"quant_m3_mxint8_64x64"; break;
+            case QuantFmtInt4Affine: m3_name = @"quant_m3_int4_g64_64x64"; break;
+            case QuantFmtMxInt4:     m3_name = @"quant_m3_mxint4_64x64"; break;
+            case QuantFmtMxFp8:      m3_name = @"quant_m3_mxfp8_64x64"; break;
+            case QuantFmtMxFp4:      m3_name = @"quant_m3_mxfp4_64x64"; break;
+            case QuantFmtNvFp8:      m3_name = @"quant_m3_nvfp8_64x64"; break;
+            case QuantFmtNvFp4:      m3_name = @"quant_m3_nvfp4_64x64"; break;
+            case QuantFmtInt4Row:    m3_name = @"quant_m3_int4_row_64x64"; break;
+            default: break;
+        }
+        id<MTLComputePipelineState> p_m3 = m3_name ? quant_get_pso(linear, m3_name, 0, false) : nil;
+        if (p_m3) {
+            QuantMatParams p = {inputs, rows, cols, x_f16, out_f16, 1u, tensor_scale, 1.0f, stop_addr, clamp_scale, 0u};
+            [enc setComputePipelineState:p_m3];
+            [enc setBuffer:x_buf offset:x_off atIndex:0];
+            [enc setBuffer:w_buf offset:w_off atIndex:1];
+            if (fmt == QuantFmtFp16 || fmt == QuantFmtBf16) {
+                [enc setBuffer:y_buf offset:y_off atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+            } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine) {
+                [enc setBuffer:w_buf offset:sc_off atIndex:2];
+                [enc setBuffer:w_buf offset:bi_off atIndex:3];
+                [enc setBuffer:y_buf offset:y_off atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+            } else {
+                [enc setBuffer:w_buf offset:sc_off atIndex:2];
+                [enc setBuffer:y_buf offset:y_off atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + 63u) / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return true;
+        }
+    }
+    if (force_mode == 3) return false;
     {
         bool use_k4 = (rows <= 1024u && cols >= 1024u && (cols % 1024u) == 0u &&
                        inputs <= (rows <= 512u ? 8u : 4u));

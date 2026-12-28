@@ -98,6 +98,8 @@ pub enum QuantDispatch {
     Simt = 1,
     /// Force Metal 4.1 NAX `matmul2d` kernels (fails if Metal 4.1 or shape alignment unavailable).
     Nax = 2,
+    /// Force Metal 3.1+ hardware `simdgroup_matrix` 64x64 tiled GEMM (pre-M5 / Metal 3.2 prefill path).
+    Simdgroup = 3,
 }
 
 /// 256-byte-aligned single-buffer plane offsets for one quantized weight matrix `[rows, cols]`.
@@ -1898,6 +1900,15 @@ mod tests {
                     0.005
                 };
                 assert!(err < tol, "{fmt:?} Auto M={m} rel_rmse={err:.5} (tol={tol})");
+            }
+
+            // 3. Explicit Metal 3.1+ hardware simdgroup_matrix 64x64 path (M1-M4 / Metal 3.2 prefill)
+            for &m in &[17usize, 64] {
+                let x = &x64[..m * cols];
+                let ref_y = cpu_matmul(x, &w_deq, m, rows, cols);
+                let got_y = engine.matmul_with_dispatch(&gpu, x, m, QuantDispatch::Simdgroup).unwrap();
+                let err = rel_rmse(&got_y, &ref_y);
+                assert!(err < 0.005, "{fmt:?} Simdgroup M={m} rel_rmse={err:.5}");
             }
         }
     }

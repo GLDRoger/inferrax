@@ -4748,6 +4748,17 @@ static bool m5_pf_q8_act(id<MTLComputeCommandEncoder> enc, EmlxM5PrefillArena *a
         }
         uint32_t qfmt = job->layout.quant_fmt - 1u;
         id<MTLBuffer> wb = (__bridge id<MTLBuffer>)job->packed;
+        // On non-NAX hardware (M1-M4 / Metal 3.2), fuse clamped squared ReLU + FP16 output
+        // directly into quant_m3_*_64x64 to avoid the scratch round-trip and extra dispatch!
+        if (!quant_nax_supported_shape(a->linear, qfmt, (uint32_t)job->rows, job->layout.cols) &&
+            m >= 16u && job->rows >= 16u && job->layout.cols >= 64u && (job->layout.cols % 64u) == 0u) {
+            if (encode_quant_matmul_ex(a->linear, enc, qfmt, 1u, 1u,
+                                       x_h, x_off, wb, job->packed_offset, y_h, y_off,
+                                       job->layout.cols, (uint32_t)job->rows, m, job->layout.tensor_scale,
+                                       nil, 0, 0, 0u, 0u, clamp_scale)) {
+                return true;
+            }
+        }
         size_t tmp_bytes = quant_align256((size_t)m * job->rows * sizeof(float));
         size_t w_need = quant_work_bytes_needed(m, (uint32_t)job->rows, job->layout.cols);
         id<MTLBuffer> work = quant_ensure_scratch(a->linear, tmp_bytes + w_need);
