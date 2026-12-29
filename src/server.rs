@@ -4983,6 +4983,7 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+#[derive(Debug)]
 enum HttpReadErr {
     Closed,
     BadRequest(String),
@@ -10498,5 +10499,136 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(saw_dead, "peer close must be detected immediately via MSG_PEEK");
+    }
+
+    #[test]
+    fn fuzz_http_parser_and_all_tool_parsers_never_panic() {
+        // Deterministic corpus + mutation fuzzing of HTTP request parsing and every
+        // streaming tool-call / thinking protocol (XML, Mistral, Inkling, ATEM, DSML).
+        let mut seed = 0xdead_beef_1337_c0deu64;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        // 1) HTTP request parser fuzzing over loopback TCP (malformed headers, invalid UTF-8,
+        //    conflicting/huge Content-Length, truncated/bogus chunked encoding, trailers, Expect).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_corpus: &[&[u8]] = &[
+            b"",
+            b"\r\n\r\n",
+            b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: -5\r\n\r\n",
+            b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n",
+            b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n12345",
+            b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc",
+            b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Tr: 1\r\n\r\n",
+            b"POST /v1/chat/completions HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}",
+            b"\xff\xfe /bad HTTP/1.1\r\n\r\n",
+            b"GET\r\n\r\n",
+            b"GET /health?a=1&b=2 HTTP/1.1\r\nNoColonHeader\r\n\r\n",
+        ];
+        for (idx, &base) in http_corpus.iter().enumerate() {
+            for variant in 0..4usize {
+                let mut payload = base.to_vec();
+                if variant > 0 && !payload.is_empty() {
+                    let pos = (next() >> 32) as usize % payload.len();
+                    match variant {
+                        1 => payload.truncate(pos),
+                        2 => payload[pos] ^= ((next() >> 32) as u8) | 1,
+                        _ => payload.insert(pos, (next() >> 32) as u8),
+                    }
+                }
+                let mut client = TcpStream::connect(addr).unwrap();
+                let (mut server, _) = listener.accept().unwrap();
+                server.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+                let _ = client.write_all(&payload);
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                let res = read_http_request(&mut server);
+                if idx == 2 && variant == 0 {
+                    let req = res.expect("valid POST must succeed");
+                    assert_eq!(req.method, "POST");
+                    assert_eq!(req.path, "/v1/chat/completions");
+                    assert_eq!(req.body, b"{}");
+                } else if idx == 6 && variant == 0 {
+                    let req = res.expect("valid chunked POST must succeed");
+                    assert_eq!(req.body, b"{}");
+                }
+            }
+        }
+
+        // 2) Streaming parser + all 5 tool-call parsers across arbitrary multi-byte UTF-8 and chunk splits.
+        let tokens_pool: &[&str] = &[
+            "<think>", "</think>", "<tool_call>", "</tool_call>",
+            "<function=run>", "</function>", "<parameter=x>", "</parameter>",
+            "[TOOL_CALLS]", "<|content_invoke_tool_json|>", "<|end_message|>",
+            "<|start|>assistant to=self<|message|>", "<|start|>assistant to=user<|message|>",
+            "<|start|>assistant to=fs.read<|message|>", "<|eom|>", "<|eot|>",
+            "<atem:function_calls>", "</atem:function_calls>",
+            "<atem:invoke name=\"fn\">", "</atem:invoke>",
+            "<atem:parameter name=\"p\">", "</atem:parameter>",
+            "<\u{ff5c}DSML\u{ff5c}function_calls>", "</\u{ff5c}DSML\u{ff5c}function_calls>",
+            "<\u{ff5c}DSML\u{ff5c}invoke name=\"g\">", "</\u{ff5c}DSML\u{ff5c}invoke>",
+            "<\u{ff5c}DSML\u{ff5c}parameter name=\"k\" string=\"true\">", "</\u{ff5c}DSML\u{ff5c}parameter>",
+            "{\"name\":\"f\",\"arguments\":{\"a\":1}}", "[{\"name\":\"m\",\"arguments\":{}}]",
+            "hello", " \n\t ", "\"quoted\"", "\\escaped\\", "🚀日本語", "STOP", "<|", "</",
+        ];
+        let sentinels: &[Option<&str>] = &[None, Some("</think>"), Some(MUSE_HEADER_SENTINEL)];
+        for case in 0..240usize {
+            let n_parts = ((next() >> 32) as usize % 14) + 1;
+            let mut doc = String::new();
+            for _ in 0..n_parts {
+                let piece = tokens_pool[(next() >> 32) as usize % tokens_pool.len()];
+                if (next() & 7) == 0 && !piece.is_empty() {
+                    // Truncate piece at an arbitrary UTF-8 char boundary to stress partial tags!
+                    let chars: Vec<char> = piece.chars().collect();
+                    let cut = ((next() >> 32) as usize % chars.len()).max(1);
+                    for c in &chars[..cut] {
+                        doc.push(*c);
+                    }
+                } else {
+                    doc.push_str(piece);
+                }
+            }
+            let init = sentinels[case % sentinels.len()];
+            let stops = if case % 5 == 0 { vec!["STOP".to_owned()] } else { Vec::new() };
+            let mut p = StreamParser::new(format!("fz{case}"), stops, init, true);
+            let mut out = Vec::new();
+            let step = (case % 7) + 1;
+            let chars: Vec<char> = doc.chars().collect();
+            for chunk in chars.chunks(step) {
+                for &c in chunk {
+                    p.pending_text.push(c);
+                }
+                if p.drain(false, &mut out) {
+                    break;
+                }
+            }
+            let _ = p.drain(true, &mut out);
+            for ch in &out {
+                if let OutputChunk::ToolCall(tc) = ch {
+                    assert!(!tc.name.is_empty(), "emitted tool call with empty name on {doc:?}");
+                    assert!(
+                        serde_json::from_str::<Value>(&tc.arguments_json).is_ok(),
+                        "emitted invalid JSON arguments {:?} on {doc:?}",
+                        tc.arguments_json
+                    );
+                }
+            }
+            // Also hit direct parsers directly on the mutated string.
+            let mut seq = 0usize;
+            for tc in parse_tool_call_body(&doc, || { seq += 1; format!("x{seq}") }) {
+                assert!(serde_json::from_str::<Value>(&tc.arguments_json).is_ok());
+            }
+            for tc in parse_atem_tool_calls(&doc, None, || { seq += 1; format!("a{seq}") }) {
+                assert!(serde_json::from_str::<Value>(&tc.arguments_json).is_ok());
+            }
+            for tc in parse_dsml_tool_calls(&doc, || { seq += 1; format!("d{seq}") }) {
+                assert!(serde_json::from_str::<Value>(&tc.arguments_json).is_ok());
+            }
+        }
     }
 }

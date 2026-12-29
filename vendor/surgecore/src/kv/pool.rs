@@ -398,4 +398,124 @@ mod tests {
         assert_eq!(pool.num_free(), 5);
         pool.check().unwrap();
     }
+
+    #[test]
+    fn property_random_alloc_publish_touch_release_evict_preserves_invariants() {
+        let mut seed = 0x51a7_9b23_cafe_1049u64;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for &num_pages in &[2usize, 5, 16, 48] {
+            for &caching in &[false, true] {
+                let mut pool = PagePool::new(num_pages, caching).unwrap();
+                let mut held: Vec<u32> = Vec::new();
+                let mut shadow_ref = vec![0u32; num_pages];
+                let dp_opt = if num_pages >= 8 && num_pages.is_multiple_of(2) {
+                    Some(2i64)
+                } else {
+                    None
+                };
+
+                for step in 0..800usize {
+                    let op = (next() >> 32) % 100;
+                    if op < 30 {
+                        // Allocate 1..=4 pages (optionally restricted to a DP shard).
+                        let n = ((next() >> 32) as usize % 4) + 1;
+                        let range = dp_opt.and_then(|dp| {
+                            if (next() & 1) == 0 {
+                                pool.shard_range(Some((next() >> 32) as i64), Some(dp))
+                            } else {
+                                None
+                            }
+                        });
+                        let before_free = pool.free_order();
+                        match pool.get_new(n, range) {
+                            Ok(pages) => {
+                                assert_eq!(pages.len(), n);
+                                for &p in &pages {
+                                    assert_ne!(p, NULL_PAGE);
+                                    if let Some((lo, hi)) = range {
+                                        assert!(lo <= p && p < hi);
+                                    }
+                                    assert_eq!(shadow_ref[p as usize], 0);
+                                    shadow_ref[p as usize] = 1;
+                                    held.push(p);
+                                }
+                            }
+                            Err(_) => {
+                                // Failed allocation must leave pool completely unchanged.
+                                assert_eq!(pool.free_order(), before_free);
+                            }
+                        }
+                    } else if op < 50 && caching && !held.is_empty() {
+                        // Publish a held page under a bounded key/group space to trigger collisions & reuse.
+                        let idx = (next() >> 32) as usize % held.len();
+                        let p = held[idx];
+                        let key = ((next() >> 32) % 24) as PageKey;
+                        let group = ((next() >> 32) % 3) as u32;
+                        let was_published = pool.key_of(p).is_some();
+                        let res = pool.publish(p, key, group);
+                        assert_eq!(res.is_err(), was_published);
+                    } else if op < 70 && caching {
+                        // Lookup cached page and touch it if found (including revivals from free list!).
+                        let key = ((next() >> 32) % 24) as PageKey;
+                        let group = ((next() >> 32) % 3) as u32;
+                        let mut out = Vec::new();
+                        if pool.get_cached(key, &[group], None, &mut out) {
+                            pool.touch(&[out.clone()]);
+                            for p in out {
+                                shadow_ref[p as usize] += 1;
+                                held.push(p);
+                            }
+                        }
+                    } else if op < 92 && !held.is_empty() {
+                        // Release 1..=3 held pages (plus optional NULL_PAGE).
+                        let take = ((next() >> 32) as usize % 3 + 1).min(held.len());
+                        let mut batch = Vec::with_capacity(take + 1);
+                        if (next() & 7) == 0 {
+                            batch.push(NULL_PAGE);
+                        }
+                        for _ in 0..take {
+                            let idx = (next() >> 32) as usize % held.len();
+                            let p = held.swap_remove(idx);
+                            shadow_ref[p as usize] -= 1;
+                            batch.push(p);
+                        }
+                        pool.release(batch.into_iter()).unwrap();
+                    } else if op < 96 {
+                        // Adversarial underflow attempt: mix a live page + a ref_cnt==0 page; must be atomic!
+                        if let Some(&free_p) = pool.free_order().first() {
+                            let mut bad = Vec::new();
+                            if let Some(&live_p) = held.first() {
+                                bad.push(live_p);
+                            }
+                            bad.push(free_p);
+                            let before_refs = pool.refs();
+                            let before_free = pool.free_order();
+                            assert!(pool.release(bad.into_iter()).is_err());
+                            assert_eq!(pool.refs(), before_refs);
+                            assert_eq!(pool.free_order(), before_free);
+                        }
+                    } else {
+                        // Attempt reset: succeeds iff no non-null pages are held.
+                        let ok = pool.reset();
+                        assert_eq!(ok, held.is_empty());
+                    }
+
+                    pool.check().unwrap_or_else(|e| {
+                        panic!("invariant violated at num_pages={num_pages} caching={caching} step={step}: {e}")
+                    });
+                    assert_eq!(pool.refs(), shadow_ref[1..]);
+                }
+
+                // Drain all remaining held pages and verify clean reset.
+                pool.release(held.iter().copied()).unwrap();
+                held.clear();
+                assert!(pool.reset());
+                assert_eq!(pool.num_free(), num_pages - 1);
+                pool.check().unwrap();
+            }
+        }
+    }
 }
