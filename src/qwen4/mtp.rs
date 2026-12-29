@@ -614,7 +614,7 @@ impl Qwen4Mtp {
                     c,
                     &mut seq,
                     &xs,
-                    start_pos,
+                    &[start_pos],
                     s.eps,
                     i,
                     &[],

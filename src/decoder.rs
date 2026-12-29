@@ -700,6 +700,118 @@ impl Decoder<'_> {
             }).collect();
         }
         if matches!(first.state, State::Inkling2(_)) {
+            let all_ink = rows.len() >= 2
+                && rows.iter().all(|(d, _)| {
+                    std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::Inkling2(_))
+                });
+            if all_ink {
+                let mut out: Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> =
+                    Vec::with_capacity(rows.len());
+                let mut offset = 0usize;
+                while offset < rows.len() {
+                    let mut end_idx = offset;
+                    let mut sum = 0usize;
+                    while end_idx < rows.len() {
+                        let tlen = rows[end_idx].1.len();
+                        if end_idx > offset && sum + tlen > crate::inkling2::MAX_BATCH_TOKENS {
+                            break;
+                        }
+                        sum += tlen;
+                        end_idx += 1;
+                    }
+                    let slice = &mut rows[offset..end_idx];
+                    if slice.len() >= 2 && sum <= crate::inkling2::MAX_BATCH_TOKENS {
+                        let mut starts = Vec::with_capacity(slice.len());
+                        let mut submitted = Vec::with_capacity(slice.len());
+                        for (decoder, tokens) in slice.iter_mut() {
+                            match decoder.begin_chunk(tokens) {
+                                Ok(end) => {
+                                    starts.push(Ok(end - tokens.len()));
+                                    submitted.push(tokens.len() - 1);
+                                }
+                                Err(e) => {
+                                    starts.push(Err(e));
+                                    submitted.push(0);
+                                }
+                            }
+                        }
+                        if starts.iter().all(Result::is_ok) {
+                            let mut batch_rows: Vec<(&mut crate::inkling2::Inkling2, &[u32], usize)> =
+                                Vec::with_capacity(slice.len());
+                            for ((decoder, tokens), st) in slice.iter_mut().zip(&starts) {
+                                let State::Inkling2(ink) = &mut decoder.state else { unreachable!() };
+                                batch_rows.push((ink, *tokens, *st.as_ref().unwrap()));
+                            }
+                            match crate::inkling2::Inkling2::forward_batch_capturing(
+                                c,
+                                &mut batch_rows,
+                                capture_layers,
+                                true,
+                                true,
+                            ) {
+                                Ok(Some((all_ids, mut all_caps))) => {
+                                    for (i, (decoder, tokens)) in slice.iter_mut().enumerate() {
+                                        let start = *starts[i].as_ref().unwrap();
+                                        let target_ids = &all_ids[i];
+                                        let accepted = target_ids
+                                            .iter()
+                                            .zip(&tokens[1..])
+                                            .take_while(|(a, b)| a == b)
+                                            .count();
+                                        let keep = accepted + 1;
+                                        let mut cap = std::mem::take(&mut all_caps[i]);
+                                        if capture_layers.is_some() {
+                                            cap.truncate(keep);
+                                        }
+                                        if keep < tokens.len() {
+                                            let State::Inkling2(ink) = &mut decoder.state else { unreachable!() };
+                                            ink.set_linear_conv_rollback(start, keep);
+                                        }
+                                        decoder.finish_advance(start + keep);
+                                        out.push(Ok((target_ids[..keep].to_vec(), submitted[i], 0, cap)));
+                                    }
+                                    offset = end_idx;
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    for _ in 0..slice.len() {
+                                        out.push(Err(e.clone()));
+                                    }
+                                    offset = end_idx;
+                                    continue;
+                                }
+                            }
+                        }
+                        for ((decoder, tokens), st) in slice.iter_mut().zip(starts) {
+                            let res = st.and_then(|start| {
+                                let submitted = tokens.len() - 1;
+                                let State::Inkling2(s) = &mut decoder.state else { unreachable!() };
+                                let (ids, replayed, captured) =
+                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                decoder.finish_advance(start + ids.len());
+                                Ok((ids, submitted, replayed, captured))
+                            });
+                            out.push(res);
+                        }
+                    } else {
+                        for (decoder, tokens) in slice.iter_mut() {
+                            let res = decoder.begin_chunk(tokens).and_then(|end| {
+                                let start = end - tokens.len();
+                                let submitted = tokens.len() - 1;
+                                let State::Inkling2(s) = &mut decoder.state else { unreachable!() };
+                                let (ids, replayed, captured) =
+                                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
+                                decoder.finish_advance(start + ids.len());
+                                Ok((ids, submitted, replayed, captured))
+                            });
+                            out.push(res);
+                        }
+                    }
+                    offset = end_idx;
+                }
+                return out;
+            }
             return rows.iter_mut().map(|(decoder, tokens)| {
                 if !std::ptr::eq(decoder.checkpoint, c) {
                     return Err("mixed verification checkpoints".into());
@@ -730,14 +842,14 @@ impl Decoder<'_> {
                     let mut sum = 0usize;
                     while end_idx < rows.len() {
                         let tlen = rows[end_idx].1.len();
-                        if end_idx > offset && sum + tlen > 16 {
+                        if end_idx > offset && sum + tlen > crate::muse_glimmer::MAX_BATCH_TOKENS {
                             break;
                         }
                         sum += tlen;
                         end_idx += 1;
                     }
                     let slice = &mut rows[offset..end_idx];
-                    if slice.len() >= 2 && sum <= 16 {
+                    if slice.len() >= 2 && sum <= crate::muse_glimmer::MAX_BATCH_TOKENS {
                         let mut starts = Vec::with_capacity(slice.len());
                         let mut submitted = Vec::with_capacity(slice.len());
                         for (decoder, tokens) in slice.iter_mut() {
@@ -1161,6 +1273,95 @@ impl Decoder<'_> {
         }
         if rows.len() >= 2
             && rows.iter().all(|(d, _)| {
+                std::ptr::eq(d.checkpoint, checkpoint) && matches!(d.state, State::Inkling2(_))
+            })
+        {
+            let mut out = Vec::with_capacity(rows.len());
+            let mut offset = 0usize;
+            while offset < rows.len() {
+                let mut end_idx = offset;
+                let mut sum = 0usize;
+                while end_idx < rows.len() {
+                    let tlen = rows[end_idx].1.len();
+                    if end_idx > offset && sum + tlen > crate::inkling2::MAX_BATCH_TOKENS {
+                        break;
+                    }
+                    sum += tlen;
+                    end_idx += 1;
+                }
+                let slice = &mut rows[offset..end_idx];
+                let slice_emits = &emits[offset..end_idx];
+                if slice.len() >= 2 && sum <= crate::inkling2::MAX_BATCH_TOKENS {
+                    let mut ends = Vec::with_capacity(slice.len());
+                    for (decoder, tokens) in slice.iter_mut() {
+                        ends.push(decoder.begin_chunk(tokens));
+                    }
+                    if ends.iter().all(Result::is_ok) {
+                        let any_emit = slice_emits.iter().any(|&e| e);
+                        let mut batch_rows: Vec<(&mut crate::inkling2::Inkling2, &[u32], usize)> =
+                            Vec::with_capacity(slice.len());
+                        for ((decoder, tokens), end_r) in slice.iter_mut().zip(&ends) {
+                            let end = *end_r.as_ref().unwrap();
+                            let State::Inkling2(ink) = &mut decoder.state else { unreachable!() };
+                            batch_rows.push((ink, *tokens, end - tokens.len()));
+                        }
+                        match crate::inkling2::Inkling2::forward_batch_capturing(
+                            checkpoint,
+                            &mut batch_rows,
+                            capture_layers,
+                            any_emit,
+                            false,
+                        ) {
+                            Ok(Some((all_ids, mut all_caps))) => {
+                                for (i, end_r) in ends.into_iter().enumerate() {
+                                    let end = end_r.unwrap();
+                                    let pre_tok = if slice_emits[i] {
+                                        all_ids[i].last().copied()
+                                    } else {
+                                        None
+                                    };
+                                    out.push(Ok((end, Vec::new(), std::mem::take(&mut all_caps[i]), pre_tok)));
+                                }
+                                offset = end_idx;
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                for _ in 0..slice.len() {
+                                    out.push(Err(e.clone()));
+                                }
+                                offset = end_idx;
+                                continue;
+                            }
+                        }
+                    }
+                    for (((decoder, tokens), end_r), &emit) in slice.iter_mut().zip(ends).zip(slice_emits) {
+                        let res = end_r.and_then(|end| {
+                            let start = end - tokens.len();
+                            let State::Inkling2(s) = &mut decoder.state else { unreachable!() };
+                            let (_, pre_tok, captured) = s.forward_tokens_capturing(
+                                checkpoint,
+                                tokens,
+                                start,
+                                false,
+                                emit,
+                                capture_layers,
+                            )?;
+                            Ok((end, Vec::new(), captured, pre_tok))
+                        });
+                        out.push(res);
+                    }
+                } else {
+                    for ((decoder, tokens), &emit) in slice.iter_mut().zip(slice_emits) {
+                        out.push(decoder.forward_chunk_capturing(tokens, capture_layers, emit));
+                    }
+                }
+                offset = end_idx;
+            }
+            return out;
+        }
+        if rows.len() >= 2
+            && rows.iter().all(|(d, _)| {
                 std::ptr::eq(d.checkpoint, checkpoint) && matches!(d.state, State::MuseGlimmer(_))
             })
         {
@@ -1171,7 +1372,7 @@ impl Decoder<'_> {
                 let mut sum = 0usize;
                 while end_idx < rows.len() {
                     let tlen = rows[end_idx].1.len();
-                    if end_idx > offset && sum + tlen > 16 {
+                    if end_idx > offset && sum + tlen > crate::muse_glimmer::MAX_BATCH_TOKENS {
                         break;
                     }
                     sum += tlen;
@@ -1179,7 +1380,7 @@ impl Decoder<'_> {
                 }
                 let slice = &mut rows[offset..end_idx];
                 let slice_emits = &emits[offset..end_idx];
-                if slice.len() >= 2 && sum <= 16 {
+                if slice.len() >= 2 && sum <= crate::muse_glimmer::MAX_BATCH_TOKENS {
                     let mut ends = Vec::with_capacity(slice.len());
                     for (decoder, tokens) in slice.iter_mut() {
                         ends.push(decoder.begin_chunk(tokens));
@@ -1246,6 +1447,14 @@ impl Decoder<'_> {
             }
             return out;
         }
+        if rows.len() >= 2
+            && capture_layers.is_none()
+            && rows.iter().all(|(decoder, _)| {
+                std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Qwen35(_))
+            })
+        {
+            return Self::qwen35_chunks(checkpoint, rows, emits);
+        }
         if (rows.len() == 1 && capture_layers.is_none()) || !rows.iter().all(|(decoder, _)| {
             std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Qwen4(_))
         }) {
@@ -1284,6 +1493,44 @@ impl Decoder<'_> {
             .into_iter()
             .map(|m| match m {
                 Ok(_) => Err("missing Mistral 5 batched chunk output".into()),
+                Err(e) => Err(e),
+            })
+            .collect();
+        for ((idx, end), res) in active_meta.into_iter().zip(batch_out) {
+            results[idx] = res.map(|(hidden, tok)| (end, hidden, Vec::new(), tok));
+        }
+        results
+    }
+
+    fn qwen35_chunks(
+        checkpoint: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32])],
+        emits: &[bool],
+    ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> {
+        let meta: Vec<Result<(usize, usize), String>> = rows
+            .iter_mut()
+            .map(|(decoder, tokens)| {
+                let end = decoder.begin_chunk(tokens)?;
+                Ok((end - tokens.len(), end))
+            })
+            .collect();
+        let mut active: Vec<(&mut crate::qwen35::Qwen35, &[u32], usize, bool, Option<&crate::vision::PromptMultimodal>)> =
+            Vec::with_capacity(rows.len());
+        let mut active_meta: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
+        for (idx, (((decoder, tokens), m), &emit)) in rows.iter_mut().zip(&meta).zip(emits).enumerate() {
+            if let Ok((start, end)) = *m {
+                let mm = decoder.multimodal.as_deref();
+                let State::Qwen35(s) = &mut decoder.state else { unreachable!() };
+                active.push((s, *tokens, start, emit, mm));
+                active_meta.push((idx, end));
+            }
+        }
+        let batch_out = crate::qwen35::Qwen35::forward_chunks_batch(checkpoint, &mut active);
+        drop(active);
+        let mut results: Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> = meta
+            .into_iter()
+            .map(|m| match m {
+                Ok(_) => Err("missing Qwen3.5 batched chunk output".into()),
                 Err(e) => Err(e),
             })
             .collect();
@@ -1339,11 +1586,12 @@ impl Decoder<'_> {
             let mut active_tokens: Vec<&[u32]> = Vec::new();
             let mut destinations = Vec::new();
             let mut all_final_emit = true;
+            let row_cap = if rows.len() == 1 { Qwen4::BATCH_ROWS } else { Qwen4::BATCH_TOKENS };
             for ((((decoder, _), tokens), result), &emit) in rows.iter_mut().zip(&mut pending).zip(&mut results).zip(emits) {
                 let Ok((end, _, _, _)) = &*result else { continue };
                 if tokens.is_empty() { continue; }
                 let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
-                let (span, rest) = tokens.split_at(remaining.min(Qwen4::BATCH_TOKENS).min(tokens.len()));
+                let (span, rest) = tokens.split_at(remaining.min(row_cap).min(tokens.len()));
                 if !emit || !rest.is_empty() { all_final_emit = false; }
                 active.push((state, span, *end - tokens.len(), decoder.multimodal.as_deref()));
                 active_tokens.push(span);

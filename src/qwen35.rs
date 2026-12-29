@@ -73,6 +73,22 @@ struct Q35RunConfig {
 unsafe extern "C" {
     fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
     fn emlx_pool_recycle(pool_handle: *mut c_void, memory: *mut c_void);
+    fn emlx_qwen35_forward_batch(
+        handle: *mut c_void,
+        cfg: *const Q35RunConfig,
+        layers: *const Q35LayerDesc,
+        layer_count: usize,
+        batch_states: *mut *mut *mut c_void,
+        batch_qk_slots: *mut *mut u32,
+        batch_pos: *const u32,
+        batch_rope_delta: *const i32,
+        n_seqs: usize,
+        x_in: *const f32,
+        last_hidden_out: *mut f32,
+        greedy_tokens_out: *mut u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
     fn emlx_pool_release(pool_handle: *mut c_void);
     fn emlx_qwen35_forward(
         handle: *mut c_void,
@@ -565,6 +581,139 @@ impl GpuQwen35 {
         }
         Ok((last_hidden, emit_greedy.then_some(greedy_tok)))
     }
+
+    fn forward_batch_1tok(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, u32, usize)],
+        emit_greedy: bool,
+    ) -> Result<(Vec<f32>, Vec<u32>), String> {
+        let n_seqs = rows.len();
+        debug_assert!((2..=8).contains(&n_seqs));
+        let gpu = c.gpu()?;
+        let hidden = rows[0].0.hidden;
+        let n_layers = rows[0].0.layers.len();
+        let lm_head = if emit_greedy {
+            NativeProjection::matrix(&c.projection_matrix_by_id(rows[0].0.head_id, &rows[0].0.head_base)?)?
+        } else {
+            NativeProjection::zeroed()
+        };
+
+        let mut descs = Vec::with_capacity(n_layers);
+        for l in &mut rows[0].0.layers {
+            let p0 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p0.0, &l.p0.1)?)?;
+            let p1 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p1.0, &l.p1.1)?)?;
+            let p2 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p2.0, &l.p2.1)?)?;
+            let p3 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p3.0, &l.p3.1)?)?;
+            let p4 = match &l.p4 {
+                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                None => NativeProjection::zeroed(),
+            };
+            let gate_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.gate_proj.0, &l.gate_proj.1)?)?;
+            let up_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.up_proj.0, &l.up_proj.1)?)?;
+            let down_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.down_proj.0, &l.down_proj.1)?)?;
+            descs.push(Q35LayerDesc {
+                is_linear: u32::from(l.is_linear),
+                pad0: 0,
+                aux_buf: l.aux_buf.handle.as_ptr(),
+                state_buf: ptr::null_mut(),
+                qk_slot: ptr::null_mut(),
+                input_norm_off: l.input_norm_off,
+                post_norm_off: l.post_norm_off,
+                attn_weights_off: l.attn_weights_off,
+                pad1: 0,
+                p0, p1, p2, p3, p4,
+                gate_proj, up_proj, down_proj,
+            });
+        }
+
+        let embed_id = rows[0].0.embed_id;
+        let embed_base = rows[0].0.embed_base.clone();
+        let mut x_in = Vec::with_capacity(n_seqs * hidden);
+        let mut row_tmp = Vec::with_capacity(hidden);
+        let mut batch_states: Vec<*mut *mut c_void> = Vec::with_capacity(n_seqs * n_layers);
+        let mut batch_qk: Vec<*mut u32> = Vec::with_capacity(n_seqs * n_layers);
+        let mut batch_pos: Vec<u32> = Vec::with_capacity(n_seqs);
+        let mut batch_rd: Vec<i32> = Vec::with_capacity(n_seqs);
+        for (g, tok, start_pos) in rows.iter_mut() {
+            row_tmp.clear();
+            let n = c.row_into_by_id(embed_id, &embed_base, *tok as usize, &mut row_tmp)?;
+            if n != hidden {
+                return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+            }
+            x_in.extend_from_slice(&row_tmp);
+            batch_pos.push(*start_pos as u32);
+            batch_rd.push(g.rope_delta);
+            for l in &mut g.layers {
+                batch_states.push(&mut l.state_buf as *mut *mut c_void);
+                batch_qk.push(&mut l.qk_slot as *mut u32);
+            }
+        }
+
+        let first = &rows[0].0;
+        let run_cfg = Q35RunConfig {
+            hidden: hidden as u32,
+            inter: first.inter as u32,
+            vocab: first.vocab as u32,
+            nq: first.nq as u32,
+            nk: first.nk as u32,
+            head_dim: first.head_dim as u32,
+            rotary: first.rotary as u32,
+            linear_nk: first.linear_nk as u32,
+            linear_nv: first.linear_nv as u32,
+            linear_dk: first.linear_dk as u32,
+            linear_dv: first.linear_dv as u32,
+            conv_kernel: first.conv_kernel as u32,
+            linear_sigmoid_gate: u32::from(first.linear_sigmoid_gate),
+            base_pos: batch_pos[0],
+            kv_gate: match c.kv_cache() {
+                crate::KvCacheMode::Fp32 => 1,
+                crate::KvCacheMode::Fp16 => 2,
+                crate::KvCacheMode::Int8 => 3,
+            },
+            eps: first.eps,
+            norm_offset: first.norm_offset,
+            rope_theta: first.rope_theta,
+            signs_buf: first.signs_buf.as_ref().map_or(ptr::null_mut(), |b| b.handle.as_ptr()),
+            hadamard_block: first.hadamard_block,
+            sign_off_hidden: first.sign_off_hidden,
+            sign_off_attn: first.sign_off_attn,
+            sign_off_inter: first.sign_off_inter,
+            final_norm_buf: first.final_norm_buf.handle.as_ptr(),
+            final_norm_off: 0,
+            do_greedy: u32::from(emit_greedy),
+            rope_delta: batch_rd[0],
+            mrope_pos: ptr::null(),
+            mrope_axis_lo: 0,
+            mrope_axis_hi: 0,
+            lm_head,
+        };
+
+        let mut last_hidden = if emit_greedy { Vec::new() } else { vec![0.0f32; n_seqs * hidden] };
+        let mut greedy_toks = if emit_greedy { vec![0u32; n_seqs] } else { Vec::new() };
+        let mut error = [0u8; 4096];
+        let ok = unsafe {
+            emlx_qwen35_forward_batch(
+                gpu.handle_ptr(),
+                &run_cfg,
+                descs.as_ptr(),
+                descs.len(),
+                batch_states.as_mut_ptr(),
+                batch_qk.as_mut_ptr(),
+                batch_pos.as_ptr(),
+                batch_rd.as_ptr(),
+                n_seqs,
+                x_in.as_ptr(),
+                if emit_greedy { ptr::null_mut() } else { last_hidden.as_mut_ptr() },
+                if emit_greedy { greedy_toks.as_mut_ptr() } else { ptr::null_mut() },
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if !ok {
+            return Err(metal_error(&error));
+        }
+        Ok((last_hidden, greedy_toks))
+    }
 }
 
 pub(crate) struct Qwen35PromptSnap {
@@ -725,6 +874,76 @@ impl Qwen35 {
             }
         }
         Ok((hidden, None))
+    }
+
+    pub(crate) fn forward_chunks_batch(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize, bool, Option<&PromptMultimodal>)],
+    ) -> Vec<Result<(Vec<f32>, Option<u32>), String>> {
+        let mut results = Vec::with_capacity(rows.len());
+        let mut rem = rows;
+        while !rem.is_empty() {
+            // Pack contiguous 1-token text decode requests on GPU up to 8 sequences, sharing all 2-bit weights!
+            let mut take = 0usize;
+            let first_emit = rem[0].3;
+            for (q, toks, start_pos, emit, mm) in rem.iter() {
+                if q.gpu.is_none() || toks.len() != 1 || *emit != first_emit {
+                    break;
+                }
+                if let Some(m) = mm {
+                    if m.embed_at(*start_pos).is_some() || m.chunk_needs_mrope(*start_pos, 1, q.rope_delta) {
+                        break;
+                    }
+                }
+                if take >= 8 {
+                    break;
+                }
+                take += 1;
+            }
+            if take <= 1 {
+                let (head, tail) = rem.split_at_mut(1);
+                let (q, toks, start_pos, emit, mm) = &mut head[0];
+                results.push(q.forward_chunk(c, toks, *start_pos, *emit, *mm));
+                rem = tail;
+                continue;
+            }
+            let (batch, tail) = rem.split_at_mut(take);
+            rem = tail;
+            let hidden = batch[0].0.width;
+            let mut gpu_rows: Vec<(&mut GpuQwen35, u32, usize)> = Vec::with_capacity(batch.len());
+            for (q, toks, start_pos, _, _) in batch.iter_mut() {
+                let g = q.gpu.as_mut().expect("checked GPU");
+                gpu_rows.push((g, toks[0], *start_pos));
+            }
+            match GpuQwen35::forward_batch_1tok(c, &mut gpu_rows, first_emit) {
+                Ok((all_hidden, all_toks)) => {
+                    drop(gpu_rows);
+                    for (i, (q, _, start_pos, _, mm)) in batch.iter_mut().enumerate() {
+                        if let Some(m) = *mm {
+                            if !m.is_empty() {
+                                let end = *start_pos + 1;
+                                let next_p = m.mrope_at(end)[0] as i64;
+                                q.rope_delta = (next_p - end as i64) as i32;
+                                if let Some(g) = &mut q.gpu {
+                                    g.rope_delta = q.rope_delta;
+                                }
+                            }
+                        }
+                        if first_emit {
+                            results.push(Ok((Vec::new(), Some(all_toks[i]))));
+                        } else {
+                            results.push(Ok((all_hidden[i * hidden..(i + 1) * hidden].to_vec(), None)));
+                        }
+                    }
+                }
+                Err(e) => {
+                    for _ in 0..batch.len() {
+                        results.push(Err(e.clone()));
+                    }
+                }
+            }
+        }
+        results
     }
 
     fn forward_with_embed(

@@ -1220,7 +1220,7 @@ fn build_qwen35_u4_fixture() -> (Fixture, usize) {
             "attn_output_gate": true,
             "attention_bias": false,
             "tie_word_embeddings": false,
-            "max_position_embeddings": 128
+            "max_position_embeddings": 512
         },
         "quantization": {"bits": 4, "group_size": 64}
     }));
@@ -1354,6 +1354,59 @@ fn qwen35_affine_u4_single_cb_matches_cpu_with_single_wait_per_token() {
         "expected <= 1 Metal wait per token on 4-bit Qwen3.5 single-CB path, got {} waits for 4 tokens",
         waits_after - waits_before
     );
+}
+
+#[test]
+fn qwen35_batched_cc4_and_split_k_gqa_match_serial() {
+    let (f, vocab) = build_qwen35_u4_fixture();
+    let v = vocab as u32;
+    // 4 heterogeneous prompts: one >= 260 tokens (exercises Split-K GQA >= 256 AND WY NAX prefill!).
+    let prompts: [Vec<u32>; 4] = [
+        (0..9).map(|i| ((i * 5 + 1) as u32) % v).collect(),
+        (0..23).map(|i| ((i * 7 + 3) as u32) % v).collect(),
+        (0..69).map(|i| ((i * 11 + 5) as u32) % v).collect(),
+        (0..265).map(|i| ((i * 13 + 7) as u32) % v).collect(),
+    ];
+    let n_gen = 8usize;
+
+    for kv_mode in [inferrax::KvCacheMode::Fp16, inferrax::KvCacheMode::Int8] {
+        let mut ckpt = f.open().unwrap();
+        ckpt.set_shared_cache_bytes(64 << 20);
+        ckpt.set_kv_cache(kv_mode);
+
+        let serial: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| {
+                let mut d = ckpt.decoder().unwrap();
+                let mut out = vec![d.greedy(p).unwrap()];
+                while out.len() < n_gen {
+                    out.push(d.greedy(&[*out.last().unwrap()]).unwrap());
+                }
+                out
+            })
+            .collect();
+
+        let mut sched = inferrax::scheduler::Scheduler::new(&ckpt, 4, 512).unwrap();
+        let mut got: [Vec<u32>; 4] = Default::default();
+        for (i, p) in prompts.iter().enumerate() {
+            sched.submit(&format!("q{i}"), p.clone(), n_gen).unwrap();
+        }
+        while !sched.is_empty() {
+            for ev in sched.tick().unwrap() {
+                assert!(ev.error.is_none(), "Qwen3.5 cc4 error ({kv_mode:?}): {:?}", ev.error);
+                if let Some(t) = ev.token {
+                    let idx: usize = ev.id[1..].parse().unwrap();
+                    got[idx].push(t);
+                }
+            }
+        }
+        for i in 0..4 {
+            assert_eq!(
+                got[i], serial[i],
+                "Qwen3.5 batched cc=4 diverged from serial on seq={i} ({kv_mode:?})"
+            );
+        }
+    }
 }
 
 struct M5TestSpec {
@@ -2110,11 +2163,20 @@ fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
         ("seq-4", (0..6).map(|i| (i * 17 + 23) % 128).collect(), 9),
     ];
 
-    for (label, vocab, q8_embed) in [("f32-embed", 128usize, false), ("q8-embed-chain", 256usize, true)] {
+    for (label, vocab, q8_embed, mxfp4_cold) in [
+        ("f32-embed", 128usize, false, false),
+        ("q8-embed-chain", 256usize, true, false),
+        ("mxfp4-cold-retry", 128usize, false, true),
+    ] {
         let f = build_batched_m5_fixture(vocab, q8_embed);
         let mut gpu_ckpt = f.open().unwrap();
         gpu_ckpt.set_shared_cache_bytes(256 << 20);
-        gpu_ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+        if mxfp4_cold {
+            gpu_ckpt.set_target_quant(Some(inferrax::QuantFormat::MxFp4));
+            gpu_ckpt.set_expert_cache_bytes(64 << 20).unwrap();
+        } else {
+            gpu_ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+        }
         gpu_ckpt.preflight_expert_slab().unwrap();
         assert!(gpu_ckpt.has_mistral5_mtp(), "{label}: expected built-in MTP");
 
@@ -2135,9 +2197,22 @@ fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
             expected.insert(*id, out);
         }
 
+        // For `mxfp4_cold`, open a fresh cold checkpoint (empty expert slab cache) so
+        // `forward_batch_ext` exercises cold MXFP4 misses across layers (`retry_end < n_layers`).
+        let sched_ckpt = if mxfp4_cold {
+            let mut cold = f.open().unwrap();
+            cold.set_shared_cache_bytes(256 << 20);
+            cold.set_target_quant(Some(inferrax::QuantFormat::MxFp4));
+            cold.set_expert_cache_bytes(64 << 20).unwrap();
+            cold.preflight_expert_slab().unwrap();
+            cold
+        } else {
+            gpu_ckpt
+        };
+
         // 2. Plain batched decode (lookahead=0) with staggered completion & mid-flight arrival.
         if !q8_embed {
-            let mut sched_plain = Scheduler::with_lookahead(&gpu_ckpt, 4, 256, 0).unwrap();
+            let mut sched_plain = Scheduler::with_lookahead(&sched_ckpt, 4, 256, 0).unwrap();
             for (id, prompt, max_new) in &prompts[..4] {
                 sched_plain.submit(*id, prompt.clone(), *max_new).unwrap();
             }
@@ -2170,7 +2245,7 @@ fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
         }
 
         // 3. Concurrent speculative verify + batched MTP chain (lookahead=3) with GDP rollback.
-        let mut sched_mtp = Scheduler::with_lookahead(&gpu_ckpt, 4, 256, 3).unwrap();
+        let mut sched_mtp = Scheduler::with_lookahead(&sched_ckpt, 4, 256, 3).unwrap();
         for (id, prompt, max_new) in &prompts[..4] {
             sched_mtp.submit(*id, prompt.clone(), *max_new).unwrap();
         }

@@ -266,6 +266,32 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
     //    with zero partial writes and zero inter-kernel barriers.
     //  - M >= 4..8: Metal 4.1 NAX (with Split-K on small N, BM=128 hybrid for NVFP4/g64 at M>=128,
     //    120-TOPS INT8xINT8->INT32 and 90-TOPS INT8xINT4->INT32 at M>=64).
+    // Fused Multi-Plane MX W{4,8}A16 NAX + Mistral 5 clamped squared ReLU + FP16 output (zero FP32 scratch!).
+    if (force_mode == 0 && x_f16 != 0u && out_f16 != 0u && stop_addr == 0u && clamp_scale > 0.0f &&
+        inputs >= 64u && rows >= 256u && quant_nax_supported_shape(linear, fmt, rows, cols)) {
+        NSString *m5_kname = nil;
+        switch (fmt) {
+            case QuantFmtMxFp4:  m5_kname = @"quant_nax_mxfp4_64x64_m5act"; break;
+            case QuantFmtMxFp8:  m5_kname = @"quant_nax_mxfp8_64x64_m5act"; break;
+            case QuantFmtMxInt4: m5_kname = @"quant_nax_mxint4_64x64_m5act"; break;
+            case QuantFmtMxInt8: m5_kname = @"quant_nax_mxint8_64x64_m5act"; break;
+            default: break;
+        }
+        id<MTLComputePipelineState> p_m5 = m5_kname ? quant_get_pso(linear, m5_kname, 0, false) : nil;
+        if (p_m5) {
+            QuantMatParams p = {inputs, rows, cols, 1u, 1u, 1u, tensor_scale, 1.0f, 0u, clamp_scale, 0u};
+            [enc setComputePipelineState:p_m5];
+            [enc setBuffer:x_buf offset:x_off atIndex:0];
+            [enc setBuffer:w_buf offset:w_off atIndex:1];
+            [enc setBuffer:w_buf offset:sc_off atIndex:2];
+            [enc setBuffer:y_buf offset:y_off atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + 63u) / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return true;
+        }
+    }
+
     bool is_fp8 = (fmt == QuantFmtMxFp8 || fmt == QuantFmtNvFp8);
     uint32_t nax_min_m = is_fp8 ? 2u : 8u;
     uint32_t nax_min_rows = (inputs >= 64u) ? 64u : (is_fp8 ? 256u : 1024u);

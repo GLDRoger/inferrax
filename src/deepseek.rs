@@ -4300,12 +4300,28 @@ impl GpuDeepSeekV41 {
 
         let host_bytes = crate::server::total_memory_bytes();
         let avail_bytes = crate::server::available_memory_bytes();
-        let big_stage = host_bytes >= (56 << 30)
-            && total_tokens >= 2048
-            && (avail_bytes == 0 || avail_bytes >= (16 << 30));
         let long_ctx = total_tokens >= 12288;
-        let mb_exps: usize = (if long_ctx { 16 } else if big_stage { 24 } else { 16 }).min(n_experts).max(1);
-        let n_stage_slots: usize = if long_ctx && big_stage { 8 } else if big_stage { 4 } else { 2 };
+        let (mb_exps, n_stage_slots) = if is_jangt_sp {
+            // Compact ternary experts (~5.7 MiB each): 8 x 28 = 224 experts fits in ~1.3 GiB
+            // and overlaps almost every missing expert behind Stage A attention!
+            let jang_big = host_bytes >= (48 << 30)
+                && total_tokens >= 1536
+                && (avail_bytes == 0 || avail_bytes >= (4 << 30));
+            let exps = (if long_ctx { 24 } else if jang_big { 28 } else { 16 })
+                .min(n_experts)
+                .max(1);
+            let slots = if jang_big { 8 } else { 2 };
+            (exps, slots)
+        } else {
+            let big_stage = host_bytes >= (56 << 30)
+                && total_tokens >= 2048
+                && (avail_bytes == 0 || avail_bytes >= (16 << 30));
+            let exps = (if long_ctx { 16 } else if big_stage { 24 } else { 16 })
+                .min(n_experts)
+                .max(1);
+            let slots = if long_ctx && big_stage { 8 } else if big_stage { 4 } else { 2 };
+            (exps, slots)
+        };
         let max_mb_rows: usize = (total_tokens * top_k)
             .min(if total_tokens >= 8192 { 16384 } else { 8192 })
             .max(1);
@@ -4388,11 +4404,11 @@ impl GpuDeepSeekV41 {
             layer_per_exp_bytes.iter().sum::<usize>() / n_layers.max(1);
         let prime_cap_bytes = if is_jangt_sp {
             if total_tokens >= 24576 {
-                (exp_budget / 3).min(8 << 30)
+                (exp_budget / 4).min(6 << 30)
             } else if total_tokens >= 12288 {
-                (exp_budget / 2).min(10 << 30)
+                (exp_budget / 3).min(6 << 30)
             } else {
-                (exp_budget / 2).min(14 << 30)
+                (exp_budget / 4).min(6 << 30)
             }
         } else if total_tokens >= 24576 {
             (exp_budget / 3).min(6 << 30)
@@ -4665,16 +4681,18 @@ impl GpuDeepSeekV41 {
                     let n_hash_cols = *n_hash_cols;
                     let hd = *hd;
                     let in_dim = n_hash_cols * hd;
-                    let mut eng_chunk_buf = vec![0.0f32; 1024.min(total_tokens) * in_dim];
-                    let mut t0 = 0usize;
-                    while t0 < total_tokens {
-                        let tn = (total_tokens - t0).min(1024);
+                    let fill_eng = |buf: &mut [f32], t0: usize, tn: usize| {
                         let id_slice = &layer_ids[t0 * n_hash_cols..(t0 + tn) * n_hash_cols];
                         for (i, &r) in id_slice.iter().enumerate() {
                             let fi = map[&r];
-                            eng_chunk_buf[i * hd..(i + 1) * hd]
+                            buf[i * hd..(i + 1) * hd]
                                 .copy_from_slice(&flat[fi * hd..(fi + 1) * hd]);
                         }
+                    };
+                    if total_tokens >= 1536 && total_tokens <= 8192 {
+                        let seed_n = 512usize;
+                        let mut eng_seed = vec![0.0f32; seed_n * in_dim];
+                        fill_eng(&mut eng_seed, 0, seed_n);
                         let ok = unsafe {
                             emlx_ds_v41_prefill_layer_attn(
                                 handle,
@@ -4683,9 +4701,9 @@ impl GpuDeepSeekV41 {
                                 layer_descs.as_ptr(),
                                 li as u32,
                                 base_pos as u32,
-                                t0 as u32,
-                                tn as u32,
-                                eng_chunk_buf.as_ptr(),
+                                0u32,
+                                seed_n as u32,
+                                eng_seed.as_ptr(),
                                 capture_main_hidden,
                                 false,
                                 error_buf.as_mut_ptr().cast(),
@@ -4695,10 +4713,122 @@ impl GpuDeepSeekV41 {
                         if !ok {
                             return Err(metal_error(&error_buf));
                         }
-                        t0 += tn;
+                        let _ = layers[li].experts.sync_from_cache(c)?;
+                        synced_cache = true;
+                        pre_counts.fill(0);
+                        let ids_0 = unsafe {
+                            std::slice::from_raw_parts(info.moe_ids_ptr, seed_n * top_k)
+                        };
+                        for &eid_u32 in ids_0 {
+                            let eid = eid_u32 as usize;
+                            if eid < n_experts {
+                                pre_counts[eid] += 1;
+                            }
+                        }
+                        let mut pre_cands: Vec<(u32, usize)> = Vec::with_capacity(n_experts);
+                        for eid in 0..n_experts {
+                            if pre_counts[eid] > 0 {
+                                let a = layers[li].experts.table_host[eid];
+                                if a[0] == 0 || a[1] == 0 || a[2] == 0 {
+                                    pre_cands.push((pre_counts[eid], eid));
+                                }
+                            }
+                        }
+                        pre_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        let pre_slots_cap = if n_stage_slots >= 6 { n_stage_slots - 2 } else { n_stage_slots };
+                        let pre_limit = (pre_slots_cap * mb_exps).min(pre_cands.len());
+
+                        let rest_n = total_tokens - seed_n;
+                        let mut eng_rest = vec![0.0f32; rest_n * in_dim];
+                        fill_eng(&mut eng_rest, seed_n, rest_n);
+                        let ok = unsafe {
+                            emlx_ds_v41_prefill_layer_attn(
+                                handle,
+                                guard.pf_ptr,
+                                model_desc,
+                                layer_descs.as_ptr(),
+                                li as u32,
+                                base_pos as u32,
+                                seed_n as u32,
+                                rest_n as u32,
+                                eng_rest.as_ptr(),
+                                capture_main_hidden,
+                                true,
+                                error_buf.as_mut_ptr().cast(),
+                                error_buf.len(),
+                            )
+                        };
+                        if !ok {
+                            return Err(metal_error(&error_buf));
+                        }
+                        if pre_limit > 0 {
+                            let tov = if prof { Some(std::time::Instant::now()) } else { None };
+                            let pls = layer_layouts[li];
+                            let po = layer_p_off[li];
+                            let es = layer_exp_stride[li];
+                            let pe_b = layer_per_exp_bytes[li];
+                            let n_pre_slots = pre_limit.div_ceil(mb_exps).min(n_stage_slots);
+                            let mut striped: Vec<Vec<usize>> = (0..n_pre_slots)
+                                .map(|_| Vec::with_capacity(mb_exps))
+                                .collect();
+                            for (idx, &(_, eid)) in pre_cands[..pre_limit].iter().enumerate() {
+                                striped[idx % n_pre_slots].push(eid);
+                            }
+                            for (si, ch) in striped.into_iter().enumerate() {
+                                if ch.is_empty() {
+                                    continue;
+                                }
+                                run_read_wave(&ch, pls, po, es, SendPtr(info.stage_ptrs[si]))?;
+                                layer_ssd_bytes += ch.len() * pe_b;
+                                for &e in &ch {
+                                    pre_set[e] = true;
+                                }
+                                pre_batches.push((si as u32, ch));
+                            }
+                            if let Some(tov) = tov { ov_pread_ns += tov.elapsed().as_nanos(); }
+                        }
+                        let ok = unsafe {
+                            emlx_ds_v41_prefill_wait_attn(
+                                handle,
+                                guard.pf_ptr,
+                                error_buf.as_mut_ptr().cast(),
+                                error_buf.len(),
+                            )
+                        };
+                        if !ok {
+                            return Err(metal_error(&error_buf));
+                        }
+                    } else {
+                        let mut eng_chunk_buf = vec![0.0f32; 1024.min(total_tokens) * in_dim];
+                        let mut t0 = 0usize;
+                        while t0 < total_tokens {
+                            let tn = (total_tokens - t0).min(1024);
+                            fill_eng(&mut eng_chunk_buf, t0, tn);
+                            let ok = unsafe {
+                                emlx_ds_v41_prefill_layer_attn(
+                                    handle,
+                                    guard.pf_ptr,
+                                    model_desc,
+                                    layer_descs.as_ptr(),
+                                    li as u32,
+                                    base_pos as u32,
+                                    t0 as u32,
+                                    tn as u32,
+                                    eng_chunk_buf.as_ptr(),
+                                    capture_main_hidden,
+                                    false,
+                                    error_buf.as_mut_ptr().cast(),
+                                    error_buf.len(),
+                                )
+                            };
+                            if !ok {
+                                return Err(metal_error(&error_buf));
+                            }
+                            t0 += tn;
+                        }
                     }
-                } else if total_tokens >= 2048 {
-                    let seed_n = 1024usize;
+                } else if total_tokens >= 1536 {
+                    let seed_n = if total_tokens >= 8192 { 1024usize } else { 512usize };
                     let ok = unsafe {
                         emlx_ds_v41_prefill_layer_attn(
                             handle,
@@ -4719,7 +4849,7 @@ impl GpuDeepSeekV41 {
                     if !ok {
                         return Err(metal_error(&error_buf));
                     }
-                    // Identify up to `n_stage_slots * mb_exps` known-active missing experts from tokens 0..1024!
+                    // Identify up to `n_stage_slots * mb_exps` known-active missing experts from tokens 0..seed_n!
                     let _ = layers[li].experts.sync_from_cache(c)?;
                     synced_cache = true;
                     pre_counts.fill(0);
@@ -4742,10 +4872,13 @@ impl GpuDeepSeekV41 {
                         }
                     }
                     pre_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    // Keep at least 2 free stage slots when n_stage_slots >= 6 (16K/32K) so
-                    // Stage B immediately interleaves NVMe pread into free slots concurrently with
-                    // the pre-staged GPU microbatches (zero serial GPU-wait while SSD sits idle!).
-                    let pre_slots_cap = if n_stage_slots >= 6 { n_stage_slots - 2 } else { n_stage_slots };
+                    // Keep 2 free stage slots when n_stage_slots >= 6 so Stage B immediately
+                    // pipelines remaining NVMe preads concurrently with pre-staged GPU MoE!
+                    let pre_slots_cap = if n_stage_slots >= 6 {
+                        n_stage_slots - 2
+                    } else {
+                        n_stage_slots
+                    };
                     let pre_limit = (pre_slots_cap * mb_exps).min(pre_cands.len());
 
                     // Launch remaining `1024..total_tokens` Stage A ASYNC on GPU!
@@ -5149,9 +5282,9 @@ impl GpuDeepSeekV41 {
                             return Err("interrupted".into());
                         }
                         // Fill a free stage slot BEFORE waiting on GPU whenever we have already
-                        // launched >= 2 GPU micro-batches (so NVMe pread overlaps 100% with GPU!)
+                        // launched >= 1 GPU micro-batch (so NVMe pread overlaps 100% with GPU!)
                         // OR when ready_q is empty!
-                        if rem_chunks.peek().is_some() && (ready_q.is_empty() || (submitted_count >= 2 && !free_stages.is_empty())) {
+                        if rem_chunks.peek().is_some() && (ready_q.is_empty() || (submitted_count >= 1 && !free_stages.is_empty())) {
                             let s_idx = if let Some(fs) = free_stages.pop_front() {
                                 fs
                             } else {
@@ -5733,8 +5866,8 @@ impl GpuDeepSeekV41 {
                         if exp_budget == 0 || exp_budget >= (220 << 30) {
                             0.0
                         } else if c.is_janght_deepseek_v41() {
-                            // JANGHT1.4 has 3.3x smaller experts (~5.6 MiB) + ~80% hit rate +
-                            // resident ~6.6ms DSpark MTP: tau=0.45 hits exact min GB/tok & peak TG!
+                            // JANGHT1.4 has 3.3x smaller experts (~5.6 MiB) +
+                            // resident ~6.6ms DSpark MTP: tau=0.45 hits peak TG!
                             0.45
                         } else {
                             0.72
@@ -7290,6 +7423,7 @@ pub mod oracle {
 const DS_SSD_V41: u8 = 1;
 const DS_SSD_V3: u8 = 2;
 const DS_SSD_VERSION: u8 = 1;
+const DS_SSD_V41_VERSION: u8 = 2;
 
 fn ssd_kv_tag(mode: KvCacheMode) -> u8 {
     match mode {
@@ -7340,20 +7474,55 @@ pub(crate) fn ssd_cap_bound(limit: usize) -> usize {
 }
 
 impl GpuDeepSeekV41 {
-    /// Complete V4.1 state: every `all_kv_bufs()` buffer (window rings, compressor
-    /// state, MTP rings, compressed KV + indexer K; whole buffers) plus Engram
-    /// history and MTP `committed_pos`/`active`.
+    /// Complete V4.1 state plan: whole small mutable rings (`mutable_state_bufs()`)
+    /// plus compressed KV and indexer K buffers trimmed to the live `pos / ratio` groups
+    /// (avoids exporting gigabytes of zero-padded `max_seq` tail at short/medium prompts).
+    fn ssd_plan(&self, c: &Checkpoint, pos: usize) -> Option<Vec<(*mut c_void, usize)>> {
+        let kv_mode = c.kv_cache();
+        let kv_eb = kv_elem_bytes(kv_mode);
+        let ik_eb = if kv_mode == KvCacheMode::Fp32 { 4usize } else { 2usize };
+        let mut plan: Vec<(*mut c_void, usize)> = self
+            .mutable_state_bufs()
+            .into_iter()
+            .map(|p| (p, 0usize))
+            .collect();
+        for (li, l) in self.layers.iter().enumerate() {
+            let ratio = self.cfg.compress_ratios.get(li).copied().unwrap_or(0);
+            if ratio == 0 {
+                continue;
+            }
+            let n_groups = (pos / ratio).max(1);
+            if let Some(ref b) = l.comp_kv_buf {
+                let bytes = n_groups.checked_mul(self.cfg.head_dim)?.checked_mul(kv_eb)?;
+                plan.push((b.as_ptr(), bytes));
+            }
+            if let Some(ref b) = l.comp_scales_buf {
+                let bytes = n_groups.checked_mul(4)?;
+                plan.push((b.as_ptr(), bytes));
+            }
+            if let Some(ref b) = l.idx_k_buf {
+                let bytes = n_groups.checked_mul(self.cfg.index_head_dim)?.checked_mul(ik_eb)?;
+                plan.push((b.as_ptr(), bytes));
+            }
+        }
+        Some(plan)
+    }
+
+    /// Complete V4.1 state: every `ssd_plan()` buffer (window rings, compressor
+    /// state, MTP rings, trimmed compressed KV + indexer K) plus Engram history
+    /// and MTP `committed_pos`/`active`.
     fn export_state(&self, c: &Checkpoint, pos: usize) -> Option<(Vec<u8>, crate::linear::SharedBuffers)> {
         self.flush_pending_mtp_sync(c).ok()?;
         if pos == 0 || pos > self.max_seq {
             return None;
         }
-        let ptrs = self.all_kv_bufs();
+        let plan = self.ssd_plan(c, pos)?;
         let mut w = crate::kv_store::MetaWriter::default();
-        w.u8(DS_SSD_V41).u8(DS_SSD_VERSION).u8(ssd_kv_tag(c.kv_cache())).usize(self.max_seq).usize(self.layers.len());
-        w.usize(self.mtp.as_ref().map_or(0, |m| m.layers.len())).usize(ptrs.len());
-        for &p in &ptrs {
-            w.usize(crate::linear::Linear::buffer_len(p));
+        w.u8(DS_SSD_V41).u8(DS_SSD_V41_VERSION).u8(ssd_kv_tag(c.kv_cache())).usize(self.max_seq).usize(self.layers.len());
+        w.usize(self.mtp.as_ref().map_or(0, |m| m.layers.len())).usize(plan.len());
+        for &(p, len) in &plan {
+            let want = if len == 0 { crate::linear::Linear::buffer_len(p) } else { len };
+            w.usize(want);
         }
         match &self.engram {
             Some(e) => {
@@ -7374,7 +7543,6 @@ impl GpuDeepSeekV41 {
                 w.bool(false);
             }
         }
-        let plan: Vec<(*mut c_void, usize)> = ptrs.iter().map(|&p| (p, 0)).collect();
         let bufs = ssd_snapshot(c, &plan)?;
         Some((w.0, bufs))
     }
@@ -7384,8 +7552,8 @@ impl GpuDeepSeekV41 {
             return false;
         }
         let mut r = crate::kv_store::MetaReader::new(meta);
-        let dsts = self.all_kv_bufs();
-        if bufs.len() != dsts.len() {
+        let Some(plan) = self.ssd_plan(c, pos) else { return false };
+        if bufs.len() != plan.len() {
             return false;
         }
         let n_mtp = self.mtp.as_ref().map_or(0, |m| m.layers.len());
@@ -7393,18 +7561,20 @@ impl GpuDeepSeekV41 {
         if header
             != (
                 Some(DS_SSD_V41),
-                Some(DS_SSD_VERSION),
+                Some(DS_SSD_V41_VERSION),
                 Some(ssd_kv_tag(c.kv_cache())),
                 Some(self.max_seq),
                 Some(self.layers.len()),
                 Some(n_mtp),
-                Some(dsts.len()),
+                Some(plan.len()),
             )
         {
             return false;
         }
-        for &d in &dsts {
-            if r.usize() != Some(crate::linear::Linear::buffer_len(d)) {
+        for &(d, len) in &plan {
+            let cap = crate::linear::Linear::buffer_len(d);
+            let want = if len == 0 { cap } else { len };
+            if want > cap || r.usize() != Some(want) {
                 return false;
             }
         }
@@ -7444,7 +7614,6 @@ impl GpuDeepSeekV41 {
         if !r.is_empty() {
             return false;
         }
-        let plan: Vec<(*mut c_void, usize)> = dsts.iter().map(|&p| (p, 0)).collect();
         if !ssd_restore(c, bufs, &plan) {
             return false;
         }

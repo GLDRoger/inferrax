@@ -187,7 +187,7 @@ impl ExpertCache {
             }
         }
         let file_count = files.len();
-        let chan_cap = if budget >= (256 << 20) { 2048 } else { 64 };
+        let chan_cap = if budget >= (256 << 20) { 2048 } else { 256 };
         let (sender, receiver) = mpsc::sync_channel::<Job>(chan_cap);
         let shared = Arc::new(Shared::default());
         let files = Arc::new(files);

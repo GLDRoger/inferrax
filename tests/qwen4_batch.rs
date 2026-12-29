@@ -4173,3 +4173,62 @@ fn qwen4_ssd_prefix_roundtrip_ple_hybrid_qsa_and_mtp() {
         let _ = fs::remove_dir_all(&dir_mm);
     }
 }
+
+#[test]
+fn qwen4_heterogeneous_positions_cc4_matches_serial() {
+    // 4 concurrent requests at distinct prompt lengths/positions exercising cc=4 batched
+    // decode (heterogeneous `pos` + staggered completion + late arrival) bit-exact vs serial.
+    let f = Fixture::with_bad_token(true, false, 0.5);
+    let ckpt = f.open();
+    let specs: [(&str, Vec<u32>, usize); 5] = [
+        ("het-0", vec![0, 1, 2], 8),
+        ("het-1", vec![1, 2, 0, 1, 2, 0, 1], 10),
+        ("het-2", vec![2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0], 6),
+        ("het-3", vec![0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2], 12),
+        ("het-4", vec![1, 0, 2, 1, 0], 7),
+    ];
+
+    let mut expected = std::collections::HashMap::new();
+    for (id, prompt, max_new) in &specs {
+        let mut d = ckpt.decoder().unwrap();
+        let mut logits = d.prefill(prompt).unwrap();
+        let mut out = Vec::with_capacity(*max_new);
+        for _ in 0..*max_new {
+            let tok = greedy_token(&logits).unwrap();
+            out.push(tok);
+            if out.len() < *max_new {
+                logits = d.step(tok).unwrap();
+            }
+        }
+        expected.insert((*id).to_string(), out);
+    }
+
+    let mut sched = Scheduler::new(&ckpt, 4, 256).unwrap();
+    for (id, prompt, max_new) in &specs[..4] {
+        sched.submit(id, prompt.clone(), *max_new).unwrap();
+    }
+    let mut got: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
+    let mut ticks = 0usize;
+    let mut submitted_late = false;
+    while !sched.is_empty() {
+        for ev in sched.tick().unwrap() {
+            assert!(ev.error.is_none(), "unexpected error for {}: {:?}", ev.id, ev.error);
+            if let Some(tok) = ev.token {
+                got.entry(ev.id).or_default().push(tok);
+            }
+        }
+        ticks += 1;
+        if !submitted_late && ticks == 4 {
+            let (id, prompt, max_new) = &specs[4];
+            sched.submit(id, prompt.clone(), *max_new).unwrap();
+            submitted_late = true;
+        }
+    }
+    for (id, _, _) in &specs {
+        assert_eq!(
+            got.get(*id).map(Vec::as_slice),
+            Some(expected[*id].as_slice()),
+            "heterogeneous cc=4 Qwen4 decode diverged for {id}"
+        );
+    }
+}

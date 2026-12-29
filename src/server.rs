@@ -4264,6 +4264,8 @@ impl Server {
                         } else {
                             let fmt = if cfg_for_thread.draft_format_explicit {
                                 cfg_for_thread.draft_format
+                            } else if DFlash2::is_native_affine4_dir(dpath) {
+                                QuantFormat::Int4Affine
                             } else {
                                 default_dflash2_format(&model)
                             };
@@ -4637,7 +4639,7 @@ impl Server {
                     }
                     if sched.is_empty() {
                         if !prewarm_planes.is_empty() {
-                            if !model.prewarm_expert_step(&prewarm_planes, &mut prewarm_cursor, 48) {
+                            if !model.prewarm_expert_step(&prewarm_planes, &mut prewarm_cursor, 32) {
                                 prewarm_planes.clear();
                                 sync_stats(&sched, &model, clients.len(), total_requests, true);
                             }

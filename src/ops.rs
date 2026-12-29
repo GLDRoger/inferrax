@@ -346,6 +346,32 @@ pub(crate) struct OpsTreeKvLayerItem {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub(crate) struct OpsBatchSeqItem {
+    pub k_cache_addr: u64,
+    pub v_cache_addr: u64,
+    pub ks_addr: u64,
+    pub vs_addr: u64,
+    pub tok_off: u32,
+    pub count: u32,
+    pub base_pos: u32,
+    pub kv_cap: u32,
+    pub sliding: u32,
+    pub det_base_blk: u32,
+    pub det_splits: u32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpsBatchConvItem {
+    pub state0_addr: u64,
+    pub state1_addr: u64,
+    pub hist0_addr: u64,
+    pub hist1_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct OpsTreeKvParams {
     pub base_pos: u32,
     pub keep: u32,
@@ -527,6 +553,11 @@ const OP_QK_ROPE_KV_WRITE: u32 = 37;
 const OP_POST_PRE_NORM_XH: u32 = 38;
 const OP_SWIGLU_TO_XH: u32 = 39;
 const OP_AFFINE4_SWIGLU: u32 = 40;
+const OP_QK_ROPE_KV_BATCH: u32 = 41;
+const OP_ATTN_FLASH_BATCH: u32 = 42;
+const OP_QR_CLIP_BATCH: u32 = 43;
+const OP_KV_CONV_WRITE_BATCH: u32 = 44;
+const OP_SHORT_CONV_BATCH: u32 = 45;
 
 unsafe extern "C" {
     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
@@ -2149,6 +2180,199 @@ impl OpsTape {
         c.b[8] = v_scales.unwrap_or(OpsBuf::NULL);
         c.b[9] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion { qk_rope_kv: params };
+        self.cmds.push(c);
+    }
+
+    /// Multi-sequence zero-barrier batched Q-norm+RoPE + K-norm+RoPE + FP16/INT8 KV write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_rope_kv_write_batch(
+        &mut self,
+        q_buf: OpsBuf,
+        k_in: OpsBuf,
+        v_in: OpsBuf,
+        q_gamma: Option<OpsBuf>,
+        k_gamma: Option<OpsBuf>,
+        seq_tbl: OpsBuf,
+        n_seqs: usize,
+        seq_kv_bufs: &[OpsBuf],
+        params: OpsQkRopeKvParams,
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.extend_from_slice(seq_kv_bufs);
+        let mut c = Self::blank(OP_QK_ROPE_KV_BATCH);
+        c.count = n_seqs as u32;
+        c.bytes = bstart as u64;
+        c.aux_u32 = seq_kv_bufs.len() as u32;
+        c.b[0] = q_buf;
+        c.b[1] = k_in;
+        c.b[2] = v_in;
+        c.b[3] = q_gamma.unwrap_or(OpsBuf::NULL);
+        c.b[4] = k_gamma.unwrap_or(OpsBuf::NULL);
+        c.b[5] = seq_tbl;
+        c.p = OpsParamsUnion { qk_rope_kv: params };
+        self.cmds.push(c);
+    }
+
+    /// Multi-sequence zero-barrier batched Split-K NAX + exact FP32 tail attention with optional
+    /// direct `(out_h, out_xsum)` writeback for the following `o_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_flash_batch(
+        &mut self,
+        q_buf: OpsBuf,
+        rel_q: Option<OpsBuf>,
+        rel_proj: Option<OpsBuf>,
+        sinks: Option<OpsBuf>,
+        gate: Option<OpsBuf>,
+        out: OpsBuf,
+        part_ml: OpsBuf,
+        part_o: OpsBuf,
+        out_h: Option<OpsBuf>,
+        out_xsum: Option<OpsBuf>,
+        seq_tbl: OpsBuf,
+        n_seqs: usize,
+        seq_kv_bufs: &[OpsBuf],
+        params: OpsAttnParams,
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.extend_from_slice(seq_kv_bufs);
+        let mut c = Self::blank(OP_ATTN_FLASH_BATCH);
+        c.count = n_seqs as u32;
+        c.flags = u32::from(out_h.is_some()) | (u32::from(out_xsum.is_some()) << 1);
+        c.bytes = bstart as u64;
+        c.aux_u32 = seq_kv_bufs.len() as u32;
+        c.b[0] = q_buf;
+        c.b[1] = rel_q.unwrap_or(OpsBuf::NULL);
+        c.b[2] = rel_proj.unwrap_or(OpsBuf::NULL);
+        c.b[3] = sinks.unwrap_or(OpsBuf::NULL);
+        c.b[4] = gate.unwrap_or(OpsBuf::NULL);
+        c.b[5] = out;
+        c.b[6] = part_ml;
+        c.b[7] = part_o;
+        c.b[8] = out_h.unwrap_or(OpsBuf::NULL);
+        c.b[9] = out_xsum.unwrap_or(OpsBuf::NULL);
+        c.b[10] = seq_tbl;
+        c.p = OpsParamsUnion { attn: params };
+        self.cmds.push(c);
+    }
+
+    /// Multi-sequence zero-barrier batched Q+R L2-clip + log-scaling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qr_clip_scale_batch(
+        &mut self,
+        q: OpsBuf,
+        q_scale: OpsBuf,
+        r: OpsBuf,
+        r_scale: OpsBuf,
+        seq_tbl: OpsBuf,
+        n_seqs: usize,
+        total_tokens: usize,
+        nq: usize,
+        q_hd: usize,
+        r_hd: usize,
+        q_thresh: f32,
+        r_thresh: f32,
+        log_floor: f32,
+        log_alpha: f32,
+    ) {
+        let mut c = Self::blank(OP_QR_CLIP_BATCH);
+        c.count = n_seqs as u32;
+        c.b[0] = q;
+        c.b[1] = q_scale;
+        c.b[2] = r;
+        c.b[3] = r_scale;
+        c.b[4] = seq_tbl;
+        c.p = OpsParamsUnion {
+            qr_clip: OpsQrClipParams {
+                count: total_tokens as u32,
+                nq: nq as u32,
+                q_hd: q_hd as u32,
+                r_hd: r_hd as u32,
+                base_pos: n_seqs as u32,
+                q_thresh,
+                r_thresh,
+                log_floor,
+                log_alpha,
+            },
+        };
+        self.cmds.push(c);
+    }
+
+    /// Multi-sequence zero-barrier batched K/V static/dynamic ShortConv + L2-clip + V-norm + KV write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_conv_write_batch(
+        &mut self,
+        k_in: OpsBuf,
+        v_in: OpsBuf,
+        k_w: OpsBuf,
+        v_w: OpsBuf,
+        dyn_kw: Option<OpsBuf>,
+        dyn_vw: Option<OpsBuf>,
+        seq_tbl: OpsBuf,
+        conv_tbl: OpsBuf,
+        n_seqs: usize,
+        resident_bufs: &[OpsBuf],
+        save_hist: bool,
+        mut params: OpsAttnParams,
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.extend_from_slice(resident_bufs);
+        params.base_pos = n_seqs as u32;
+        params.splits = u32::from(dyn_kw.is_some()) | (u32::from(save_hist) << 1);
+        let mut c = Self::blank(OP_KV_CONV_WRITE_BATCH);
+        c.count = n_seqs as u32;
+        c.bytes = bstart as u64;
+        c.aux_u32 = resident_bufs.len() as u32;
+        c.b[0] = k_in;
+        c.b[1] = v_in;
+        c.b[2] = k_w;
+        c.b[3] = v_w;
+        c.b[4] = dyn_kw.unwrap_or(OpsBuf::NULL);
+        c.b[5] = dyn_vw.unwrap_or(OpsBuf::NULL);
+        c.b[6] = seq_tbl;
+        c.b[7] = conv_tbl;
+        c.p = OpsParamsUnion { attn: params };
+        self.cmds.push(c);
+    }
+
+    /// Multi-sequence zero-barrier batched static k=4 ShortConvolution + optional residual + optional hist save.
+    #[allow(clippy::too_many_arguments)]
+    pub fn short_conv_batch(
+        &mut self,
+        x: OpsBuf,
+        weight: OpsBuf,
+        resid: Option<OpsBuf>,
+        out: OpsBuf,
+        seq_tbl: OpsBuf,
+        conv_tbl: OpsBuf,
+        n_seqs: usize,
+        resident_bufs: &[OpsBuf],
+        total_tokens: usize,
+        channels: usize,
+        inv_scale: f32,
+        save_hist: bool,
+    ) {
+        let bstart = self.extra_bufs.len();
+        self.extra_bufs.extend_from_slice(resident_bufs);
+        let mut c = Self::blank(OP_SHORT_CONV_BATCH);
+        c.count = n_seqs as u32;
+        c.bytes = bstart as u64;
+        c.aux_u32 = resident_bufs.len() as u32;
+        c.b[0] = x;
+        c.b[1] = weight;
+        c.b[2] = resid.unwrap_or(OpsBuf::NULL);
+        c.b[3] = out;
+        c.b[4] = seq_tbl;
+        c.b[5] = conv_tbl;
+        c.p = OpsParamsUnion {
+            conv: OpsConvParams {
+                count: total_tokens as u32,
+                channels: channels as u32,
+                n_heads: n_seqs as u32,
+                has_resid: u32::from(resid.is_some()),
+                inv_scale,
+                save_hist: u32::from(save_hist),
+            },
+        };
         self.cmds.push(c);
     }
 

@@ -1453,6 +1453,168 @@ kernel void m5_mqa_flash(constant M5MqaShape &s [[buffer(0)]],
     }
 }
 
+struct M5MqaSplitShape {
+    uint heads, dim, qkv_stride;
+    uint base_pos, span, first;
+    uint kv_fp16, use_indices, topk;
+    uint splits, pad0, pad1;
+};
+
+// 8-Head-per-TG Split-K MQA FlashAttention for dim == 256, heads % 8 == 0:
+// All 8 SIMDs (8 Q heads) cooperatively load 4 FP16 KV rows (or 2 FP32 KV rows) into
+// 4 KB SRAM -> 8x lower KV DRAM bandwidth AND 16x higher GPU occupancy across splits!
+// Grid: (heads / 8, splits, span), TG: (256, 1, 1).
+kernel void m5_mqa_flash_split(constant M5MqaSplitShape &s [[buffer(0)]],
+                               device const float *qkv [[buffer(1)]],
+                               device const uchar *kv_raw [[buffer(2)]],
+                               device float *part_ml [[buffer(3)]],
+                               device float *part_o [[buffer(4)]],
+                               device const uint *indices [[buffer(5)]],
+                               device const uint *stop [[buffer(6)]],
+                               uint3 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint head = group.x * 8u + sg;
+    uint sp = group.y;
+    uint t = group.z;
+    if (head >= s.heads || sp >= s.splits || t >= s.span) return;
+    uint tok = s.first + t;
+    uint seq_len = s.base_pos + t + 1u;
+    bool indexed = (s.use_indices != 0u) && (seq_len > s.topk);
+    uint attend_len = indexed ? s.topk : seq_len;
+    float scale = rsqrt(256.0f);
+
+    uint chunk = (attend_len + s.splits - 1u) / s.splits;
+    uint j_start = sp * chunk;
+    uint j_end = min(attend_len, j_start + chunk);
+
+    device const float4 *q4 = reinterpret_cast<device const float4 *>(
+        qkv + ulong(tok) * s.qkv_stride + ulong(head) * 256u);
+    float4 qa = q4[lane];
+    float4 qb = q4[lane + 32u];
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float4 acc_a = float4(0.0f);
+    float4 acc_b = float4(0.0f);
+
+    threadgroup half4 tg_kv_h4[4][128]; // 4 KB SRAM (4 FP16 KV rows or 2 FP32 KV rows)
+    uint r0 = tid >> 7;
+    uint c4 = tid & 127u;
+
+    if (s.kv_fp16) {
+        auto kv_h4 = reinterpret_cast<device const half4 *>(kv_raw);
+        for (uint j0 = j_start; j0 < j_end; j0 += 4u) {
+            uint n_rows = min(4u, j_end - j0);
+            if (r0 < n_rows) {
+                uint p0 = indexed ? indices[ulong(t) * s.topk + j0 + r0] : (j0 + r0);
+                tg_kv_h4[r0][c4] = kv_h4[ulong(p0) * 128ul + c4];
+            }
+            uint r1 = r0 + 2u;
+            if (r1 < n_rows) {
+                uint p1 = indexed ? indices[ulong(t) * s.topk + j0 + r1] : (j0 + r1);
+                tg_kv_h4[r1][c4] = kv_h4[ulong(p1) * 128ul + c4];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = 0u; r < n_rows; ++r) {
+                float4 ka = float4(tg_kv_h4[r][lane]);
+                float4 kb = float4(tg_kv_h4[r][lane + 32u]);
+                float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * scale;
+                float m_new = max(m_val, score);
+                float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+                float w = exp(score - m_new);
+                float4 va = float4(tg_kv_h4[r][64u + lane]);
+                float4 vb = float4(tg_kv_h4[r][64u + lane + 32u]);
+                acc_a = acc_a * alpha + w * va;
+                acc_b = acc_b * alpha + w * vb;
+                l_val = l_val * alpha + w;
+                m_val = m_new;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        auto kv_f4 = reinterpret_cast<device const float4 *>(kv_raw);
+        threadgroup float4 *tg_kv_f4 = reinterpret_cast<threadgroup float4 *>(tg_kv_h4);
+        for (uint j0 = j_start; j0 < j_end; j0 += 2u) {
+            uint n_rows = min(2u, j_end - j0);
+            if (r0 < n_rows) {
+                uint p0 = indexed ? indices[ulong(t) * s.topk + j0 + r0] : (j0 + r0);
+                tg_kv_f4[r0 * 128u + c4] = kv_f4[ulong(p0) * 128ul + c4];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = 0u; r < n_rows; ++r) {
+                uint base = r * 128u;
+                float4 ka = tg_kv_f4[base + lane];
+                float4 kb = tg_kv_f4[base + lane + 32u];
+                float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * scale;
+                float m_new = max(m_val, score);
+                float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+                float w = exp(score - m_new);
+                float4 va = tg_kv_f4[base + 64u + lane];
+                float4 vb = tg_kv_f4[base + 64u + lane + 32u];
+                acc_a = acc_a * alpha + w * va;
+                acc_b = acc_b * alpha + w * vb;
+                l_val = l_val * alpha + w;
+                m_val = m_new;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    ulong pidx = (ulong(tok) * s.heads + head) * s.splits + sp;
+    if (lane == 0u) {
+        part_ml[pidx * 2ul] = m_val;
+        part_ml[pidx * 2ul + 1ul] = l_val;
+    }
+    device float4 *po4 = reinterpret_cast<device float4 *>(part_o + pidx * 256ul);
+    po4[lane] = acc_a;
+    po4[lane + 32u] = acc_b;
+}
+
+// Zero-barrier Split-K MQA reduction for dim == 256.
+// Grid: (heads, span, 1), TG: (64, 1, 1) -> 1 thread per float4 of dim=256!
+kernel void m5_mqa_flash_reduce(constant M5MqaSplitShape &s [[buffer(0)]],
+                                device const float *part_ml [[buffer(1)]],
+                                device const float *part_o [[buffer(2)]],
+                                device float *output [[buffer(3)]],
+                                device atomic_uint *invalid [[buffer(4)]],
+                                device const uint *stop [[buffer(5)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint head = group.x;
+    uint t = group.y;
+    if (head >= s.heads || t >= s.span || tid >= 64u) return;
+    uint tok = s.first + t;
+    ulong base_p = (ulong(tok) * s.heads + head) * s.splits;
+
+    float gm = -INFINITY;
+    for (uint sp = 0u; sp < s.splits; ++sp) {
+        float m = part_ml[(base_p + sp) * 2ul];
+        if (m > gm) gm = m;
+    }
+    float gl = 0.0f;
+    float4 sum4 = float4(0.0f);
+    for (uint sp = 0u; sp < s.splits; ++sp) {
+        float l = part_ml[(base_p + sp) * 2ul + 1ul];
+        if (l > 0.0f) {
+            float c = exp(part_ml[(base_p + sp) * 2ul] - gm);
+            gl += l * c;
+            device const float4 *po4 = reinterpret_cast<device const float4 *>(part_o + (base_p + sp) * 256ul);
+            sum4 += po4[tid] * c;
+        }
+    }
+    float4 res = sum4 / gl;
+    if (!isfinite(res.x) || !isfinite(res.y) || !isfinite(res.z) || !isfinite(res.w)) {
+        atomic_fetch_or_explicit(invalid, 1u << (tok & 31u), memory_order_relaxed);
+    }
+    device float4 *out4 = reinterpret_cast<device float4 *>(
+        output + ulong(tok) * (s.heads * 256u) + ulong(head) * 256u);
+    out4[tid] = res;
+}
+
 // ---------------------------------------------------------------------------
 // GPU-Resident 3-bit Indirect MoE (512 experts, top_k == 10, latent 768 -> 4096 -> 768)
 // ---------------------------------------------------------------------------
@@ -2229,8 +2391,8 @@ kernel void m5_mxfp4_moe_w1_act(constant M5MoeShape &s [[buffer(0)]],
         uint wi = (col >> 3) + lane;
         uint gi = (col >> 5) + lg;
         uint xoff4 = (col >> 2) + lane * 2u;
-        float4 xa = x4[xoff4];
-        float4 xb = x4[xoff4 + 1u];
+        half4 xa = half4(x4[xoff4]);
+        half4 xb = half4(x4[xoff4 + 1u]);
 
         uint p0 = w0[wi];
         uint p1 = w0[w_stride + wi];
@@ -2242,14 +2404,14 @@ kernel void m5_mxfp4_moe_w1_act(constant M5MoeShape &s [[buffer(0)]],
         float sc2 = quant_ue8m0_to_float(s0[2u * s_stride + gi]);
         float sc3 = quant_ue8m0_to_float(s0[3u * s_stride + gi]);
 
-        float d0 = dot(float4(quant_decode_fp4_u16(ushort(p0))), xa)
-                 + dot(float4(quant_decode_fp4_u16(ushort(p0 >> 16))), xb);
-        float d1 = dot(float4(quant_decode_fp4_u16(ushort(p1))), xa)
-                 + dot(float4(quant_decode_fp4_u16(ushort(p1 >> 16))), xb);
-        float d2 = dot(float4(quant_decode_fp4_u16(ushort(p2))), xa)
-                 + dot(float4(quant_decode_fp4_u16(ushort(p2 >> 16))), xb);
-        float d3 = dot(float4(quant_decode_fp4_u16(ushort(p3))), xa)
-                 + dot(float4(quant_decode_fp4_u16(ushort(p3 >> 16))), xb);
+        float d0 = float(dot(quant_decode_fp4_u16(ushort(p0)), xa)
+                       + dot(quant_decode_fp4_u16(ushort(p0 >> 16)), xb));
+        float d1 = float(dot(quant_decode_fp4_u16(ushort(p1)), xa)
+                       + dot(quant_decode_fp4_u16(ushort(p1 >> 16)), xb));
+        float d2 = float(dot(quant_decode_fp4_u16(ushort(p2)), xa)
+                       + dot(quant_decode_fp4_u16(ushort(p2 >> 16)), xb));
+        float d3 = float(dot(quant_decode_fp4_u16(ushort(p3)), xa)
+                       + dot(quant_decode_fp4_u16(ushort(p3 >> 16)), xb));
 
         acc0 = fma(d0, sc0, acc0);
         acc1 = fma(d1, sc1, acc1);
@@ -2301,11 +2463,11 @@ kernel void m5_mxfp4_moe_w2_combine(constant M5MoeShape &s [[buffer(0)]],
             uint2 pk = w64[(col >> 4) + lane];
             float sc = quant_ue8m0_to_float(srow[(col >> 5) + lg]);
             uint xoff4 = (col >> 2) + lane * 4u;
-            float d = dot(float4(quant_decode_fp4_u16(ushort(pk.x))),       x4[xoff4 + 0u])
-                    + dot(float4(quant_decode_fp4_u16(ushort(pk.x >> 16))), x4[xoff4 + 1u])
-                    + dot(float4(quant_decode_fp4_u16(ushort(pk.y))),       x4[xoff4 + 2u])
-                    + dot(float4(quant_decode_fp4_u16(ushort(pk.y >> 16))), x4[xoff4 + 3u]);
-            acc = fma(d, sc, acc);
+            half d0 = dot(quant_decode_fp4_u16(ushort(pk.x)),       half4(x4[xoff4 + 0u]))
+                    + dot(quant_decode_fp4_u16(ushort(pk.x >> 16)), half4(x4[xoff4 + 1u]));
+            half d1 = dot(quant_decode_fp4_u16(ushort(pk.y)),       half4(x4[xoff4 + 2u]))
+                    + dot(quant_decode_fp4_u16(ushort(pk.y >> 16)), half4(x4[xoff4 + 3u]));
+            acc = fma(float(d0) + float(d1), sc, acc);
         }
     } else {
         uint lg = lane >> 2;
@@ -2313,9 +2475,9 @@ kernel void m5_mxfp4_moe_w2_combine(constant M5MoeShape &s [[buffer(0)]],
             uint pk = wrow[(col >> 3) + lane];
             float sc = quant_ue8m0_to_float(srow[(col >> 5) + lg]);
             uint xoff4 = (col >> 2) + lane * 2u;
-            float d = dot(float4(quant_decode_fp4_u16(ushort(pk))),       x4[xoff4 + 0u])
-                    + dot(float4(quant_decode_fp4_u16(ushort(pk >> 16))), x4[xoff4 + 1u]);
-            acc = fma(d, sc, acc);
+            half d = dot(quant_decode_fp4_u16(ushort(pk)),       half4(x4[xoff4 + 0u]))
+                   + dot(quant_decode_fp4_u16(ushort(pk >> 16)), half4(x4[xoff4 + 1u]));
+            acc = fma(float(d), sc, acc);
         }
     }
     acc = simd_sum(acc);
@@ -2368,25 +2530,25 @@ inline void m5_mxfp4_moe_w1_grp_run(device const float *latent,
         float sc2 = quant_ue8m0_to_float(s0[2u * s_stride + gi]);
         float sc3 = quant_ue8m0_to_float(s0[3u * s_stride + gi]);
 
-        float4 w0a = float4(quant_decode_fp4_u16(ushort(p0))) * sc0;
-        float4 w0b = float4(quant_decode_fp4_u16(ushort(p0 >> 16))) * sc0;
-        float4 w1a = float4(quant_decode_fp4_u16(ushort(p1))) * sc1;
-        float4 w1b = float4(quant_decode_fp4_u16(ushort(p1 >> 16))) * sc1;
-        float4 w2a = float4(quant_decode_fp4_u16(ushort(p2))) * sc2;
-        float4 w2b = float4(quant_decode_fp4_u16(ushort(p2 >> 16))) * sc2;
-        float4 w3a = float4(quant_decode_fp4_u16(ushort(p3))) * sc3;
-        float4 w3b = float4(quant_decode_fp4_u16(ushort(p3 >> 16))) * sc3;
+        half4 w0a = quant_decode_fp4_u16(ushort(p0));
+        half4 w0b = quant_decode_fp4_u16(ushort(p0 >> 16));
+        half4 w1a = quant_decode_fp4_u16(ushort(p1));
+        half4 w1b = quant_decode_fp4_u16(ushort(p1 >> 16));
+        half4 w2a = quant_decode_fp4_u16(ushort(p2));
+        half4 w2b = quant_decode_fp4_u16(ushort(p2 >> 16));
+        half4 w3a = quant_decode_fp4_u16(ushort(p3));
+        half4 w3b = quant_decode_fp4_u16(ushort(p3 >> 16));
 
         uint xoff4 = (col >> 2) + lane * 2u;
         #pragma clang loop unroll(full)
         for (uint i = 0; i < N; ++i) {
             ulong base4 = ulong(inputs[i]) * cols4 + xoff4;
-            float4 xa = x4[base4];
-            float4 xb = x4[base4 + 1u];
-            acc[i][0] += dot(w0a, xa) + dot(w0b, xb);
-            acc[i][1] += dot(w1a, xa) + dot(w1b, xb);
-            acc[i][2] += dot(w2a, xa) + dot(w2b, xb);
-            acc[i][3] += dot(w3a, xa) + dot(w3b, xb);
+            half4 xa = half4(x4[base4]);
+            half4 xb = half4(x4[base4 + 1u]);
+            acc[i][0] = fma(float(dot(w0a, xa) + dot(w0b, xb)), sc0, acc[i][0]);
+            acc[i][1] = fma(float(dot(w1a, xa) + dot(w1b, xb)), sc1, acc[i][1]);
+            acc[i][2] = fma(float(dot(w2a, xa) + dot(w2b, xb)), sc2, acc[i][2]);
+            acc[i][3] = fma(float(dot(w3a, xa) + dot(w3b, xb)), sc3, acc[i][3]);
         }
     }
     #pragma clang loop unroll(full)
@@ -2441,38 +2603,87 @@ inline void m5_mxfp4_moe_w2_grp_run(device const float *hidden,
     auto x4 = reinterpret_cast<device const float4 *>(hidden);
 
     float acc[N][4] = {};
-    uint lg = lane >> 2;
-    for (uint col = 0; col < s.inter; col += 256u) {
-        uint wi = (col >> 3) + lane;
-        uint gi = (col >> 5) + lg;
-        uint p0 = w0[wi];
-        uint p1 = w0[w_stride + wi];
-        uint p2 = w0[2u * w_stride + wi];
-        uint p3 = w0[3u * w_stride + wi];
-        float sc0 = quant_ue8m0_to_float(s0[gi]);
-        float sc1 = quant_ue8m0_to_float(s0[s_stride + gi]);
-        float sc2 = quant_ue8m0_to_float(s0[2u * s_stride + gi]);
-        float sc3 = quant_ue8m0_to_float(s0[3u * s_stride + gi]);
+    if (s.inter % 512u == 0u) {
+        auto w64 = reinterpret_cast<device const uint2 *>(w0);
+        uint w64_stride = w_stride >> 1;
+        uint lg = lane >> 1;
+        for (uint col = 0; col < s.inter; col += 512u) {
+            uint wi = (col >> 4) + lane;
+            uint gi = (col >> 5) + lg;
+            uint2 p0 = w64[wi];
+            uint2 p1 = w64[w64_stride + wi];
+            uint2 p2 = w64[2u * w64_stride + wi];
+            uint2 p3 = w64[3u * w64_stride + wi];
+            float sc0 = quant_ue8m0_to_float(s0[gi]);
+            float sc1 = quant_ue8m0_to_float(s0[s_stride + gi]);
+            float sc2 = quant_ue8m0_to_float(s0[2u * s_stride + gi]);
+            float sc3 = quant_ue8m0_to_float(s0[3u * s_stride + gi]);
 
-        float4 w0a = float4(quant_decode_fp4_u16(ushort(p0))) * sc0;
-        float4 w0b = float4(quant_decode_fp4_u16(ushort(p0 >> 16))) * sc0;
-        float4 w1a = float4(quant_decode_fp4_u16(ushort(p1))) * sc1;
-        float4 w1b = float4(quant_decode_fp4_u16(ushort(p1 >> 16))) * sc1;
-        float4 w2a = float4(quant_decode_fp4_u16(ushort(p2))) * sc2;
-        float4 w2b = float4(quant_decode_fp4_u16(ushort(p2 >> 16))) * sc2;
-        float4 w3a = float4(quant_decode_fp4_u16(ushort(p3))) * sc3;
-        float4 w3b = float4(quant_decode_fp4_u16(ushort(p3 >> 16))) * sc3;
+            half4 w0a = quant_decode_fp4_u16(ushort(p0.x));
+            half4 w0b = quant_decode_fp4_u16(ushort(p0.x >> 16));
+            half4 w0c = quant_decode_fp4_u16(ushort(p0.y));
+            half4 w0d = quant_decode_fp4_u16(ushort(p0.y >> 16));
+            half4 w1a = quant_decode_fp4_u16(ushort(p1.x));
+            half4 w1b = quant_decode_fp4_u16(ushort(p1.x >> 16));
+            half4 w1c = quant_decode_fp4_u16(ushort(p1.y));
+            half4 w1d = quant_decode_fp4_u16(ushort(p1.y >> 16));
+            half4 w2a = quant_decode_fp4_u16(ushort(p2.x));
+            half4 w2b = quant_decode_fp4_u16(ushort(p2.x >> 16));
+            half4 w2c = quant_decode_fp4_u16(ushort(p2.y));
+            half4 w2d = quant_decode_fp4_u16(ushort(p2.y >> 16));
+            half4 w3a = quant_decode_fp4_u16(ushort(p3.x));
+            half4 w3b = quant_decode_fp4_u16(ushort(p3.x >> 16));
+            half4 w3c = quant_decode_fp4_u16(ushort(p3.y));
+            half4 w3d = quant_decode_fp4_u16(ushort(p3.y >> 16));
 
-        uint xoff4 = (col >> 2) + lane * 2u;
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < N; ++i) {
-            ulong base4 = ulong(grp.slots[i]) * cols4 + xoff4;
-            float4 xa = x4[base4];
-            float4 xb = x4[base4 + 1u];
-            acc[i][0] += dot(w0a, xa) + dot(w0b, xb);
-            acc[i][1] += dot(w1a, xa) + dot(w1b, xb);
-            acc[i][2] += dot(w2a, xa) + dot(w2b, xb);
-            acc[i][3] += dot(w3a, xa) + dot(w3b, xb);
+            uint xoff4 = (col >> 2) + lane * 4u;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                ulong base4 = ulong(grp.slots[i]) * cols4 + xoff4;
+                half4 xa = half4(x4[base4 + 0u]);
+                half4 xb = half4(x4[base4 + 1u]);
+                half4 xc = half4(x4[base4 + 2u]);
+                half4 xd = half4(x4[base4 + 3u]);
+                acc[i][0] = fma(float(dot(w0a, xa) + dot(w0b, xb)) + float(dot(w0c, xc) + dot(w0d, xd)), sc0, acc[i][0]);
+                acc[i][1] = fma(float(dot(w1a, xa) + dot(w1b, xb)) + float(dot(w1c, xc) + dot(w1d, xd)), sc1, acc[i][1]);
+                acc[i][2] = fma(float(dot(w2a, xa) + dot(w2b, xb)) + float(dot(w2c, xc) + dot(w2d, xd)), sc2, acc[i][2]);
+                acc[i][3] = fma(float(dot(w3a, xa) + dot(w3b, xb)) + float(dot(w3c, xc) + dot(w3d, xd)), sc3, acc[i][3]);
+            }
+        }
+    } else {
+        uint lg = lane >> 2;
+        for (uint col = 0; col < s.inter; col += 256u) {
+            uint wi = (col >> 3) + lane;
+            uint gi = (col >> 5) + lg;
+            uint p0 = w0[wi];
+            uint p1 = w0[w_stride + wi];
+            uint p2 = w0[2u * w_stride + wi];
+            uint p3 = w0[3u * w_stride + wi];
+            float sc0 = quant_ue8m0_to_float(s0[gi]);
+            float sc1 = quant_ue8m0_to_float(s0[s_stride + gi]);
+            float sc2 = quant_ue8m0_to_float(s0[2u * s_stride + gi]);
+            float sc3 = quant_ue8m0_to_float(s0[3u * s_stride + gi]);
+
+            half4 w0a = quant_decode_fp4_u16(ushort(p0));
+            half4 w0b = quant_decode_fp4_u16(ushort(p0 >> 16));
+            half4 w1a = quant_decode_fp4_u16(ushort(p1));
+            half4 w1b = quant_decode_fp4_u16(ushort(p1 >> 16));
+            half4 w2a = quant_decode_fp4_u16(ushort(p2));
+            half4 w2b = quant_decode_fp4_u16(ushort(p2 >> 16));
+            half4 w3a = quant_decode_fp4_u16(ushort(p3));
+            half4 w3b = quant_decode_fp4_u16(ushort(p3 >> 16));
+
+            uint xoff4 = (col >> 2) + lane * 2u;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                ulong base4 = ulong(grp.slots[i]) * cols4 + xoff4;
+                half4 xa = half4(x4[base4]);
+                half4 xb = half4(x4[base4 + 1u]);
+                acc[i][0] = fma(float(dot(w0a, xa) + dot(w0b, xb)), sc0, acc[i][0]);
+                acc[i][1] = fma(float(dot(w1a, xa) + dot(w1b, xb)), sc1, acc[i][1]);
+                acc[i][2] = fma(float(dot(w2a, xa) + dot(w2b, xb)), sc2, acc[i][2]);
+                acc[i][3] = fma(float(dot(w3a, xa) + dot(w3b, xb)), sc3, acc[i][3]);
+            }
         }
     }
     #pragma clang loop unroll(full)
@@ -3352,20 +3563,20 @@ inline void prefill_load_mxfp4_tile(device const uint *w_base,
     uint s_stride = K >> 5;
     device const uint *w_ptr = w_base + ulong(row_g) * w_stride + (uint(k) >> 3) + half_g * 4u;
     device const uchar *sc_base = reinterpret_cast<device const uchar *>(w_base + ulong(N) * w_stride);
-    float sc = quant_ue8m0_to_float(sc_base[ulong(row_g) * s_stride + (uint(k) >> 5) + half_g]);
+    half sc = half(quant_ue8m0_to_float(sc_base[ulong(row_g) * s_stride + (uint(k) >> 5) + half_g]));
     uint w0 = w_ptr[0];
     uint w1 = w_ptr[1];
     uint w2 = w_ptr[2];
     uint w3 = w_ptr[3];
     threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + half_g * 32u);
-    dst4[0] = half4(float4(quant_decode_fp4_u16(ushort(w0)))       * sc);
-    dst4[1] = half4(float4(quant_decode_fp4_u16(ushort(w0 >> 16))) * sc);
-    dst4[2] = half4(float4(quant_decode_fp4_u16(ushort(w1)))       * sc);
-    dst4[3] = half4(float4(quant_decode_fp4_u16(ushort(w1 >> 16))) * sc);
-    dst4[4] = half4(float4(quant_decode_fp4_u16(ushort(w2)))       * sc);
-    dst4[5] = half4(float4(quant_decode_fp4_u16(ushort(w2 >> 16))) * sc);
-    dst4[6] = half4(float4(quant_decode_fp4_u16(ushort(w3)))       * sc);
-    dst4[7] = half4(float4(quant_decode_fp4_u16(ushort(w3 >> 16))) * sc);
+    dst4[0] = quant_decode_fp4_u16(ushort(w0))       * sc;
+    dst4[1] = quant_decode_fp4_u16(ushort(w0 >> 16)) * sc;
+    dst4[2] = quant_decode_fp4_u16(ushort(w1))       * sc;
+    dst4[3] = quant_decode_fp4_u16(ushort(w1 >> 16)) * sc;
+    dst4[4] = quant_decode_fp4_u16(ushort(w2))       * sc;
+    dst4[5] = quant_decode_fp4_u16(ushort(w2 >> 16)) * sc;
+    dst4[6] = quant_decode_fp4_u16(ushort(w3))       * sc;
+    dst4[7] = quant_decode_fp4_u16(ushort(w3 >> 16)) * sc;
 }
 
 #if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
@@ -3801,14 +4012,15 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
     (void)qkv;
     if (t >= s.span) return;
     constexpr int BM = 16, BK = 64, BD = 64, NSG = 4;
-    threadgroup uint4 smem[512];      // 8 KB (16B aligned): tg_kv[64*64] half aliased with tg_s/tg_out[16*64] float
-    threadgroup half *tg_kv = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup uint4 smem[1024];     // 16 KB (16B aligned): double-buffered tg_kv[2][64*64] half; tg_s[16*64] aliases slot 0
+    threadgroup half *tg_kv0 = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *tg_kv1 = reinterpret_cast<threadgroup half *>(smem + 512);
     threadgroup float *tg_s = reinterpret_cast<threadgroup float *>(smem);
     threadgroup half tg_p[BM * BK];   // 2 KB: softmax probabilities
     threadgroup uint tg_idx[BK];      // 256 B: gathered KV positions
     threadgroup float tg_m[BM];       // 64 B
     threadgroup float tg_l[BM];       // 64 B
-    threadgroup float tg_alpha[BM];   // 64 B -> 10.5 KB total SRAM (2-3 TGs/core!)
+    threadgroup float tg_alpha[BM];   // 64 B -> 18.5 KB total SRAM (2 TGs/core, overlapped DRAM gathers!)
 
     uint tok = s.first + t;
     uint seq_len = s.base_pos + t + 1u;
@@ -3832,13 +4044,14 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
     mpp::tensor_ops::matmul2d<desc_pv, execution_simdgroups<NSG>> op_pv;
 
     auto tQ0 = tensor<device half, dextents<int, 2>, tensor_inline>(qh_base, dextents<int, 2>(BD, BM), array<int, 2>{1, 256});
-    auto tKV = tensor<threadgroup half, extents<int, BD, BK>, tensor_inline>(tg_kv, extents<int, BD, BK>());
+    auto tKV0 = tensor<threadgroup half, extents<int, BD, BK>, tensor_inline>(tg_kv0, extents<int, BD, BK>());
+    auto tKV1 = tensor<threadgroup half, extents<int, BD, BK>, tensor_inline>(tg_kv1, extents<int, BD, BK>());
     auto tP  = tensor<threadgroup half, extents<int, BK, BM>, tensor_inline>(tg_p, extents<int, BK, BM>());
-    auto s_acc = op_qk.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tKV), float>();
-    auto o0 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
-    auto o1 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
-    auto o2 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
-    auto o3 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
+    auto s_acc = op_qk.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tKV0), float>();
+    auto o0 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV0), float>();
+    auto o1 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV0), float>();
+    auto o2 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV0), float>();
+    auto o3 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV0), float>();
     uchar o_row[32];
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
@@ -3849,13 +4062,16 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
     }
 
     device const uint4 *kv_u4 = reinterpret_cast<device const uint4 *>(kv_h);
-    threadgroup uint4 *tg_kv_u4 = smem;
     uint r_base = tid >> 3;          // 0..15 (8 adjacent lanes load 1 full 128B cache line!)
     uint c_u4   = tid & 7u;          // 0..7 (16 B/lane -> 128 B/row coalesced)
-    threadgroup uint4 *dst0 = tg_kv_u4 + (r_base +  0u) * 8u + c_u4;
-    threadgroup uint4 *dst1 = tg_kv_u4 + (r_base + 16u) * 8u + c_u4;
-    threadgroup uint4 *dst2 = tg_kv_u4 + (r_base + 32u) * 8u + c_u4;
-    threadgroup uint4 *dst3 = tg_kv_u4 + (r_base + 48u) * 8u + c_u4;
+    threadgroup uint4 *dst0_a = smem + (r_base +  0u) * 8u + c_u4;
+    threadgroup uint4 *dst1_a = smem + (r_base + 16u) * 8u + c_u4;
+    threadgroup uint4 *dst2_a = smem + (r_base + 32u) * 8u + c_u4;
+    threadgroup uint4 *dst3_a = smem + (r_base + 48u) * 8u + c_u4;
+    threadgroup uint4 *dst0_b = smem + 512u + (r_base +  0u) * 8u + c_u4;
+    threadgroup uint4 *dst1_b = smem + 512u + (r_base + 16u) * 8u + c_u4;
+    threadgroup uint4 *dst2_b = smem + 512u + (r_base + 32u) * 8u + c_u4;
+    threadgroup uint4 *dst3_b = smem + 512u + (r_base + 48u) * 8u + c_u4;
 
     for (uint k0 = 0; k0 < attend_len; k0 += uint(BK)) {
         uint k_len = min(uint(BK), attend_len - k0);
@@ -3870,24 +4086,42 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
         ulong p2 = ulong(tg_idx[r_base + 32u]) * 64ul + c_u4;
         ulong p3 = ulong(tg_idx[r_base + 48u]) * 64ul + c_u4;
 
-        // 1. S[16, 64] = Q[16, 256] @ K[64, 256]^T across 4 x 64-dim chunks.
+        // 1. Double-buffered S[16, 64] = Q[16, 256] @ K[64, 256]^T across 4 x 64-dim chunks.
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
             if (s_acc.is_valid_element(i)) s_acc[i] = 0.0f;
         }
+        *dst0_a = kv_u4[p0];
+        *dst1_a = kv_u4[p1];
+        *dst2_a = kv_u4[p2];
+        *dst3_a = kv_u4[p3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int buf = 0;
+        #pragma clang loop unroll(full)
         for (int dc = 0; dc < 4; ++dc) {
-            uint off_k = uint(dc) * 8u;
-            *dst0 = kv_u4[p0 + off_k];
-            *dst1 = kv_u4[p1 + off_k];
-            *dst2 = kv_u4[p2 + off_k];
-            *dst3 = kv_u4[p3 + off_k];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             auto tQc = tensor<device half, dextents<int, 2>, tensor_inline>(
                 qh_base + uint(dc) * 64u, dextents<int, 2>(BD, BM), array<int, 2>{1, 256});
-            op_qk.run(tQc, tKV, s_acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (buf == 0) op_qk.run(tQc, tKV0, s_acc);
+            else          op_qk.run(tQc, tKV1, s_acc);
+            if (dc + 1 < 4) {
+                uint off_k = uint(dc + 1) * 8u;
+                if (buf == 0) {
+                    *dst0_b = kv_u4[p0 + off_k];
+                    *dst1_b = kv_u4[p1 + off_k];
+                    *dst2_b = kv_u4[p2 + off_k];
+                    *dst3_b = kv_u4[p3 + off_k];
+                } else {
+                    *dst0_a = kv_u4[p0 + off_k];
+                    *dst1_a = kv_u4[p1 + off_k];
+                    *dst2_a = kv_u4[p2 + off_k];
+                    *dst3_a = kv_u4[p3 + off_k];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                buf ^= 1;
+            }
         }
-
+        // Note: dc==3 finished on tKV1 (buf==1), so slot 0 (tg_s) is already idle!
         auto tS = tensor<threadgroup float, extents<int, BK, BM>, tensor_inline>(tg_s, extents<int, BK, BM>());
         s_acc.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3913,9 +4147,14 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
                 tg_l[r] = tg_l[r] * alpha + l_tile;
             }
         }
+        // Preload V dc==0 into slot 1 (disjoint from tg_s in slot 0!) concurrently with softmax!
+        *dst0_b = kv_u4[p0 + 32u];
+        *dst1_b = kv_u4[p1 + 32u];
+        *dst2_b = kv_u4[p2 + 32u];
+        *dst3_b = kv_u4[p3 + 32u];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Rescale O accumulators and run O[16, 256] += P[16, 64] @ V[64, 256].
+        // 3. Rescale O accumulators and run double-buffered O[16, 256] += P[16, 64] @ V[64, 256].
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
             if (o0.is_valid_element(i)) {
@@ -3923,19 +4162,31 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
                 o0[i] *= al; o1[i] *= al; o2[i] *= al; o3[i] *= al;
             }
         }
+        buf = 1;
+        #pragma clang loop unroll(full)
         for (int dc = 0; dc < 4; ++dc) {
-            uint off_v = 32u + uint(dc) * 8u;
-            *dst0 = kv_u4[p0 + off_v];
-            *dst1 = kv_u4[p1 + off_v];
-            *dst2 = kv_u4[p2 + off_v];
-            *dst3 = kv_u4[p3 + off_v];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (dc == 0)      op_pv.run(tP, tKV, o0);
-            else if (dc == 1) op_pv.run(tP, tKV, o1);
-            else if (dc == 2) op_pv.run(tP, tKV, o2);
-            else              op_pv.run(tP, tKV, o3);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (dc == 0)      op_pv.run(tP, tKV1, o0);
+            else if (dc == 1) op_pv.run(tP, tKV0, o1);
+            else if (dc == 2) op_pv.run(tP, tKV1, o2);
+            else              op_pv.run(tP, tKV0, o3);
+            if (dc + 1 < 4) {
+                uint off_v = 32u + uint(dc + 1) * 8u;
+                if (buf == 1) {
+                    *dst0_a = kv_u4[p0 + off_v];
+                    *dst1_a = kv_u4[p1 + off_v];
+                    *dst2_a = kv_u4[p2 + off_v];
+                    *dst3_a = kv_u4[p3 + off_v];
+                } else {
+                    *dst0_b = kv_u4[p0 + off_v];
+                    *dst1_b = kv_u4[p1 + off_v];
+                    *dst2_b = kv_u4[p2 + off_v];
+                    *dst3_b = kv_u4[p3 + off_v];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                buf ^= 1;
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // 4. Normalize by l_row and write coalesced float4 output[tok, 0..16, 256].

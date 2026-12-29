@@ -383,10 +383,10 @@ static bool ds_encode_nax_stop(EmlxLinear *linear, EmlxDsState *st, id<MTLComput
     if (!is_mxfp8 && !is_bf16) return false;
     bool allow_small = (st->allow_nax_small == YES);
     if (is_mxfp8) {
-        // In MTP draft (allow_small), use NAX for M >= 2 (no target parity impact, 2x faster!).
-        // In backbone verify, keep exact FP32-activation SIMT q512 for M <= 6 so L0 == L2 == L5
-        // is 100% bit-exact even on bare prompts!
-        uint32_t min_m = allow_small ? 2u : 8u;
+        // In MTP draft (allow_small), use NAX for M >= 2.
+        // On production-sized MXFP8 matrices (>= 1024x1024), use hardware NAX starting at
+        // M >= 5 (avoids q512 M=5..6 double-pass while keeping M=1..4 on zero-cast 1-pass SIMT).
+        uint32_t min_m = allow_small ? 2u : ((rows >= 1024u && cols >= 1024u) ? 5u : 8u);
         if (count < min_m || rows < (count >= 64u ? 64u : 256u) || cols < 128u || (cols % 128u) != 0u) return false;
     } else {
         // In MTP draft (allow_small), allow BF16 NAX for M >= 2 (2x faster MTP lm_head!).
@@ -482,6 +482,8 @@ static bool ds_encode_proj(EmlxLinear *linear, EmlxDsState *st, id<MTLComputeCom
             if (qfmt == QuantFmtBf16 && count >= 2u && rows >= 1024u && cols >= 64u && (cols % 64u) == 0u) {
                 fmode = 2u;
             }
+        } else if (qfmt == QuantFmtMxFp8 && count >= 5u && rows >= 1024u && cols >= 1024u) {
+            fmode = 0u;
         } else {
             fmode = (count <= 6u) ? 1u : 0u;
         }
@@ -573,7 +575,7 @@ static bool ds_encode_shared_swiglu(EmlxLinear *linear, EmlxDsState *st, id<MTLC
     uint32_t cols = sh_w1->layout.cols;
     bool both_mxfp8 = (sh_w1->layout.quant_fmt == QuantFmtMxFp8 + 1u) &&
                       (sh_w3->layout.quant_fmt == QuantFmtMxFp8 + 1u);
-    uint32_t sw_min_m = st->allow_nax_small ? 2u : 8u;
+    uint32_t sw_min_m = st->allow_nax_small ? 2u : ((rows >= 1024u && cols >= 1024u) ? 5u : 8u);
     if (linear->has_metal41 && linear->has_native_nax && both_mxfp8 && count >= sw_min_m &&
         rows >= 64u && (cols % 128u) == 0u && st->s_qwork && st->p.cast_f32_to_f16_stop) {
         uint32_t BM = (count >= 64u && rows >= 256u) ? 64u : 16u;
@@ -661,10 +663,10 @@ static bool ds_encode_wo_a(EmlxLinear *linear, EmlxDsState *st, id<MTLComputeCom
                                         stop_buf, stop_off, stop_addr)) {
                         return false;
                     }
-                    // For count > 6 (NAX prefill), `encode_quant_matmul_ex` uses `st->s_qwork`
-                    // as activation quantization scratch; serialize per-group NAX launches so
-                    // adjacent groups never race on `s_qwork` (count <= 6 uses SIMT q512, 0 scratch!).
-                    if (count > 6u && gi + 1u < gn) {
+                    // For count >= 5 (NAX verify/prefill), `encode_quant_matmul_ex` / `ds_encode_nax_stop`
+                    // uses `st->s_qwork` as activation scratch; serialize per-group NAX launches so
+                    // adjacent groups never race on `s_qwork` (count <= 4 uses SIMT q512, 0 scratch!).
+                    if (count >= 5u && gi + 1u < gn) {
                         ds_barrier(enc);
                     }
                 }

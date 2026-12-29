@@ -969,6 +969,41 @@ fn bf16_dot_f32(a: &[f32], b_bf16_bytes: &[u8]) -> f32 {
 }
 
 impl DFlash2 {
+    /// Returns true if `draft_dir` stores its transformer projection weights directly
+    /// as MLX group-64 4-bit affine (`U32` `.weight` + F16/BF16 `.scales`/`.biases`),
+    /// allowing zero-loss direct `Int4Affine` loading with sub-second boot!
+    pub fn is_native_affine4_dir(draft_dir: &Path) -> bool {
+        // SAFETY: read-only header/metadata inspection of immutable checkpoint dir.
+        let Ok(ckpt) = (unsafe { Checkpoint::open(draft_dir) }) else {
+            return false;
+        };
+        for prefix in ["", "model."] {
+            let wname = format!("{prefix}layers.0.self_attn.q_proj.weight");
+            let sname = format!("{prefix}layers.0.self_attn.q_proj.scales");
+            let bname = format!("{prefix}layers.0.self_attn.q_proj.biases");
+            if let (Ok((Dtype::U32, ws, _)), Ok((sd, ss, _)), Ok((bd, bs, _))) = (
+                ckpt.raw_tensor(&wname),
+                ckpt.raw_tensor(&sname),
+                ckpt.raw_tensor(&bname),
+            ) {
+                if ws.len() == 2
+                    && ss.len() == 2
+                    && bs.len() == 2
+                    && ws[0] == ss[0]
+                    && ws[0] == bs[0]
+                    && ws[1] == ss[1] * 8
+                    && ss[1] == bs[1]
+                    && (ws[1] * 8).is_multiple_of(256)
+                    && sd == bd
+                    && matches!(sd, Dtype::F16 | Dtype::BF16)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Load a local DFlash2 checkpoint in its native BF16 weights and validate
     /// compatibility against `target`.
     ///
@@ -1441,11 +1476,20 @@ impl DFlash2 {
             }
         };
         let has_q4_src = mat_jobs.iter().any(|(s, _, _)| matches!(s, RawMatSource::Affine4G64 { .. }));
+        let q4_direct_stream = has_q4_src
+            && !matches!(weight_format, QuantFormat::Int4Affine | QuantFormat::Int8Affine | QuantFormat::Bf16);
         let n_jobs = mat_jobs.len();
         let next_job = std::sync::atomic::AtomicUsize::new(0);
-        // Cap concurrent Affine4G64 workers to 4 so transient BF16 scratch stays < 0.8 GiB
-        // (eliminates +4.5 GiB peak physical footprint spike while keeping ~2.5-3.8s total boot!).
-        let max_workers = if has_q4_src { 4 } else { 16 };
+        // Zero-allocation streaming path (`QuantMatrix::from_checkpoint_matrix`) already
+        // parallelizes rows across up to 16 threads internally (<2 MiB transient RAM), so
+        // run 1-2 outer workers to avoid oversubscription; Int4Affine copies directly on 16 threads!
+        let max_workers = if q4_direct_stream {
+            4
+        } else if has_q4_src && !matches!(weight_format, QuantFormat::Int4Affine) {
+            4
+        } else {
+            16
+        };
         let n_workers = std::thread::available_parallelism()
             .map_or(8, |n| n.get())
             .min(max_workers)
@@ -1474,32 +1518,78 @@ impl DFlash2 {
                                 qmat(&z, rows, cols)
                             }
                             RawMatSource::Affine4G64 { w, s, b, is_f16 } => {
-                                let groups = cols / 64;
-                                let mut tmp = vec![0u8; rows * cols * 2];
-                                for r in 0..rows {
-                                    let wr = &w[r * (cols / 2)..(r + 1) * (cols / 2)];
-                                    let sr = &s[r * groups * 2..(r + 1) * groups * 2];
-                                    let br = &b[r * groups * 2..(r + 1) * groups * 2];
-                                    let dr = &mut tmp[r * cols * 2..(r + 1) * cols * 2];
-                                    for g in 0..groups {
-                                        let sc = unpack_u16(sr[g * 2], sr[g * 2 + 1], *is_f16);
-                                        let bi = unpack_u16(br[g * 2], br[g * 2 + 1], *is_f16);
-                                        let wg = &wr[g * 32..(g + 1) * 32];
-                                        let dg = &mut dr[g * 128..(g + 1) * 128];
-                                        for i in 0..32 {
-                                            let byte = wg[i];
-                                            let v0 = (byte & 0x0f) as f32 * sc + bi;
-                                            let v1 = (byte >> 4) as f32 * sc + bi;
-                                            let b0 = f32_to_bf16_bits(v0).to_le_bytes();
-                                            let b1 = f32_to_bf16_bits(v1).to_le_bytes();
-                                            dg[i * 4] = b0[0];
-                                            dg[i * 4 + 1] = b0[1];
-                                            dg[i * 4 + 2] = b1[0];
-                                            dg[i * 4 + 3] = b1[1];
+                                if weight_format == QuantFormat::Int4Affine && cols.is_multiple_of(256) {
+                                    // Direct zero-requant copy (only converts F16 scales/biases to BF16 if needed!).
+                                    let groups = cols / 64;
+                                    let code_bytes = (rows * (cols / 2)).next_multiple_of(256);
+                                    let param_bytes = (rows * groups * 2).next_multiple_of(256);
+                                    let mut out = vec![0u8; code_bytes + 2 * param_bytes];
+                                    out[..w.len()].copy_from_slice(w);
+                                    let (_, rest) = out.split_at_mut(code_bytes);
+                                    let (s_dst, b_dst) = rest.split_at_mut(param_bytes);
+                                    if *is_f16 {
+                                        for i in 0..(rows * groups) {
+                                            let su = f32_to_bf16_bits(unpack_u16(s[i * 2], s[i * 2 + 1], true)).to_le_bytes();
+                                            let bu = f32_to_bf16_bits(unpack_u16(b[i * 2], b[i * 2 + 1], true)).to_le_bytes();
+                                            s_dst[i * 2] = su[0];
+                                            s_dst[i * 2 + 1] = su[1];
+                                            b_dst[i * 2] = bu[0];
+                                            b_dst[i * 2 + 1] = bu[1];
+                                        }
+                                    } else {
+                                        s_dst[..s.len()].copy_from_slice(s);
+                                        b_dst[..b.len()].copy_from_slice(b);
+                                    }
+                                    Ok((out, 1.0))
+                                } else if !matches!(weight_format, QuantFormat::Int4Affine | QuantFormat::Int8Affine | QuantFormat::Bf16) {
+                                    // 16-thread zero-spike streaming direct conversion from mmap'd 4-bit to MxFp4/NvFp4/MxFp8/etc.!
+                                    let aff = crate::linear::Affine {
+                                        bits: 4,
+                                        group: 64,
+                                        dtype: if *is_f16 { Dtype::F16 } else { Dtype::BF16 },
+                                        scales: s,
+                                        biases: b,
+                                    };
+                                    QuantMatrix::from_checkpoint_matrix(
+                                        weight_format,
+                                        rows,
+                                        cols,
+                                        Dtype::U32,
+                                        w,
+                                        Some(aff),
+                                    )
+                                    .map(|qm| {
+                                        let ts = qm.tensor_scale();
+                                        (qm.as_bytes().to_vec(), ts)
+                                    })
+                                } else {
+                                    let groups = cols / 64;
+                                    let mut tmp = vec![0u8; rows * cols * 2];
+                                    for r in 0..rows {
+                                        let wr = &w[r * (cols / 2)..(r + 1) * (cols / 2)];
+                                        let sr = &s[r * groups * 2..(r + 1) * groups * 2];
+                                        let br = &b[r * groups * 2..(r + 1) * groups * 2];
+                                        let dr = &mut tmp[r * cols * 2..(r + 1) * cols * 2];
+                                        for g in 0..groups {
+                                            let sc = unpack_u16(sr[g * 2], sr[g * 2 + 1], *is_f16);
+                                            let bi = unpack_u16(br[g * 2], br[g * 2 + 1], *is_f16);
+                                            let wg = &wr[g * 32..(g + 1) * 32];
+                                            let dg = &mut dr[g * 128..(g + 1) * 128];
+                                            for i in 0..32 {
+                                                let byte = wg[i];
+                                                let v0 = (byte & 0x0f) as f32 * sc + bi;
+                                                let v1 = (byte >> 4) as f32 * sc + bi;
+                                                let b0 = f32_to_bf16_bits(v0).to_le_bytes();
+                                                let b1 = f32_to_bf16_bits(v1).to_le_bytes();
+                                                dg[i * 4] = b0[0];
+                                                dg[i * 4 + 1] = b0[1];
+                                                dg[i * 4 + 2] = b1[0];
+                                                dg[i * 4 + 3] = b1[1];
+                                            }
                                         }
                                     }
+                                    qmat(&tmp, rows, cols)
                                 }
-                                qmat(&tmp, rows, cols)
                             }
                         };
                         *res_ref[idx].lock().unwrap() = Some(res);

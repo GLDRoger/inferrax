@@ -2040,3 +2040,162 @@ fn inkling2_ssd_prefix_persist_restore_bit_exact() {
         assert_eq!(got, want, "cap-bounded Inkling2+DSpark restore must remain bit-exact");
     }
 }
+
+/// Cross-request batched decode (`Scheduler::new`, cc=4 -> `Inkling2::forward_batch_capturing`)
+/// and batched linear speculative verify (`Scheduler::with_dflash2`, cc=4, lookahead=3 ->
+/// `Inkling2::forward_batch_capturing` with deferred conv rollback + tap capture) match
+/// independent serial decoders bit-for-bit on both looped and unlooped fixtures and both
+/// FP16 & INT8 KV caches across SWA wrap + KV growth!
+#[test]
+fn inkling2_batched_decode_and_verify_bit_exact_parity() {
+    for looped in [false, true] {
+        let (dir, oracle) = build_fixture(looped, if looped { 0xba7c_0001 } else { 0xba7c_0002 });
+        let vocab = oracle.unpadded_vocab as u32;
+        let h = oracle.hidden;
+        let inter = oracle.inter;
+        let nq = oracle.nq;
+        let nk = oracle.nk;
+        let hd = oracle.hd;
+        let full_vocab = oracle.vocab;
+        let rank = 8usize;
+        let top_k = 8usize;
+        let gs = 16usize;
+        let ks = 2usize;
+        let mask_id = (oracle.unpadded_vocab - 1) as u32;
+
+        // Build a matching 1-layer DFlash2 draft checkpoint targeting visits [0, 2].
+        let draft_dir = TempDir(dir.0.join("dflash2_batch_draft"));
+        fs::create_dir_all(&draft_dir.0).unwrap();
+        fs::write(
+            draft_dir.0.join("config.json"),
+            json!({
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_hidden_layers": 1,
+                "num_attention_heads": nq,
+                "num_key_value_heads": nk,
+                "head_dim": hd,
+                "vocab_size": full_vocab,
+                "block_size": 4,
+                "sliding_window": 32,
+                "is_causal": true,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10_000.0,
+                "dflash_config": {
+                    "block_size": 4,
+                    "target_layer_ids": [0, 2],
+                    "mask_token_id": mask_id,
+                    "conv_kernel_size": ks,
+                    "conv_group_size": gs,
+                    "selector_rank": rank,
+                    "selector_top_k": top_k
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut rng = Rng(if looped { 0xd00d_1111 } else { 0xd00d_2222 });
+        let mut tb = TensorBuilder::new();
+        let mut push = |tb: &mut TensorBuilder, name: &str, shape: &[usize], scale: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|_| rng.f32(scale)).collect();
+            tb.push_bf16(name, shape, &v);
+        };
+        push(&mut tb, "fc.weight", &[h, 2 * h], 0.15);
+        push(&mut tb, "hidden_norm.weight", &[h], 0.8);
+        push(&mut tb, "norm.weight", &[h], 0.8);
+        push(&mut tb, "candidate_selector.hidden_projection.weight", &[rank, h], 0.15);
+        push(&mut tb, "candidate_selector.predecessor_codebook", &[full_vocab, rank], 0.2);
+        push(&mut tb, "candidate_selector.successor_codebook", &[full_vocab, rank], 0.2);
+        push(&mut tb, "layers.0.input_layernorm.weight", &[h], 0.8);
+        push(&mut tb, "layers.0.post_attention_layernorm.weight", &[h], 0.8);
+        push(&mut tb, "layers.0.attention_conv.base_kernel", &[2, ks, h], 0.1);
+        push(&mut tb, "layers.0.attention_conv.kernel_projection.weight", &[2 * ks * (h / gs), h], 0.1);
+        push(&mut tb, "layers.0.mlp_conv.base_kernel", &[2, ks, h], 0.1);
+        push(&mut tb, "layers.0.mlp_conv.kernel_projection.weight", &[2 * ks * (h / gs), h], 0.1);
+        push(&mut tb, "layers.0.self_attn.q_proj.weight", &[nq * hd, h], 0.15);
+        push(&mut tb, "layers.0.self_attn.k_proj.weight", &[nk * hd, h], 0.15);
+        push(&mut tb, "layers.0.self_attn.v_proj.weight", &[nk * hd, h], 0.15);
+        push(&mut tb, "layers.0.self_attn.o_proj.weight", &[h, nq * hd], 0.15);
+        push(&mut tb, "layers.0.self_attn.q_norm.weight", &[hd], 0.8);
+        push(&mut tb, "layers.0.self_attn.k_norm.weight", &[hd], 0.8);
+        push(&mut tb, "layers.0.mlp.gate_proj.weight", &[inter, h], 0.15);
+        push(&mut tb, "layers.0.mlp.up_proj.weight", &[inter, h], 0.15);
+        push(&mut tb, "layers.0.mlp.down_proj.weight", &[h, inter], 0.15);
+        tb.write_to(&draft_dir.0.join("model.safetensors"));
+
+        // 4 heterogeneous prompts spanning different lengths (including crossing sliding=4 and kv_cap=256).
+        let prompts: [Vec<u32>; 4] = [
+            (0..7).map(|i| ((i * 5 + 1) as u32) % vocab).collect(),
+            (0..19).map(|i| ((i * 11 + 3) as u32) % vocab).collect(),
+            (0..73).map(|i| ((i * 13 + 5) as u32) % vocab).collect(),
+            (0..253).map(|i| ((i * 17 + 7) as u32) % vocab).collect(),
+        ];
+        let n_gen = 16usize;
+
+        for mode in [KvCacheMode::Fp16, KvCacheMode::Int8] {
+            let mut ckpt = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+            ckpt.set_shared_cache_bytes(64 << 20);
+            ckpt.set_kv_cache(mode);
+
+            // Ground truth from 4 independent serial decoders.
+            let serial: Vec<Vec<u32>> = prompts
+                .iter()
+                .map(|p| {
+                    let mut d = ckpt.decoder().unwrap();
+                    ink_greedy_run(&mut d, p, n_gen)
+                })
+                .collect();
+
+            // (a) Batched plain decode via Scheduler (cc=4 heterogeneous positions).
+            {
+                let mut sched = inferrax::scheduler::Scheduler::new(&ckpt, 4, 512).unwrap();
+                let mut got: [Vec<u32>; 4] = Default::default();
+                for (i, p) in prompts.iter().enumerate() {
+                    sched.submit(&format!("p{i}"), p.clone(), n_gen).unwrap();
+                }
+                while !sched.is_empty() {
+                    for ev in sched.tick().unwrap() {
+                        assert!(ev.error.is_none(), "batched plain error: {:?}", ev.error);
+                        if let Some(t) = ev.token {
+                            let idx: usize = ev.id[1..].parse().unwrap();
+                            got[idx].push(t);
+                        }
+                    }
+                }
+                for i in 0..4 {
+                    assert_eq!(
+                        got[i], serial[i],
+                        "batched plain mismatch looped={looped} mode={mode:?} seq={i}"
+                    );
+                }
+            }
+
+            // (b) Batched DFlash2 speculative verify via Scheduler (cc=4, lookahead=3 => 4x4=16 tokens/batch,
+            //     exercising heterogeneous partial-accept deferred conv rollback + tap capture!).
+            {
+                let draft = unsafe { inferrax::dflash2::DFlash2::open(&draft_dir.0, &ckpt) }.unwrap();
+                let mut sched = inferrax::scheduler::Scheduler::with_dflash2(&ckpt, &draft, 4, 512, 3).unwrap();
+                let mut got: [Vec<u32>; 4] = Default::default();
+                for (i, p) in prompts.iter().enumerate() {
+                    sched.submit(&format!("v{i}"), p.clone(), n_gen).unwrap();
+                }
+                while !sched.is_empty() {
+                    for ev in sched.tick().unwrap() {
+                        assert!(ev.error.is_none(), "batched dflash2 error: {:?}", ev.error);
+                        if let Some(t) = ev.token {
+                            let idx: usize = ev.id[1..].parse().unwrap();
+                            got[idx].push(t);
+                        }
+                    }
+                }
+                for i in 0..4 {
+                    assert_eq!(
+                        got[i], serial[i],
+                        "batched dflash2 verify mismatch looped={looped} mode={mode:?} seq={i}"
+                    );
+                }
+            }
+        }
+    }
+}

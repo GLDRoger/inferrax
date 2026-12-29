@@ -29,6 +29,21 @@ pub(crate) struct Shape {
     pub rope_delta: i32,
 }
 
+impl Shape {
+    pub(crate) fn same_geometry(&self, other: &Self) -> bool {
+        self.nk == other.nk
+            && self.heads == other.heads
+            && self.dk == other.dk
+            && self.dv == other.dv
+            && self.conv == other.conv
+            && self.gate == other.gate
+            && self.rotary == other.rotary
+            && self.eps == other.eps
+            && self.theta == other.theta
+            && self.offset == other.offset
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct MropeChunk<'a> {
     pub pos: &'a [u32],
@@ -506,6 +521,8 @@ struct AttentionLayer {
     sources: [*mut c_void; 8],
     logs: [DeltaLog; 8],
     qk_slots: [u32; 8],
+    seq_pos: [u32; 8],
+    seq_rope_delta: [i32; 8],
     sequences: usize,
     shape: Shape,
     jobs: *const NativeProjection,
@@ -1232,17 +1249,21 @@ impl State {
         let mut qsa_block_states = [ptr::null_mut(); 8];
         let mut sources = [ptr::null_mut(); 8];
         let mut qk_slots = [0u32; 8];
+        let mut seq_pos = [0u32; 8];
+        let mut seq_rope_delta = [0i32; 8];
         if self.from_backup {
             sources[0] = self.backup;
             qk_slots[0] = self.backup_qk_slot;
         } else {
             qk_slots[0] = self.qk_slot;
         }
+        seq_pos[0] = self.shape.pos;
+        seq_rope_delta[0] = self.shape.rope_delta;
         states[0] = &mut self.memory;
         qsa_raw_states[0] = &mut self.qsa_raw_k;
         qsa_block_states[0] = &mut self.qsa_block_k;
         AttentionLayer {
-            states, sources, logs, qk_slots, sequences: 1, shape: Shape { offset, ..self.shape }, jobs,
+            states, sources, logs, qk_slots, seq_pos, seq_rope_delta, sequences: 1, shape: Shape { offset, ..self.shape }, jobs,
             weights: self.weights.as_ptr(),
             weights_buf: self.weights_buf.as_ref().map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
             weight_count: self.weights.len(),
@@ -1259,12 +1280,12 @@ impl State {
 
     /// Bind consecutive layers. Only the prefix through the first
     /// miss advances. Its final post-attention residual is the host fallback.
-    pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
+    pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], starts: &[usize], eps: f32,
                          slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                          mrope: Option<MropeChunk<'_>>)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
     {
-        Self::routed_inner(gpu, layers, streams, pos, eps, slabs, final_spec, mrope, None)
+        Self::routed_inner(gpu, layers, streams, starts, eps, slabs, final_spec, mrope, None)
     }
 
     pub(crate) fn routed_tree(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
@@ -1272,10 +1293,10 @@ impl State {
                               tree: &TreeMeta)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
     {
-        Self::routed_inner(gpu, layers, streams, pos, eps, slabs, final_spec, None, Some(tree))
+        Self::routed_inner(gpu, layers, streams, &[pos], eps, slabs, final_spec, None, Some(tree))
     }
 
-    fn routed_inner(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
+    fn routed_inner(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], starts: &[usize], eps: f32,
                     slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
                     mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
@@ -1285,7 +1306,7 @@ impl State {
         }
         let channels = streams[0].len();
         let sequences = layers[0].states.len();
-        if !(1..=8).contains(&sequences) || !streams.len().is_multiple_of(sequences)
+        if !(1..=8).contains(&sequences) || starts.len() != sequences || !streams.len().is_multiple_of(sequences)
             || streams.iter().any(|x| x.len() != channels || !all_finite(x)) {
             return Err("invalid Qwen4 routed inputs".into());
         }
@@ -1342,14 +1363,28 @@ impl State {
                     }
                     let first = layer.states.iter().next().ok_or("missing routed state")?;
                     let first_shape = first.shape;
-                    let max_pos = first.max_pos;
-                    if layer.states.len() != sequences || layer.states.iter().any(|s| s.poisoned || s.shape != first_shape) {
+                    let first_qsa = first.qsa;
+                    let qsa_sparse0 = first_shape.conv == 0
+                        && first_qsa.block_topk > 0
+                        && first_qsa.compress_ratio > 0
+                        && ((starts[0] + span) as u32 / first_qsa.compress_ratio) > first_qsa.block_topk;
+                    if layer.states.len() != sequences
+                        || layer.states.iter().enumerate().any(|(r, s)| {
+                            let sp = s.shape.conv == 0
+                                && s.qsa.block_topk > 0
+                                && s.qsa.compress_ratio > 0
+                                && ((starts[r] + span) as u32 / s.qsa.compress_ratio) > s.qsa.block_topk;
+                            s.poisoned || !s.shape.same_geometry(&first_shape) || s.qsa != first_qsa || sp != qsa_sparse0
+                        })
+                    {
                         scratch.work = work;
                         return Err("inconsistent routed attention states".into());
                     }
-                    if !(1..=MAX_ROUTED_ROWS).contains(&span) || pos != first_shape.pos as usize || pos + span > max_pos {
+                    if !(1..=MAX_ROUTED_ROWS).contains(&span)
+                        || layer.states.iter().zip(starts).any(|(s, &p)| p != s.shape.pos as usize || p + span > s.max_pos)
+                    {
                         scratch.work = work;
-                        return Err(format!("invalid resident attention input at position {pos}"));
+                        return Err(format!("invalid resident attention input at position {}", starts[0]));
                     }
                     (b.attention.as_ptr(), b.mixers.as_ptr(), None, [ptr::null(); 2], b.norm_bufs)
                 }
@@ -1373,14 +1408,32 @@ impl State {
                         *dst = NativeProjection::matrix(m)?;
                     }
                     for i in [1, 4] { jobs[i].layout.silu_scale = 0.25; }
-                    let first_shape = layer.states.iter().next().ok_or("missing routed state")?.shape;
-                    if layer.states.len() != sequences || layer.states.iter().any(|s| s.poisoned || s.shape != first_shape) {
+                    let first = layer.states.iter().next().ok_or("missing routed state")?;
+                    let first_shape = first.shape;
+                    let first_qsa = first.qsa;
+                    let qsa_sparse0 = first_shape.conv == 0
+                        && first_qsa.block_topk > 0
+                        && first_qsa.compress_ratio > 0
+                        && ((starts[0] + span) as u32 / first_qsa.compress_ratio) > first_qsa.block_topk;
+                    if layer.states.len() != sequences
+                        || layer.states.iter().enumerate().any(|(r, s)| {
+                            let sp = s.shape.conv == 0
+                                && s.qsa.block_topk > 0
+                                && s.qsa.compress_ratio > 0
+                                && ((starts[r] + span) as u32 / s.qsa.compress_ratio) > s.qsa.block_topk;
+                            s.poisoned || !s.shape.same_geometry(&first_shape) || s.qsa != first_qsa || sp != qsa_sparse0
+                        })
+                    {
                         scratch.work = work;
                         return Err("inconsistent routed attention states".into());
                     }
+                    if layer.states.iter().zip(starts).any(|(s, &p)| p != s.shape.pos as usize || p + span > s.max_pos) {
+                        scratch.work = work;
+                        return Err(format!("invalid resident attention input at position {}", starts[0]));
+                    }
                     // The same input streams were validated once before the layer loop.
                     let attention = layer.states.iter().next().unwrap()
-                        .projections_arr(&attn_mats[..*attention_len], span, width, pos, 1.)?;
+                        .projections_arr(&attn_mats[..*attention_len], span, width, starts[0], 1.)?;
                     let norm_buf = norm_bufs.map(|b| b.map_or(ptr::null_mut(), |p| p.handle.as_ptr()));
                     let boxed = Box::new((attention, jobs));
                     let a_ptr = boxed.0.as_ptr();
@@ -1483,6 +1536,8 @@ impl State {
                 item.states[i + 1] = &mut state.memory;
                 item.qsa_raw_states[i + 1] = &mut state.qsa_raw_k;
                 item.qsa_block_states[i + 1] = &mut state.qsa_block_k;
+                item.seq_pos[i + 1] = state.shape.pos;
+                item.seq_rope_delta[i + 1] = state.shape.rope_delta;
                 if state.from_backup {
                     item.sources[i + 1] = state.backup;
                     item.qk_slots[i + 1] = state.backup_qk_slot;

@@ -854,9 +854,23 @@ impl<'a> Scheduler<'a> {
             }
             if let Some((idx, _, rewind_snap)) = best {
                 // Under concurrent serving (`max_sequences > 1`), clone the warm GPU prefix
-                // state in < 1 ms so simultaneous requests all hit the same prefix cache entry
-                // instead of the first request removing it and forcing peers to re-prefill.
-                if self.max_sequences > 1 {
+                // state when other sequences are active/deferred (or when rewinding would
+                // discard a large >1K branch while cache capacity still has room). When the
+                // scheduler is otherwise idle and the hit is an exact match or small reply
+                // rewind, take direct ownership to avoid a full KV-cache GPU blit on every
+                // sequential turn. Any peer arriving later still clones live from `self.sequences`.
+                let small_rewind = rewind_snap.map_or(true, |sidx| {
+                    self.prefix_cache[idx]
+                        .tokens
+                        .len()
+                        .saturating_sub(self.prefix_cache[idx].snapshots[sidx].pos())
+                        <= 1024
+                });
+                let need_clone = self.max_sequences > 1
+                    && (!self.sequences.is_empty()
+                        || !self.deferred.is_empty()
+                        || (!small_rewind && self.prefix_cache.len() < self.prefix_cache_cap));
+                if need_clone {
                     if let Some(mut cloned_dec) = self.prefix_cache[idx].decoder.clone_live() {
                         let entry = &self.prefix_cache[idx];
                         let cloned_entry = if let Some(sidx) = rewind_snap {
@@ -1662,7 +1676,7 @@ impl<'a> Scheduler<'a> {
                                 // Capture snapshot at every multi-chunk prefill boundary and at prompt_len!
                                 let c = sequence.computed;
                                 if self.kv_store.is_some()
-                                    && c > sequence.prefix_offset
+                                    && c.saturating_sub(sequence.prefix_offset) >= self.disk_min_tokens
                                     && c <= sequence.prompt_len
                                     && c >= self.disk_min_tokens
                                     && sequence.fed_tokens.len() == c
@@ -1768,21 +1782,30 @@ impl<'a> Scheduler<'a> {
                                             }
                                         }
                                     } else {
-                                        let eff_cap = if self.checkpoint.is_muse_glimmer() && seq_count >= 2 {
+                                        // Ultra-sparse MoE (e.g. 256-expert Qwen4) hits bandwidth-saturated
+                                        // unique expert explosion at cc>=4 if each sequence also speculates,
+                                        // whereas plain batched cc>=4 decode sustains ~2x higher aggregate tok/s.
+                                        let is_sparse_moe = !self.checkpoint.is_muse_glimmer()
+                                            && !self.checkpoint.is_inkling2_mtp_target();
+                                        let eff_cap = if is_sparse_moe && seq_count >= 4 {
+                                            0
+                                        } else if seq_count >= 2 {
                                             cap.min((16 / seq_count).saturating_sub(1).max(1))
                                         } else {
                                             cap
                                         };
-                                        match df.propose(session, self.checkpoint, &self.head, anchor, eff_cap) {
-                                            Ok(toks) => {
-                                                drafts.extend(
-                                                    toks.into_iter()
-                                                        .map(|id| id as i32)
-                                                        .take_while(|id| !self.stop_ids.contains(id)),
-                                                );
-                                            }
-                                            Err(err) => {
-                                                eprintln!("warning: skipping DFlash2 linear draft for {}: {err}", sequence.id);
+                                        if eff_cap > 0 {
+                                            match df.propose(session, self.checkpoint, &self.head, anchor, eff_cap) {
+                                                Ok(toks) => {
+                                                    drafts.extend(
+                                                        toks.into_iter()
+                                                            .map(|id| id as i32)
+                                                            .take_while(|id| !self.stop_ids.contains(id)),
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    eprintln!("warning: skipping DFlash2 linear draft for {}: {err}", sequence.id);
+                                                }
                                             }
                                         }
                                     }
@@ -1803,7 +1826,9 @@ impl<'a> Scheduler<'a> {
                                     } else {
                                         cap
                                     };
-                                    mtp_pending.push((slot, handle, anchor, eff_cap));
+                                    if eff_cap > 0 {
+                                        mtp_pending.push((slot, handle, anchor, eff_cap));
+                                    }
                                 } else {
                                     let proposed: Vec<i32> = if self.builtin_mtp {
                                         let anchor = *ids.last().expect("nonempty ids");
@@ -2169,6 +2194,12 @@ fn select_prefill_checkpoints(
     image_keys: &[ImageSpanKey],
 ) -> Vec<usize> {
     if prompt_len <= cached_len + 2 {
+        return Vec::new();
+    }
+    // On a warm follow-up turn with a tiny new user suffix (<= 64 tokens after a cached
+    // prefix >= 256 tokens), avoid splitting the suffix across ticks to take a redundant
+    // mid-TTFT GPU KV snapshot just a handful of tokens after `cached_len`.
+    if cached_len >= 256 && prompt_len.saturating_sub(cached_len) <= 64 {
         return Vec::new();
     }
     let inside_image = |pos: usize| {

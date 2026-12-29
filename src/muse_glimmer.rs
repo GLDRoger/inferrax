@@ -15,8 +15,8 @@
 use crate::checkpoint::{Checkpoint, KvCacheMode};
 use crate::linear::{BufferSnapshot, Linear, NativeProjection, Packed, all_finite};
 use crate::ops::{
-    OpsAttnParams, OpsBuf, OpsBuffer, OpsPostPreNormXhParams, OpsQkRopeKvParams, OpsTape,
-    OpsTreeKvLayerItem, OpsTreeKvParams, OpsTreeMeta,
+    OpsAttnParams, OpsBatchSeqItem, OpsBuf, OpsBuffer, OpsPostPreNormXhParams, OpsQkRopeKvParams,
+    OpsTape, OpsTreeKvLayerItem, OpsTreeKvParams, OpsTreeMeta,
 };
 use safetensors::Dtype;
 use serde_json::Value;
@@ -25,12 +25,14 @@ use std::ffi::c_void;
 /// Maximum tokens per chunked prefill GPU submission (2048 keeps the sliding ring at the exact
 /// same 4096-slot power-of-2 cap while halving GPU syncs & weight passes on 4K..131K!).
 const PREFILL_CHUNK: usize = 2048;
-/// Maximum trailing prompt tokens captured for DFlash2 context (matches 2048-token draft window).
-const DFLASH_CAPTURE_TAIL: usize = 2048;
+/// Maximum trailing prompt tokens captured for DFlash2 context (matches Qwen4's 256-token capture window).
+const DFLASH_CAPTURE_TAIL: usize = 256;
 /// Initial per-layer KV allocation for full (global) attention layers.
 const INITIAL_GLOBAL_KV_CAP: usize = 256;
-/// Maximum speculative batch / tree verification window (`<= 16` tokens).
+/// Maximum speculative batch / tree verification window per sequence (`<= 16` tokens).
 pub(crate) const MAX_VERIFY_TOKENS: usize = 16;
+/// Maximum combined tokens across concurrent sequences in `forward_batch_capturing` (`<= 32` tokens).
+pub(crate) const MAX_BATCH_TOKENS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MuseGlimmerConfig {
@@ -419,6 +421,7 @@ impl LayerKvCache {
 struct Scratch {
     cap: usize,
     splits_cap: usize,
+    batch_rows_cap: usize,
     logits_rows: usize,
     need_mlp_f32_tmp: bool,
     x_in: OpsBuffer,
@@ -460,9 +463,11 @@ impl Scratch {
         let mlp_tmp_bytes = if need_mlp_f32_tmp { cap * inter * 4 } else { 256 };
         let n_tiles = cfg.unpadded_vocab.div_ceil(512).max(1);
         let logits_rows = MAX_VERIFY_TOKENS.min(cap.max(1));
+        let batch_rows_cap = MAX_VERIFY_TOKENS;
         Ok(Self {
             cap,
             splits_cap,
+            batch_rows_cap,
             logits_rows,
             need_mlp_f32_tmp,
             x_in: OpsBuffer::new(gpu, cap * h * 4, true)?,
@@ -481,10 +486,10 @@ impl Scratch {
             mlp_xh: OpsBuffer::new(gpu, cap * inter * 2, false)?,
             mlp_xsum: OpsBuffer::new(gpu, cap * inter.div_ceil(64) * 4, false)?,
             logits: OpsBuffer::new(gpu, logits_rows * cfg.vocab * 4, true)?,
-            win_ids: OpsBuffer::new(gpu, MAX_VERIFY_TOKENS * n_tiles * 4, true)?,
-            win_vals: OpsBuffer::new(gpu, MAX_VERIFY_TOKENS * n_tiles * 4, true)?,
-            part_ml: OpsBuffer::new(gpu, MAX_VERIFY_TOKENS * cfg.nq * splits_cap * 8, false)?,
-            part_o: OpsBuffer::new(gpu, MAX_VERIFY_TOKENS * cfg.nq * splits_cap * cfg.head_dim * 4, false)?,
+            win_ids: OpsBuffer::new(gpu, batch_rows_cap * n_tiles * 4, true)?,
+            win_vals: OpsBuffer::new(gpu, batch_rows_cap * n_tiles * 4, true)?,
+            part_ml: OpsBuffer::new(gpu, batch_rows_cap * cfg.nq * splits_cap * 8, false)?,
+            part_o: OpsBuffer::new(gpu, batch_rows_cap * cfg.nq * splits_cap * cfg.head_dim * 4, false)?,
             tree_meta: OpsBuffer::new(gpu, std::mem::size_of::<OpsTreeMeta>().max(256), true)?,
         })
     }
@@ -497,26 +502,57 @@ impl Scratch {
         while next < need {
             next = (next * 2).min(PREFILL_CHUNK.max(need));
         }
+        let prev_batch_rows = self.batch_rows_cap;
         *self = Self::new(gpu, cfg, next, self.splits_cap, self.need_mlp_f32_tmp)?;
+        if prev_batch_rows > self.batch_rows_cap {
+            self.ensure_batch_rows(gpu, cfg, prev_batch_rows, self.splits_cap)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_batch_rows(
+        &mut self,
+        gpu: &Linear,
+        cfg: &MuseGlimmerConfig,
+        need_rows: usize,
+        need_splits: usize,
+    ) -> Result<(), String> {
+        let rows_grow = need_rows > self.batch_rows_cap;
+        let splits_grow = need_splits > self.splits_cap;
+        if !rows_grow && !splits_grow {
+            return Ok(());
+        }
+        let next_rows = if rows_grow {
+            need_rows.next_power_of_two().min(MAX_BATCH_TOKENS).max(need_rows)
+        } else {
+            self.batch_rows_cap
+        };
+        let next_splits = if splits_grow {
+            need_splits.next_power_of_two().min(128).max(need_splits)
+        } else {
+            self.splits_cap
+        };
+        if rows_grow {
+            let n_tiles = cfg.unpadded_vocab.div_ceil(512).max(1);
+            self.win_ids = OpsBuffer::new(gpu, next_rows * n_tiles * 4, true)?;
+            self.win_vals = OpsBuffer::new(gpu, next_rows * n_tiles * 4, true)?;
+        }
+        self.part_ml = OpsBuffer::new(gpu, next_rows * cfg.nq * next_splits * 8, false)?;
+        self.part_o = OpsBuffer::new(gpu, next_rows * cfg.nq * next_splits * cfg.head_dim * 4, false)?;
+        self.batch_rows_cap = next_rows;
+        self.splits_cap = next_splits;
         Ok(())
     }
 
     fn ensure_splits(&mut self, gpu: &Linear, cfg: &MuseGlimmerConfig, need_splits: usize) -> Result<(), String> {
-        if need_splits <= self.splits_cap {
-            return Ok(());
-        }
-        let next = need_splits.next_power_of_two().min(128).max(need_splits);
-        self.part_ml = OpsBuffer::new(gpu, MAX_VERIFY_TOKENS * cfg.nq * next * 8, false)?;
-        self.part_o = OpsBuffer::new(gpu, MAX_VERIFY_TOKENS * cfg.nq * next * cfg.head_dim * 4, false)?;
-        self.splits_cap = next;
-        Ok(())
+        self.ensure_batch_rows(gpu, cfg, self.batch_rows_cap, need_splits)
     }
 
     fn ensure_logits_rows(&mut self, gpu: &Linear, cfg: &MuseGlimmerConfig, need_rows: usize) -> Result<(), String> {
         if need_rows <= self.logits_rows {
             return Ok(());
         }
-        let next = need_rows.min(MAX_VERIFY_TOKENS).max(1);
+        let next = need_rows.min(MAX_BATCH_TOKENS).max(1);
         self.logits = OpsBuffer::new(gpu, next * cfg.vocab * 4, true)?;
         self.logits_rows = next;
         Ok(())
@@ -540,7 +576,7 @@ enum ChunkMode {
 pub(crate) struct MuseGlimmerPromptSnap {
     pub(crate) pos: usize,
     kv_caps: Vec<usize>,
-    bufs: BufferSnapshot,
+    bufs: Option<BufferSnapshot>,
 }
 
 pub(crate) struct MuseGlimmer {
@@ -560,6 +596,8 @@ pub(crate) struct MuseGlimmer {
     taps_cap: usize,
     tree_kv_tbl: OpsBuffer,
     tree_kv_dirty: bool,
+    batch_seq_tbl: Option<OpsBuffer>,
+    batch_seq_cap: usize,
     pending_tree_accept: Option<PendingTreeAccept>,
     tape: OpsTape,
     emb_scratch: Vec<f32>,
@@ -571,28 +609,35 @@ fn upload_f32_vec(gpu: &Linear, vals: &[f32]) -> Result<OpsBuffer, String> {
     Ok(buf)
 }
 
-fn det_kv_splits_needed(base_pos: usize, count: usize, sliding: usize) -> usize {
+fn det_kv_splits_info(base_pos: usize, count: usize, sliding: usize) -> (u32, u32) {
     let k_hi = base_pos + count;
     if sliding > 0 {
         let k_lo_min = (base_pos + 1).saturating_sub(sliding);
         let b0 = k_lo_min >> 7;
         let b1 = if k_hi > 0 { (k_hi - 1) >> 7 } else { 0 };
-        (b1.saturating_sub(b0) + 1).max(1)
-    } else if k_hi <= 256 {
-        ((k_hi + 63) >> 6).max(1)
-    } else if k_hi <= 4096 {
-        4 + ((k_hi - 256 + 255) >> 8)
-    } else if k_hi <= 16_384 {
-        19 + ((k_hi - 4096 + 511) >> 9)
-    } else if k_hi <= 65_536 {
-        43 + ((k_hi - 16_384 + 1023) >> 10)
-    } else if k_hi <= 131_072 {
-        91 + ((k_hi - 65_536 + 2047) >> 11)
-    } else if k_hi <= 393_216 {
-        123 + ((k_hi - 131_072 + 65_535) >> 16)
+        (b0 as u32, (b1.saturating_sub(b0) + 1).max(1) as u32)
     } else {
-        128
+        let s = if k_hi <= 256 {
+            ((k_hi + 63) >> 6).max(1)
+        } else if k_hi <= 4096 {
+            4 + ((k_hi - 256 + 255) >> 8)
+        } else if k_hi <= 16_384 {
+            19 + ((k_hi - 4096 + 511) >> 9)
+        } else if k_hi <= 65_536 {
+            43 + ((k_hi - 16_384 + 1023) >> 10)
+        } else if k_hi <= 131_072 {
+            91 + ((k_hi - 65_536 + 2047) >> 11)
+        } else if k_hi <= 393_216 {
+            123 + ((k_hi - 131_072 + 65_535) >> 16)
+        } else {
+            128
+        };
+        (0u32, s as u32)
     }
+}
+
+fn det_kv_splits_needed(base_pos: usize, count: usize, sliding: usize) -> usize {
+    det_kv_splits_info(base_pos, count, sliding).1 as usize
 }
 
 impl MuseGlimmer {
@@ -760,6 +805,8 @@ impl MuseGlimmer {
             taps_cap: 0,
             tree_kv_tbl,
             tree_kv_dirty: true,
+            batch_seq_tbl: None,
+            batch_seq_cap: 0,
             pending_tree_accept: None,
             tape: OpsTape::default(),
             emb_scratch: Vec::new(),
@@ -1737,9 +1784,17 @@ impl MuseGlimmer {
         let mut kv_caps = Vec::with_capacity(self.kv.len());
         for kv in &self.kv {
             kv_caps.push(kv.kv_cap);
-            kv.raw_ptrs(&mut ptrs);
+            // Global (non-sliding) KV layers are append-only: rolling back to `pos` never
+            // overwrote slots `< pos`, so only sliding-window rings need buffer snapshots.
+            if kv.is_sliding {
+                kv.raw_ptrs(&mut ptrs);
+            }
         }
-        let bufs = gpu.clone_buffers(&ptrs)?;
+        let bufs = if ptrs.is_empty() {
+            None
+        } else {
+            Some(gpu.clone_buffers(&ptrs)?)
+        };
         Some(MuseGlimmerPromptSnap { pos, kv_caps, bufs })
     }
 
@@ -1754,21 +1809,21 @@ impl MuseGlimmer {
                 if kv.kv_cap != cap {
                     return false;
                 }
-            } else if kv.kv_cap < cap {
-                let old_cap = kv.kv_cap;
-                if kv.ensure_cap(gpu, cap, 0).is_err() || kv.kv_cap < cap {
-                    return false;
-                }
-                if kv.kv_cap != old_cap {
-                    self.tree_kv_dirty = true;
-                }
+            } else if kv.kv_cap < snap.pos {
+                return false;
             }
         }
         let mut ptrs = Vec::with_capacity(self.kv.len() * 4);
         for kv in &self.kv {
-            kv.raw_ptrs(&mut ptrs);
+            if kv.is_sliding {
+                kv.raw_ptrs(&mut ptrs);
+            }
         }
-        gpu.restore_buffers(&snap.bufs, &ptrs)
+        match (&snap.bufs, ptrs.is_empty()) {
+            (None, true) => true,
+            (Some(bufs), false) => gpu.restore_buffers(bufs, &ptrs),
+            _ => false,
+        }
     }
 
     pub(crate) fn clone_live(&mut self, c: &Checkpoint, pos: usize) -> Option<Self> {
@@ -1787,16 +1842,23 @@ impl MuseGlimmer {
                 cloned.tree_kv_dirty = true;
             }
         }
-        let mut src_ptrs = Vec::with_capacity(self.kv.len() * 4);
-        let mut dst_ptrs = Vec::with_capacity(cloned.kv.len() * 4);
-        for kv in &self.kv {
-            kv.raw_ptrs(&mut src_ptrs);
+        let mut tape = OpsTape::default();
+        for (dst, src) in cloned.kv.iter().zip(&self.kv) {
+            let rows = if src.is_sliding { src.kv_cap } else { pos.min(src.kv_cap) };
+            if rows == 0 {
+                continue;
+            }
+            let eb = if src.kv_int8 { 1usize } else { 2usize };
+            let copy_kv = rows * src.nk * src.hd * eb;
+            tape.copy_buf(src.k.as_buf(), dst.k.as_buf(), copy_kv);
+            tape.copy_buf(src.v.as_buf(), dst.v.as_buf(), copy_kv);
+            if src.kv_int8 {
+                let copy_s = rows * src.nk * 2;
+                tape.copy_buf(src.ks.as_ref()?.as_buf(), dst.ks.as_ref()?.as_buf(), copy_s);
+                tape.copy_buf(src.vs.as_ref()?.as_buf(), dst.vs.as_ref()?.as_buf(), copy_s);
+            }
         }
-        for kv in &cloned.kv {
-            kv.raw_ptrs(&mut dst_ptrs);
-        }
-        let snap = gpu.clone_buffers(&src_ptrs)?;
-        if !gpu.restore_buffers(&snap, &dst_ptrs) {
+        if !tape.is_empty() && tape.execute(gpu, &[]).is_err() {
             return None;
         }
         Some(cloned)
@@ -2118,9 +2180,9 @@ impl MuseGlimmer {
     }
 
     /// Cross-request batched decode and linear verify across `rows.len() >= 2` sequences
-    /// sharing the same checkpoint (`total_tokens <= 16`). Reads all dense layer weights
-    /// and `lm_head` once for the entire batch while running per-sequence QK-norm/RoPE,
-    /// KV write, and attention against each sequence's private KV cache.
+    /// sharing the same checkpoint (`total_tokens <= 32`, each row `<= 16`). Reads all dense
+    /// layer weights and `lm_head` once for the entire batch while running zero-barrier batched
+    /// QK-norm/RoPE + KV write and Split-K NAX + exact tail attention across all sequences.
     pub(crate) fn forward_batch_capturing(
         c: &Checkpoint,
         rows: &mut [(&mut Self, &[u32], usize)],
@@ -2128,7 +2190,12 @@ impl MuseGlimmer {
         emit_greedy: bool,
     ) -> Result<(Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>), String> {
         let total_tokens: usize = rows.iter().map(|(_, t, _)| t.len()).sum();
-        if rows.is_empty() || total_tokens == 0 || total_tokens > MAX_VERIFY_TOKENS {
+        if rows.is_empty()
+            || rows.len() > 16
+            || total_tokens == 0
+            || total_tokens > MAX_BATCH_TOKENS
+            || rows.iter().any(|(_, t, _)| t.len() > MAX_VERIFY_TOKENS)
+        {
             return Err(format!("muse_glimmer invalid batch total_tokens={total_tokens}"));
         }
         let gpu = c.gpu()?;
@@ -2161,12 +2228,12 @@ impl MuseGlimmer {
         let cfg = rows[0].0.cfg.clone();
         let h = cfg.hidden;
         let q_dim = cfg.nq * cfg.head_dim;
-        let kv_dim = cfg.nk * cfg.head_dim;
         let inter = cfg.inter;
         let eps = cfg.rms_norm_eps;
         let post_eps = cfg.post_norm_eps;
         let kv_int8 = rows[0].0.kv_int8;
         let num_layers = cfg.num_layers;
+        let n_seqs = rows.len();
         let tap_ids: &[usize] = capture_layers.unwrap_or(&[]);
         let n_taps = tap_ids.len();
 
@@ -2174,29 +2241,41 @@ impl MuseGlimmer {
         let q_aligned = q_dim >= 64 && q_dim.is_multiple_of(64);
         let i_aligned = inter >= 64 && inter.is_multiple_of(64);
 
-        let mut row_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(rows.len());
+        let mut row_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(n_seqs);
         let mut cursor = 0usize;
         for (_, toks, base_pos) in rows.iter() {
             row_spans.push((cursor, toks.len(), *base_pos));
             cursor += toks.len();
         }
-        let mut kv_handles: Vec<Vec<(OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, usize, u32)>> =
-            Vec::with_capacity(num_layers);
+        let mut layer_seq_items: Vec<OpsBatchSeqItem> = Vec::with_capacity(num_layers * n_seqs);
+        let mut layer_kv_bufs: Vec<Vec<OpsBuf>> = Vec::with_capacity(num_layers);
         for l in 0..num_layers {
-            let mut per_row = Vec::with_capacity(rows.len());
-            for (mg, _, _) in rows.iter() {
+            let mut kv_bufs = Vec::with_capacity(n_seqs * 4);
+            for (r_idx, (mg, _, _)) in rows.iter().enumerate() {
+                let (tok_off, r_len, base_pos) = row_spans[r_idx];
                 let kv = &mg.kv[l];
-                let sliding = if kv.is_sliding { kv.sliding_window as u32 } else { 0u32 };
-                per_row.push((
-                    kv.k.as_buf(),
-                    kv.v.as_buf(),
-                    kv.ks.as_ref().map(OpsBuffer::as_buf),
-                    kv.vs.as_ref().map(OpsBuffer::as_buf),
-                    kv.kv_cap,
-                    sliding,
-                ));
+                let sliding = if kv.is_sliding { kv.sliding_window } else { 0 };
+                let (det_base_blk, det_splits) = det_kv_splits_info(base_pos, r_len, sliding);
+                layer_seq_items.push(OpsBatchSeqItem {
+                    k_cache_addr: kv.k.gpu_address(),
+                    v_cache_addr: kv.v.gpu_address(),
+                    ks_addr: kv.ks.as_ref().map_or(0, OpsBuffer::gpu_address),
+                    vs_addr: kv.vs.as_ref().map_or(0, OpsBuffer::gpu_address),
+                    tok_off: tok_off as u32,
+                    count: r_len as u32,
+                    base_pos: base_pos as u32,
+                    kv_cap: kv.kv_cap as u32,
+                    sliding: sliding as u32,
+                    det_base_blk,
+                    det_splits: det_splits.min(128),
+                    pad0: 0,
+                });
+                kv_bufs.push(kv.k.as_buf());
+                kv_bufs.push(kv.v.as_buf());
+                kv_bufs.push(kv.ks.as_ref().map_or(OpsBuf::NULL, OpsBuffer::as_buf));
+                kv_bufs.push(kv.vs.as_ref().map_or(OpsBuf::NULL, OpsBuffer::as_buf));
             }
-            kv_handles.push(per_row);
+            layer_kv_bufs.push(kv_bufs);
         }
 
         let embed_id = rows[0].0.embed_id;
@@ -2213,13 +2292,26 @@ impl MuseGlimmer {
 
         let first = &mut *rows[0].0;
         first.scratch.ensure_cap(gpu, &cfg, total_tokens)?;
-        first.scratch.ensure_splits(gpu, &cfg, max_splits)?;
+        first.scratch.ensure_batch_rows(gpu, &cfg, total_tokens, max_splits)?;
         if emit_greedy {
             first.scratch.ensure_logits_rows(gpu, &cfg, total_tokens)?;
         }
         if n_taps > 0 {
             first.ensure_taps(gpu, n_taps, total_tokens)?;
         }
+        let need_items = num_layers * n_seqs;
+        if first.batch_seq_tbl.is_none() || first.batch_seq_cap < need_items {
+            let cap_items = (num_layers * 16).max(need_items);
+            first.batch_seq_tbl = Some(OpsBuffer::new(
+                gpu,
+                cap_items * std::mem::size_of::<OpsBatchSeqItem>(),
+                true,
+            )?);
+            first.batch_seq_cap = cap_items;
+        }
+        let seq_tbl_buf = first.batch_seq_tbl.as_mut().unwrap();
+        seq_tbl_buf.as_mut_slice::<OpsBatchSeqItem>(need_items).copy_from_slice(&layer_seq_items);
+        let seq_tbl_base = seq_tbl_buf.as_buf();
         first.scratch.x_in.as_mut_slice::<f32>(total_tokens * h).copy_from_slice(&all_embeds);
 
         let taps_buf = if n_taps > 0 {
@@ -2235,6 +2327,7 @@ impl MuseGlimmer {
         let splits_cap = first.scratch.splits_cap.min(128);
         let splits = splits_cap as u32;
         let all_u4_nax = first.all_u4_nax;
+        let item_bytes = std::mem::size_of::<OpsBatchSeqItem>();
 
         first.tape.clear();
 
@@ -2313,83 +2406,72 @@ impl MuseGlimmer {
                 h_aligned,
             );
 
-            for (r_idx, &(off, r_len, base_pos)) in row_spans.iter().enumerate() {
-                let (k_cache, v_cache, k_scales, v_scales, kv_cap, sliding) = kv_handles[l][r_idx];
-                let q_buf = scratch.q.at(off * q_dim * 4);
-                let k_buf = scratch.k.at(off * kv_dim * 4);
-                let v_buf = scratch.v.at(off * kv_dim * 4);
-                let g_buf = scratch.gate.at(off * q_dim * 4);
-                let o_buf = scratch.attn_out.at(off * q_dim * 4);
-                let pml_buf = scratch.part_ml.at(off * cfg.nq * splits_cap * 8);
-                let po_buf = scratch.part_o.at(off * cfg.nq * splits_cap * cfg.head_dim * 4);
-
-                tape.qk_rope_kv_write(
-                    q_buf,
-                    k_buf,
-                    v_buf,
-                    None,
-                    None,
-                    k_cache,
-                    v_cache,
-                    k_scales,
-                    v_scales,
-                    None,
-                    OpsQkRopeKvParams {
-                        count: r_len as u32,
-                        nq: cfg.nq as u32,
-                        nk: cfg.nk as u32,
-                        head_dim: cfg.head_dim as u32,
-                        base_pos: base_pos as u32,
-                        kv_cap: kv_cap as u32,
-                        sliding,
-                        kv_int8: u32::from(kv_int8),
-                        q_norm_mode: 2,
-                        k_norm_mode: 2,
-                        eps,
-                        rope_theta: theta,
-                        q_scale: cfg.qk_scale_factor,
-                        k_scale: 1.0,
-                        k_clip_thresh: 0.0,
-                        v_norm_eps: 0.0,
-                    },
-                );
-                let attn_p = OpsAttnParams {
-                    count: r_len as u32,
-                    base_pos: base_pos as u32,
+            let seq_tbl_l = OpsBuf {
+                buf: seq_tbl_base.buf,
+                off: seq_tbl_base.off + (l * n_seqs * item_bytes) as u64,
+            };
+            tape.qk_rope_kv_write_batch(
+                scratch.q.as_buf(),
+                scratch.k.as_buf(),
+                scratch.v.as_buf(),
+                None,
+                None,
+                seq_tbl_l,
+                n_seqs,
+                &layer_kv_bufs[l],
+                OpsQkRopeKvParams {
+                    count: total_tokens as u32,
                     nq: cfg.nq as u32,
                     nk: cfg.nk as u32,
                     head_dim: cfg.head_dim as u32,
-                    kv_cap: kv_cap as u32,
-                    sliding,
-                    d_rel: 0,
-                    rel_extent: 0,
-                    has_sink: 0,
-                    has_gate: 1,
+                    base_pos: n_seqs as u32,
+                    kv_cap: 0,
+                    sliding: 0,
                     kv_int8: u32::from(kv_int8),
-                    scale: attn_scale,
-                    splits,
+                    q_norm_mode: 2,
+                    k_norm_mode: 2,
+                    eps,
+                    rope_theta: theta,
+                    q_scale: cfg.qk_scale_factor,
+                    k_scale: 1.0,
                     k_clip_thresh: 0.0,
                     v_norm_eps: 0.0,
-                };
-                tape.attn_flash_tree_with_xh_xsum(
-                    q_buf,
-                    k_cache,
-                    v_cache,
-                    k_scales,
-                    v_scales,
-                    None,
-                    None,
-                    None,
-                    Some(g_buf),
-                    o_buf,
-                    None,
-                    None,
-                    Some(pml_buf),
-                    Some(po_buf),
-                    None,
-                    attn_p,
-                );
-            }
+                },
+            );
+            let attn_p = OpsAttnParams {
+                count: total_tokens as u32,
+                base_pos: n_seqs as u32,
+                nq: cfg.nq as u32,
+                nk: cfg.nk as u32,
+                head_dim: cfg.head_dim as u32,
+                kv_cap: 0,
+                sliding: 0,
+                d_rel: 0,
+                rel_extent: 0,
+                has_sink: 0,
+                has_gate: 1,
+                kv_int8: u32::from(kv_int8),
+                scale: attn_scale,
+                splits,
+                k_clip_thresh: 0.0,
+                v_norm_eps: 0.0,
+            };
+            tape.attn_flash_batch(
+                scratch.q.as_buf(),
+                None,
+                None,
+                None,
+                Some(scratch.gate.as_buf()),
+                scratch.attn_out.as_buf(),
+                scratch.part_ml.as_buf(),
+                scratch.part_o.as_buf(),
+                if q_aligned { Some(xh) } else { None },
+                if q_aligned { Some(xs) } else { None },
+                seq_tbl_l,
+                n_seqs,
+                &layer_kv_bufs[l],
+                attn_p,
+            );
 
             tape.project_with_prepped_xh(
                 projs.o,
@@ -2399,7 +2481,7 @@ impl MuseGlimmer {
                 scratch.branch_out.as_buf(),
                 total_tokens,
                 false,
-                false,
+                q_aligned,
             );
             let mut mid_flags = 1u32 | 2u32 | 8u32 | 64u32; // post_norm | resid_add | pre_norm | write_xnorm
             if h_aligned {

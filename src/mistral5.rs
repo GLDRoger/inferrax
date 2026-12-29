@@ -2686,14 +2686,6 @@ impl GpuMistral5 {
         let mut seq_state_bufs = vec![ptr::null_mut(); seq_count * n_layers];
         let mut seq_idx_k_bufs = vec![ptr::null_mut(); seq_count * n_layers];
         let mut seq_snap_bufs = vec![ptr::null_mut(); seq_count * n_layers];
-        for (s, (gpu, _, _)) in rows.iter().enumerate() {
-            for l in 0..n_layers {
-                let sl = s * n_layers + l;
-                seq_state_bufs[sl] = gpu.layers[l].state_buf;
-                seq_idx_k_bufs[sl] = gpu.layers[l].idx_k_buf;
-                seq_snap_bufs[sl] = gpu.layers[l].snap_buf;
-            }
-        }
 
         let mut status_buf = vec![0u32; n_layers];
         let mut ids_buf = vec![0u32; n_layers * slots];
@@ -2711,12 +2703,23 @@ impl GpuMistral5 {
         let gpu_lin = c.gpu()?;
         let mut greedy_out = [0u32; M5_BATCH_TOKENS];
         let mut start_layer = 0usize;
+        let mut last_miss = None;
+        let mut end_layer = n_layers;
 
         while start_layer < n_layers {
             let slabs = rows[0].0.sync_expert_tables(c, start_layer)?;
-            let mut descs = Vec::with_capacity(n_layers);
-            for l in 0..n_layers {
+            let readout = do_readout && end_layer == n_layers;
+            let mut descs = Vec::with_capacity(end_layer);
+            for l in 0..end_layer {
                 descs.push(rows[0].0.build_layer_desc(c, l)?);
+            }
+            for (s, (gpu, _, _)) in rows.iter().enumerate() {
+                for l in 0..end_layer {
+                    let sl = s * end_layer + l;
+                    seq_state_bufs[sl] = gpu.layers[l].state_buf;
+                    seq_idx_k_bufs[sl] = gpu.layers[l].idx_k_buf;
+                    seq_snap_bufs[sl] = gpu.layers[l].snap_buf;
+                }
             }
             for s in 0..seq_count {
                 spans[s].restore_gdp_snap_idx = if start_layer == 0 {
@@ -2755,8 +2758,8 @@ impl GpuMistral5 {
                 readout_logit_off,
                 readout_norm_off,
                 lm_head: lm_head_proj.unwrap_or_else(NativeProjection::zeroed),
-                do_readout: u32::from(do_readout),
-                do_greedy: u32::from(lm_head_proj.is_some()),
+                do_readout: u32::from(readout),
+                do_greedy: u32::from(readout && lm_head_proj.is_some()),
                 greedy_last_only: 0,
                 record_gdp_snaps: u32::from(record_gdp_snaps),
                 restore_gdp_snap_idx: 0,
@@ -2771,7 +2774,7 @@ impl GpuMistral5 {
                     &run_cfg,
                     descs.as_ptr(),
                     start_layer,
-                    n_layers,
+                    end_layer,
                     spans.as_ptr(),
                     seq_count,
                     seq_state_bufs.as_mut_ptr(),
@@ -2783,7 +2786,7 @@ impl GpuMistral5 {
                     slabs.len(),
                     status_buf.as_mut_ptr(),
                     ids_buf.as_mut_ptr(),
-                    if do_readout { final_buf.as_mut_ptr() } else { ptr::null_mut() },
+                    if readout { final_buf.as_mut_ptr() } else { ptr::null_mut() },
                     greedy_out.as_mut_ptr(),
                     error.as_mut_ptr().cast(),
                     error.len(),
@@ -2792,8 +2795,8 @@ impl GpuMistral5 {
             // Always publish any newly allocated/grown per-sequence state/snap pointers back to Rust
             // before returning so buffers are never leaked and rollback snapshots remain valid on error.
             for (s, (gpu, _, _)) in rows.iter_mut().enumerate() {
-                for l in 0..n_layers {
-                    let sl = s * n_layers + l;
+                for l in 0..end_layer {
+                    let sl = s * end_layer + l;
                     gpu.layers[l].state_buf = seq_state_bufs[sl];
                     gpu.layers[l].idx_k_buf = seq_idx_k_bufs[sl];
                     gpu.layers[l].snap_buf = seq_snap_bufs[sl];
@@ -2804,7 +2807,7 @@ impl GpuMistral5 {
             }
 
             let mut miss_layer: Option<usize> = None;
-            for l in start_layer..n_layers {
+            for l in start_layer..end_layer {
                 let st = status_buf[l];
                 if (st & 4) != 0 {
                     return Err(format!("non-finite MoE router logits at Mistral 5 layer {l}"));
@@ -2839,17 +2842,24 @@ impl GpuMistral5 {
                         unique.push(id);
                     }
                 }
-                let loaded = c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?;
+                let loaded = if et.is_mxfp4 {
+                    c.ensure_mxfp4_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?
+                } else {
+                    c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?
+                };
                 if !loaded {
                     return Err(format!(
                         "Mistral 5 expert cache too small to hold {} active experts at layer {ml}",
                         unique.len()
                     ));
                 }
+                end_layer = retry_end(last_miss, ml, n_layers);
+                last_miss = Some(ml);
                 start_layer = ml;
                 continue;
             }
-            break;
+            start_layer = end_layer;
+            end_layer = n_layers;
         }
 
         Ok((final_buf, greedy_out, lm_head_proj.is_some()))

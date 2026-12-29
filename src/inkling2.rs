@@ -12,9 +12,9 @@ use crate::dspark::DsparkSession;
 use crate::linear::{Linear, NativeProjection};
 use crate::lora::{DenseLoraGpu, LoraAdapter, LoraGpuPacker, MoeLoraGpu, emit_dense_lora};
 use crate::ops::{
-    OpsAttnParams, OpsBuf, OpsBuffer, OpsConvRestoreItem, OpsMoeBucket, OpsMoeLoraW13Params,
-    OpsMoeParams, OpsMoePlanePtr, OpsRouteParams, OpsTape, OpsTreeKvLayerItem, OpsTreeKvParams,
-    OpsTreeMeta,
+    OpsAttnParams, OpsBatchConvItem, OpsBatchSeqItem, OpsBuf, OpsBuffer, OpsConvRestoreItem,
+    OpsMoeBucket, OpsMoeLoraW13Params, OpsMoeParams, OpsMoePlanePtr, OpsRouteParams, OpsTape,
+    OpsTreeKvLayerItem, OpsTreeKvParams, OpsTreeMeta,
 };
 use crate::quant::QuantFormat;
 use serde_json::Value;
@@ -605,6 +605,50 @@ pub(crate) struct Inkling2PromptSnap {
     bufs: crate::linear::BufferSnapshot,
 }
 
+pub(crate) const MAX_BATCH_TOKENS: usize = 16;
+
+struct Inkling2BatchCtx {
+    n_seqs: usize,
+    save_hist: bool,
+    max_splits: usize,
+    seq_tbl_base: OpsBuf,
+    conv_kv_base: OpsBuf,
+    conv_attn_base: OpsBuf,
+    conv_mlp_base: OpsBuf,
+    visit_kv_bufs: Vec<Vec<OpsBuf>>,
+    visit_kv_conv_bufs: Vec<Vec<OpsBuf>>,
+    visit_attn_conv_bufs: Vec<Vec<OpsBuf>>,
+    visit_mlp_conv_bufs: Vec<Vec<OpsBuf>>,
+    pending_conv_restores: Vec<(OpsBuf, usize, usize, [u8; 3], Vec<OpsBuf>)>,
+}
+
+fn inkling2_det_kv_splits_info(base_pos: usize, count: usize, sliding: usize) -> (u32, u32) {
+    let k_hi = base_pos + count;
+    if sliding > 0 {
+        let k_lo_min = (base_pos + 1).saturating_sub(sliding);
+        let b0 = k_lo_min >> 7;
+        let b1 = if k_hi > 0 { (k_hi - 1) >> 7 } else { 0 };
+        (b0 as u32, (b1.saturating_sub(b0) + 1).max(1) as u32)
+    } else {
+        let s = if k_hi <= 256 {
+            ((k_hi + 63) >> 6).max(1)
+        } else if k_hi <= 4096 {
+            4 + ((k_hi - 256 + 255) >> 8)
+        } else if k_hi <= 16_384 {
+            19 + ((k_hi - 4096 + 511) >> 9)
+        } else if k_hi <= 65_536 {
+            43 + ((k_hi - 16_384 + 1023) >> 10)
+        } else if k_hi <= 131_072 {
+            91 + ((k_hi - 65_536 + 2047) >> 11)
+        } else if k_hi <= 393_216 {
+            123 + ((k_hi - 131_072 + 65_535) >> 16)
+        } else {
+            128
+        };
+        (0u32, s as u32)
+    }
+}
+
 pub(crate) struct Inkling2 {
     cfg: Inkling2Config,
     kv_int8: bool,
@@ -634,6 +678,10 @@ pub(crate) struct Inkling2 {
     conv_restore_tbl: Option<OpsBuffer>,
     tree_kv_tbl: OpsBuffer,
     tree_kv_dirty: bool,
+    batch_seq_tbl: Option<OpsBuffer>,
+    batch_seq_cap: usize,
+    batch_conv_tbl: Option<OpsBuffer>,
+    batch_conv_cap: usize,
     tape: OpsTape,
     emb_scratch: Vec<f32>,
     cached_resident_key: Option<(usize, usize, usize)>,
@@ -1283,6 +1331,10 @@ impl Inkling2 {
             conv_restore_tbl: None,
             tree_kv_tbl,
             tree_kv_dirty: true,
+            batch_seq_tbl: None,
+            batch_seq_cap: 0,
+            batch_conv_tbl: None,
+            batch_conv_cap: 0,
             tape: OpsTape::default(),
             emb_scratch: Vec::new(),
             cached_resident_key: None,
@@ -1562,6 +1614,353 @@ impl Inkling2 {
         self.tape.clear();
         let drafts = self.dspark.as_ref().unwrap().read_drafts(n_drafts);
         Ok(drafts)
+    }
+
+    pub(crate) fn set_linear_conv_rollback(&mut self, base_pos: usize, keep: usize) {
+        self.pending_tree_accept = Some(PendingTreeAccept {
+            base_pos,
+            path: (0..keep as u8).collect(),
+            conv_rows: [keep as u8, (keep + 1) as u8, (keep + 2) as u8],
+            need_kv_compact: false,
+        });
+    }
+
+    /// Cross-request batched decode and linear verify across `rows.len() >= 2` sequences
+    /// sharing the same checkpoint (`total_tokens <= 16`). Reads ALL dense projections,
+    /// Block AttentionResiduals, MessageControllers, MoE experts, and `lm_head` ONCE for
+    /// the entire batch while executing zero-barrier batched stateful Q/R clip, K/V conv+write,
+    /// Split-K NAX+tail attention, and attn/mlp short convolutions across all sequences!
+    /// Returns `Ok(None)` when ineligible (e.g. cold non-resident experts, LoRA, or DSpark MTP)
+    /// so the caller seamlessly falls back to serial execution.
+    pub(crate) fn forward_batch_capturing(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize)],
+        capture_layers: Option<&[usize]>,
+        emit_greedy: bool,
+        save_hist: bool,
+    ) -> Result<Option<(Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>)>, String> {
+        let n_seqs = rows.len();
+        let total_tokens: usize = rows.iter().map(|(_, t, _)| t.len()).sum();
+        if n_seqs < 2
+            || n_seqs > 8
+            || total_tokens == 0
+            || total_tokens > MAX_BATCH_TOKENS
+            || rows.iter().any(|(_, t, _)| t.is_empty() || t.len() > 16)
+        {
+            return Ok(None);
+        }
+        // Check eligibility: resident MoE, no LoRA, no DSpark MTP, standard head_dim <= 128 & d_rel <= 32.
+        let cfg_ok = {
+            let f = &rows[0].0;
+            f.cfg.n_experts <= 512
+                && (f.cfg.hidden & 3) == 0
+                && f.cfg.d_rel <= 32
+                && f.layers.iter().all(|l| l.hd <= 128)
+        };
+        if !cfg_ok
+            || rows
+                .iter()
+                .any(|(s, _, _)| s.mtp_active || s.lora_buf.is_some() || s.head_lora.is_some())
+        {
+            return Ok(None);
+        }
+        let gpu = c.gpu()?;
+
+        // Check whether all MoE experts are resident before committing to the batched path.
+        let all_res = {
+            let f = &mut rows[0].0;
+            let cur_cache_key = match c.expert_cache() {
+                Some(ec) => {
+                    let st = ec.stats();
+                    (st.misses, st.evictions, st.resident_bytes)
+                }
+                None => (usize::MAX, usize::MAX, usize::MAX),
+            };
+            if f.cached_resident_key == Some(cur_cache_key) {
+                true
+            } else {
+                let mut ok = true;
+                f.cached_resident_slabs.clear();
+                let mut seen_slabs: HashSet<usize> = HashSet::new();
+                for (li, layer) in f.layers.iter().enumerate() {
+                    if let Some(loc) = &layer.local_experts {
+                        f.scratch.moe_planes[li]
+                            .as_mut_slice::<OpsMoePlanePtr>(f.cfg.n_experts)
+                            .copy_from_slice(&loc.planes);
+                        for &s in &loc.slabs {
+                            if seen_slabs.insert(s as usize) {
+                                f.cached_resident_slabs.push(s);
+                            }
+                        }
+                    } else if let Some((addrs, slabs)) = c.try_all_experts_resident_vec(
+                        &layer.switch_names,
+                        f.cfg.n_experts,
+                        layer.plane_bytes,
+                    ) {
+                        let dst = f.scratch.moe_planes[li]
+                            .as_mut_slice::<OpsMoePlanePtr>(f.cfg.n_experts);
+                        for eid in 0..f.cfg.n_experts {
+                            dst[eid] = OpsMoePlanePtr {
+                                gate_addr: addrs[eid][0],
+                                up_addr: addrs[eid][1],
+                                down_addr: addrs[eid][2],
+                                gate_scale2: layer.scales2[0][eid],
+                                up_scale2: layer.scales2[1][eid],
+                                down_scale2: layer.scales2[2][eid],
+                                pad: 0,
+                            };
+                        }
+                        for s in slabs {
+                            if seen_slabs.insert(s as usize) {
+                                f.cached_resident_slabs.push(s);
+                            }
+                        }
+                    } else {
+                        ok = false;
+                        f.cached_resident_key = None;
+                        f.cached_resident_slabs.clear();
+                        break;
+                    }
+                }
+                if ok {
+                    f.cached_resident_key = Some(cur_cache_key);
+                }
+                ok
+            }
+        };
+        if !all_res {
+            return Ok(None);
+        }
+
+        // Flush any deferred rollbacks (deferred linear conv restores piggyback on the single batch CB!),
+        // validate context bounds, grow KV caches, and prepare conv_hist.
+        let mut row_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(n_seqs);
+        let mut flat_tokens: Vec<u32> = Vec::with_capacity(total_tokens);
+        let mut max_splits = 1usize;
+        let mut cursor = 0usize;
+        let mut pending_conv_restores: Vec<(OpsBuf, usize, usize, [u8; 3], Vec<OpsBuf>)> = Vec::new();
+        for (seq, toks, base_pos) in rows.iter_mut() {
+            let need_pos = *base_pos + toks.len();
+            if need_pos > seq.limit {
+                return Err(format!(
+                    "inkling2: position {need_pos} exceeds context limit {}",
+                    seq.limit
+                ));
+            }
+            if seq.pending_mtp_commit.is_some() {
+                seq.flush_pending_mtp(gpu)?;
+            }
+            if let Some(acc) = seq.pending_tree_accept.take() {
+                if !acc.need_kv_compact && seq.conv_restore_tbl.is_some() && seq.conv_hist.len() == seq.visits.len() {
+                    let tbl = seq.conv_restore_tbl.as_ref().unwrap().as_buf();
+                    let mut max_ch = seq.cfg.hidden;
+                    let mut res: Vec<OpsBuf> = Vec::with_capacity(seq.visits.len() * 8);
+                    for (vc, ch) in seq.visits.iter().zip(&seq.conv_hist) {
+                        max_ch = max_ch.max(vc.nk * vc.hd);
+                        for k in 0..4 {
+                            res.push(vc.convs[k].as_buf());
+                            res.push(ch[k].as_buf());
+                        }
+                    }
+                    pending_conv_restores.push((tbl, seq.visits.len() * 4, max_ch, acc.conv_rows, res));
+                } else {
+                    seq.tape.clear();
+                    seq.encode_tree_accept(&acc);
+                    seq.tape.execute(gpu, &[])?;
+                    seq.tape.clear();
+                }
+            }
+            if save_hist && toks.len() > 1 {
+                seq.ensure_conv_hist(gpu)?;
+            }
+            for (v_idx, vc) in seq.visits.iter_mut().enumerate() {
+                let old_cap = vc.kv_cap;
+                vc.ensure_cap(gpu, need_pos, *base_pos)?;
+                if vc.kv_cap != old_cap {
+                    seq.tree_kv_dirty = true;
+                }
+                let sliding = seq.layers[seq.cfg.layer_indices[v_idx]].sliding;
+                let (_, sp) = inkling2_det_kv_splits_info(*base_pos, toks.len(), sliding);
+                max_splits = max_splits.max(sp as usize).min(128);
+            }
+            row_spans.push((cursor, toks.len(), *base_pos));
+            flat_tokens.extend_from_slice(toks);
+            cursor += toks.len();
+        }
+
+        let n_visits = rows[0].0.visits.len();
+        let mut seq_items: Vec<OpsBatchSeqItem> = Vec::with_capacity(n_visits * n_seqs);
+        let mut conv_kv_items: Vec<OpsBatchConvItem> = Vec::with_capacity(n_visits * n_seqs);
+        let mut conv_attn_items: Vec<OpsBatchConvItem> = Vec::with_capacity(n_visits * n_seqs);
+        let mut conv_mlp_items: Vec<OpsBatchConvItem> = Vec::with_capacity(n_visits * n_seqs);
+        let mut visit_kv_bufs: Vec<Vec<OpsBuf>> = Vec::with_capacity(n_visits);
+        let mut visit_kv_conv_bufs: Vec<Vec<OpsBuf>> = Vec::with_capacity(n_visits);
+        let mut visit_attn_conv_bufs: Vec<Vec<OpsBuf>> = Vec::with_capacity(n_visits);
+        let mut visit_mlp_conv_bufs: Vec<Vec<OpsBuf>> = Vec::with_capacity(n_visits);
+
+        for visit in 0..n_visits {
+            let mut kv_bufs = Vec::with_capacity(n_seqs * 4);
+            let mut kv_conv_bufs = Vec::with_capacity(n_seqs * 8);
+            let mut attn_conv_bufs = Vec::with_capacity(n_seqs * 2);
+            let mut mlp_conv_bufs = Vec::with_capacity(n_seqs * 2);
+            for (r_idx, (seq, _, _)) in rows.iter().enumerate() {
+                let (tok_off, r_len, base_pos) = row_spans[r_idx];
+                let vc = &seq.visits[visit];
+                let sliding = seq.layers[seq.cfg.layer_indices[visit]].sliding;
+                let (det_base_blk, det_splits) =
+                    inkling2_det_kv_splits_info(base_pos, r_len, sliding);
+                seq_items.push(OpsBatchSeqItem {
+                    k_cache_addr: vc.k_cache.gpu_address(),
+                    v_cache_addr: vc.v_cache.gpu_address(),
+                    ks_addr: vc.k_scales.as_ref().map_or(0, OpsBuffer::gpu_address),
+                    vs_addr: vc.v_scales.as_ref().map_or(0, OpsBuffer::gpu_address),
+                    tok_off: tok_off as u32,
+                    count: r_len as u32,
+                    base_pos: base_pos as u32,
+                    kv_cap: vc.kv_cap as u32,
+                    sliding: sliding as u32,
+                    det_base_blk,
+                    det_splits: det_splits.min(128),
+                    pad0: 0,
+                });
+                let kb = vc.k_cache.as_buf();
+                let vb = vc.v_cache.as_buf();
+                let ksb = vc.k_scales.as_ref().map_or(OpsBuf::NULL, OpsBuffer::as_buf);
+                let vsb = vc.v_scales.as_ref().map_or(OpsBuf::NULL, OpsBuffer::as_buf);
+                kv_bufs.extend_from_slice(&[kb, vb, ksb, vsb]);
+                kv_conv_bufs.extend_from_slice(&[kb, vb, ksb, vsb, vc.convs[0].as_buf(), vc.convs[1].as_buf()]);
+                attn_conv_bufs.push(vc.convs[2].as_buf());
+                mlp_conv_bufs.push(vc.convs[3].as_buf());
+
+                let has_h = save_hist && r_len > 1 && visit < seq.conv_hist.len();
+                let (h0, h1, h2, h3) = if has_h {
+                    let ch = &seq.conv_hist[visit];
+                    kv_conv_bufs.push(ch[0].as_buf());
+                    kv_conv_bufs.push(ch[1].as_buf());
+                    attn_conv_bufs.push(ch[2].as_buf());
+                    mlp_conv_bufs.push(ch[3].as_buf());
+                    (
+                        ch[0].gpu_address(),
+                        ch[1].gpu_address(),
+                        ch[2].gpu_address(),
+                        ch[3].gpu_address(),
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+                conv_kv_items.push(OpsBatchConvItem {
+                    state0_addr: vc.convs[0].gpu_address(),
+                    state1_addr: vc.convs[1].gpu_address(),
+                    hist0_addr: h0,
+                    hist1_addr: h1,
+                });
+                conv_attn_items.push(OpsBatchConvItem {
+                    state0_addr: vc.convs[2].gpu_address(),
+                    state1_addr: 0,
+                    hist0_addr: h2,
+                    hist1_addr: 0,
+                });
+                conv_mlp_items.push(OpsBatchConvItem {
+                    state0_addr: vc.convs[3].gpu_address(),
+                    state1_addr: 0,
+                    hist0_addr: h3,
+                    hist1_addr: 0,
+                });
+            }
+            visit_kv_bufs.push(kv_bufs);
+            visit_kv_conv_bufs.push(kv_conv_bufs);
+            visit_attn_conv_bufs.push(attn_conv_bufs);
+            visit_mlp_conv_bufs.push(mlp_conv_bufs);
+        }
+
+        let first = &mut *rows[0].0;
+        let need_seq = n_visits * n_seqs;
+        if first.batch_seq_tbl.is_none() || first.batch_seq_cap < need_seq {
+            let cap = (n_visits * 8).max(need_seq);
+            first.batch_seq_tbl = Some(OpsBuffer::new(
+                gpu,
+                cap * std::mem::size_of::<OpsBatchSeqItem>(),
+                true,
+            )?);
+            first.batch_seq_cap = cap;
+        }
+        let need_conv = 3 * need_seq;
+        if first.batch_conv_tbl.is_none() || first.batch_conv_cap < need_conv {
+            let cap = (3 * n_visits * 8).max(need_conv);
+            first.batch_conv_tbl = Some(OpsBuffer::new(
+                gpu,
+                cap * std::mem::size_of::<OpsBatchConvItem>(),
+                true,
+            )?);
+            first.batch_conv_cap = cap;
+        }
+        let seq_tbl_base = {
+            let b = first.batch_seq_tbl.as_mut().unwrap();
+            b.as_mut_slice::<OpsBatchSeqItem>(need_seq).copy_from_slice(&seq_items);
+            b.as_buf()
+        };
+        let (conv_kv_base, conv_attn_base, conv_mlp_base) = {
+            let b = first.batch_conv_tbl.as_mut().unwrap();
+            let sl = b.as_mut_slice::<OpsBatchConvItem>(need_conv);
+            sl[..need_seq].copy_from_slice(&conv_kv_items);
+            sl[need_seq..2 * need_seq].copy_from_slice(&conv_attn_items);
+            sl[2 * need_seq..3 * need_seq].copy_from_slice(&conv_mlp_items);
+            let sz = std::mem::size_of::<OpsBatchConvItem>() as u64;
+            let base = b.as_buf();
+            (
+                base,
+                OpsBuf { buf: base.buf, off: base.off + need_seq as u64 * sz },
+                OpsBuf { buf: base.buf, off: base.off + (2 * need_seq) as u64 * sz },
+            )
+        };
+
+        first.scratch.ensure_part_splits(gpu, &first.cfg, max_splits)?;
+        let actual_splits_stride = first.scratch.part_splits.min(128);
+        let batch_ctx = Inkling2BatchCtx {
+            n_seqs,
+            save_hist,
+            max_splits: actual_splits_stride,
+            seq_tbl_base,
+            conv_kv_base,
+            conv_attn_base,
+            conv_mlp_base,
+            visit_kv_bufs,
+            visit_kv_conv_bufs,
+            visit_attn_conv_bufs,
+            visit_mlp_conv_bufs,
+            pending_conv_restores,
+        };
+        let mode = if emit_greedy { ChunkMode::VerifyAll } else { ChunkMode::Advance };
+        let (_, flat_ids, mut flat_caps) = first.forward_chunk_impl(
+            c,
+            &flat_tokens,
+            0,
+            mode,
+            capture_layers,
+            None,
+            0,
+            Some(&batch_ctx),
+        )?;
+
+        let mut all_ids = Vec::with_capacity(n_seqs);
+        let mut all_caps = Vec::with_capacity(n_seqs);
+        for &(off, r_len, _) in &row_spans {
+            if emit_greedy {
+                all_ids.push(flat_ids[off..off + r_len].to_vec());
+            } else {
+                all_ids.push(Vec::new());
+            }
+            if capture_layers.is_some() && flat_caps.len() == total_tokens {
+                all_caps.push(
+                    (off..off + r_len)
+                        .map(|idx| std::mem::take(&mut flat_caps[idx]))
+                        .collect(),
+                );
+            } else {
+                all_caps.push(Vec::new());
+            }
+        }
+        Ok(Some((all_ids, all_caps)))
     }
 
     pub(crate) fn verify_greedy_capturing(
@@ -2031,8 +2430,8 @@ impl Inkling2 {
         let mut captured_all = Vec::new();
         let mut cur_pos = pos;
         let total = tokens.len();
-        // DFlash2 sliding window is <= 2048; only materialize tail captures on long prompts.
-        let cap_keep_from = total.saturating_sub(2048);
+        // DFlash2 captures trailing 256 prompt tokens (matches Qwen4 & Muse-Glimmer!).
+        let cap_keep_from = total.saturating_sub(256);
         let mut off = 0usize;
         while off < total {
             if crate::interrupted() {
@@ -2072,48 +2471,66 @@ impl Inkling2 {
         tree_meta: Option<OpsBuf>,
         capture_skip: usize,
     ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
+        self.forward_chunk_impl(c, tokens, base_pos, mode, external_taps, tree_meta, capture_skip, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_impl(
+        &mut self,
+        c: &Checkpoint,
+        tokens: &[u32],
+        base_pos: usize,
+        mode: ChunkMode,
+        external_taps: Option<&[usize]>,
+        tree_meta: Option<OpsBuf>,
+        capture_skip: usize,
+        batch_ctx: Option<&Inkling2BatchCtx>,
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
         let gpu = c.gpu()?;
         let count = tokens.len();
         let h = self.cfg.hidden;
         let eps = self.cfg.eps;
         let use_nax = count > 16;
         let verify_mode = mode == ChunkMode::VerifyAll;
+        let save_hist = batch_ctx.map_or(verify_mode, |bc| bc.save_hist);
         let inv_s5 = 5.0f32.sqrt().recip();
         let inv_s9 = 1.0f32 / 3.0f32;
 
         self.ensure_scratch(gpu, count)?;
-        if count <= 16 {
-            let k_hi = base_pos + count;
-            let mut need_splits = if k_hi <= 256 {
-                k_hi.div_ceil(64)
-            } else if k_hi <= 8192 {
-                4 + (k_hi - 256).div_ceil(256)
-            } else if k_hi <= 32768 {
-                35 + (k_hi - 8192).div_ceil(512)
-            } else {
-                83 + (k_hi - 32768).div_ceil(1024)
-            };
-            // Sliding layers use 128-key blocks (sliding/128 + 2 splits) for 2x GPU occupancy!
-            if self.cfg.sliding_window > 0 {
-                need_splits = need_splits.max(self.cfg.sliding_window.div_ceil(128) + 2);
+        if batch_ctx.is_none() {
+            if count <= 16 {
+                let k_hi = base_pos + count;
+                let mut need_splits = if k_hi <= 256 {
+                    k_hi.div_ceil(64)
+                } else if k_hi <= 8192 {
+                    4 + (k_hi - 256).div_ceil(256)
+                } else if k_hi <= 32768 {
+                    35 + (k_hi - 8192).div_ceil(512)
+                } else {
+                    83 + (k_hi - 32768).div_ceil(1024)
+                };
+                // Sliding layers use 128-key blocks (sliding/128 + 2 splits) for 2x GPU occupancy!
+                if self.cfg.sliding_window > 0 {
+                    need_splits = need_splits.max(self.cfg.sliding_window.div_ceil(128) + 2);
+                }
+                self.scratch.ensure_part_splits(gpu, &self.cfg, need_splits.max(1))?;
             }
-            self.scratch.ensure_part_splits(gpu, &self.cfg, need_splits.max(1))?;
-        }
-        if self.pending_tree_accept.as_ref().is_some_and(|a| a.need_kv_compact)
-            && self.visits.iter().any(|vc| !vc.is_sliding && vc.kv_cap < base_pos + count)
-        {
-            if let Some(acc) = self.pending_tree_accept.take() {
-                self.tape.clear();
-                self.encode_tree_accept(&acc);
-                self.tape.execute(gpu, &[])?;
-                self.tape.clear();
+            if self.pending_tree_accept.as_ref().is_some_and(|a| a.need_kv_compact)
+                && self.visits.iter().any(|vc| !vc.is_sliding && vc.kv_cap < base_pos + count)
+            {
+                if let Some(acc) = self.pending_tree_accept.take() {
+                    self.tape.clear();
+                    self.encode_tree_accept(&acc);
+                    self.tape.execute(gpu, &[])?;
+                    self.tape.clear();
+                }
             }
-        }
-        for vc in &mut self.visits {
-            let old_cap = vc.kv_cap;
-            vc.ensure_cap(gpu, base_pos + count, base_pos)?;
-            if vc.kv_cap != old_cap {
-                self.tree_kv_dirty = true;
+            for vc in &mut self.visits {
+                let old_cap = vc.kv_cap;
+                vc.ensure_cap(gpu, base_pos + count, base_pos)?;
+                if vc.kv_cap != old_cap {
+                    self.tree_kv_dirty = true;
+                }
             }
         }
         let dspark_taps = external_taps.is_none()
@@ -2221,6 +2638,11 @@ impl Inkling2 {
         }
 
         self.tape.clear();
+        if let Some(bc) = batch_ctx {
+            for (tbl, n_ent, max_ch, conv_rows, res) in &bc.pending_conv_restores {
+                self.tape.conv_hist_restore_batch(*tbl, *n_ent, *max_ch, *conv_rows, res);
+            }
+        }
         if let Some(acc) = self.pending_tree_accept.take() {
             self.encode_tree_accept(&acc);
         }
@@ -2903,6 +3325,89 @@ impl Inkling2 {
             };
 
             let fused_kv_hd_max = if tree_meta.is_some() { 128 } else { 256 };
+            let fused_attn_xh = !use_nax && count <= 16;
+            if let Some(bc) = batch_ctx {
+                let seq_sz = std::mem::size_of::<OpsBatchSeqItem>() as u64;
+                let conv_sz = std::mem::size_of::<OpsBatchConvItem>() as u64;
+                let seq_tbl_v = OpsBuf {
+                    buf: bc.seq_tbl_base.buf,
+                    off: bc.seq_tbl_base.off + (visit * bc.n_seqs) as u64 * seq_sz,
+                };
+                let conv_kv_v = OpsBuf {
+                    buf: bc.conv_kv_base.buf,
+                    off: bc.conv_kv_base.off + (visit * bc.n_seqs) as u64 * conv_sz,
+                };
+                self.tape.qr_clip_scale_batch(
+                    self.scratch.attn_q.as_buf(),
+                    layer.q_scale.as_buf(),
+                    self.scratch.attn_r.as_buf(),
+                    layer.rel_scale.as_buf(),
+                    seq_tbl_v,
+                    bc.n_seqs,
+                    count,
+                    layer.nq,
+                    layer.hd,
+                    self.cfg.d_rel,
+                    self.cfg.qk_l2_clip,
+                    self.cfg.rel_l2_clip,
+                    lf,
+                    la,
+                );
+                match &layer.kv_conv {
+                    KvConvWeights::Static { k_w, v_w } => {
+                        self.tape.kv_conv_write_batch(
+                            self.scratch.attn_k.as_buf(),
+                            self.scratch.attn_v.as_buf(),
+                            k_w.as_buf(),
+                            v_w.as_buf(),
+                            None,
+                            None,
+                            seq_tbl_v,
+                            conv_kv_v,
+                            bc.n_seqs,
+                            &bc.visit_kv_conv_bufs[visit],
+                            save_hist,
+                            attn_p,
+                        );
+                    }
+                    KvConvWeights::Dynamic { k_static, v_static, .. } => {
+                        self.tape.kv_conv_write_batch(
+                            self.scratch.attn_k.as_buf(),
+                            self.scratch.attn_v.as_buf(),
+                            k_static.as_buf(),
+                            v_static.as_buf(),
+                            Some(self.scratch.dyn_kw.as_buf()),
+                            Some(self.scratch.dyn_vw.as_buf()),
+                            seq_tbl_v,
+                            conv_kv_v,
+                            bc.n_seqs,
+                            &bc.visit_kv_conv_bufs[visit],
+                            save_hist,
+                            attn_p,
+                        );
+                    }
+                }
+                let mut b_attn_p = attn_p;
+                b_attn_p.base_pos = bc.n_seqs as u32;
+                b_attn_p.splits = bc.max_splits as u32;
+                let q_dim_aligned = (layer.nq * layer.hd).is_multiple_of(64);
+                self.tape.attn_flash_batch(
+                    self.scratch.attn_q.as_buf(),
+                    Some(self.scratch.attn_r.as_buf()),
+                    Some(layer.rel_proj.as_buf()),
+                    Some(self.scratch.attn_sink.as_buf()),
+                    Some(self.scratch.attn_gate.as_buf()),
+                    self.scratch.attn_out.as_buf(),
+                    self.scratch.part_ml.as_buf(),
+                    self.scratch.part_o.as_buf(),
+                    if fused_attn_xh { Some(xh) } else { None },
+                    if fused_attn_xh && q_dim_aligned { Some(xs) } else { None },
+                    seq_tbl_v,
+                    bc.n_seqs,
+                    &bc.visit_kv_bufs[visit],
+                    b_attn_p,
+                );
+            } else {
             if count <= 16 && layer.hd <= fused_kv_hd_max && self.cfg.d_rel <= 32 {
                 // Fused decode/verify wave (count = 1..=16, linear & tree):
                 // Q+R L2-clip (1 launch) runs CONCURRENTLY with fused K/V conv + hist + clip + norm + KV write!
@@ -3083,7 +3588,6 @@ impl Inkling2 {
                 );
             }
 
-            let fused_attn_xh = !use_nax && count <= 16;
             self.tape.attn_flash_tree_with_xh(
                 self.scratch.attn_q.as_buf(),
                 vc.k_cache.as_buf(),
@@ -3101,6 +3605,7 @@ impl Inkling2 {
                 tree_meta,
                 attn_p,
             );
+            }
 
             // 7) Output projection + attn_sconv + block boundary append (uniform across count=1..16 for bit-exact parity!)
             if false && decode1 && layer.fast_decode_o_proj {
@@ -3147,22 +3652,53 @@ impl Inkling2 {
                     layer.o_lora,
                     count,
                 );
-                self.tape.short_conv_tree(
-                    self.scratch.attn_proj_out.as_buf(),
-                    layer.attn_sconv_w.as_buf(),
-                    vc.convs[2].as_buf(),
-                    if layer.is_block_boundary {
-                        None
-                    } else {
-                        Some(self.scratch.x_cur.as_buf())
-                    },
-                    self.scratch.resid.as_buf(),
-                    if verify_mode { Some(self.conv_hist[visit][2].as_buf()) } else { None },
-                    tree_meta,
-                    count,
-                    h,
-                    inv_s5,
-                );
+                if let Some(bc) = batch_ctx {
+                    let seq_sz = std::mem::size_of::<OpsBatchSeqItem>() as u64;
+                    let conv_sz = std::mem::size_of::<OpsBatchConvItem>() as u64;
+                    let seq_tbl_v = OpsBuf {
+                        buf: bc.seq_tbl_base.buf,
+                        off: bc.seq_tbl_base.off + (visit * bc.n_seqs) as u64 * seq_sz,
+                    };
+                    let conv_attn_v = OpsBuf {
+                        buf: bc.conv_attn_base.buf,
+                        off: bc.conv_attn_base.off + (visit * bc.n_seqs) as u64 * conv_sz,
+                    };
+                    self.tape.short_conv_batch(
+                        self.scratch.attn_proj_out.as_buf(),
+                        layer.attn_sconv_w.as_buf(),
+                        if layer.is_block_boundary {
+                            None
+                        } else {
+                            Some(self.scratch.x_cur.as_buf())
+                        },
+                        self.scratch.resid.as_buf(),
+                        seq_tbl_v,
+                        conv_attn_v,
+                        bc.n_seqs,
+                        &bc.visit_attn_conv_bufs[visit],
+                        count,
+                        h,
+                        inv_s5,
+                        save_hist,
+                    );
+                } else {
+                    self.tape.short_conv_tree(
+                        self.scratch.attn_proj_out.as_buf(),
+                        layer.attn_sconv_w.as_buf(),
+                        vc.convs[2].as_buf(),
+                        if layer.is_block_boundary {
+                            None
+                        } else {
+                            Some(self.scratch.x_cur.as_buf())
+                        },
+                        self.scratch.resid.as_buf(),
+                        if verify_mode { Some(self.conv_hist[visit][2].as_buf()) } else { None },
+                        tree_meta,
+                        count,
+                        h,
+                        inv_s5,
+                    );
+                }
                 if layer.is_block_boundary {
                     self.tape.copy_buf(
                         self.scratch.x_cur.as_buf(),
@@ -3394,39 +3930,93 @@ impl Inkling2 {
                     } else {
                         (self.cfg.n_experts + n_slots / 8).min(n_slots)
                     };
-                    self.tape.moe_run_grouped_small(
-                        mlp_x_buf,
-                        self.scratch.moe_x_h.as_buf(),
-                        mlp_fused_norm.map(|(g, _, e)| (g, e)),
-                        if fuse_route_into_moe {
-                            Some((
-                                self.scratch.route_logits.as_buf(),
-                                layer.router_bias.as_ref().map(OpsBuffer::as_buf),
-                                self.cfg.route_scale,
-                            ))
-                        } else {
-                            None
-                        },
-                        Some((
+                    if let Some(bc) = batch_ctx {
+                        self.tape.moe_run_grouped_small(
+                            mlp_x_buf,
+                            self.scratch.moe_x_h.as_buf(),
+                            mlp_fused_norm.map(|(g, _, e)| (g, e)),
+                            if fuse_route_into_moe {
+                                Some((
+                                    self.scratch.route_logits.as_buf(),
+                                    layer.router_bias.as_ref().map(OpsBuffer::as_buf),
+                                    self.cfg.route_scale,
+                                ))
+                            } else {
+                                None
+                            },
+                            None,
+                            None,
+                            self.scratch.top_ids.as_buf(),
+                            self.scratch.top_wts.as_buf(),
+                            self.scratch.moe_planes[li].as_buf(),
+                            self.scratch.moe_mid.as_buf(),
+                            self.scratch.moe_slot_out.as_buf(),
+                            self.scratch.mlp_out.as_buf(),
+                            self.scratch.moe_sorted.as_buf(),
+                            self.scratch.moe_buckets.as_buf(),
+                            Some(self.scratch.moe_bucket_meta.as_buf()),
+                            max_bkts,
+                            moe_p,
+                        );
+                        let seq_sz = std::mem::size_of::<OpsBatchSeqItem>() as u64;
+                        let conv_sz = std::mem::size_of::<OpsBatchConvItem>() as u64;
+                        let seq_tbl_v = OpsBuf {
+                            buf: bc.seq_tbl_base.buf,
+                            off: bc.seq_tbl_base.off + (visit * bc.n_seqs) as u64 * seq_sz,
+                        };
+                        let conv_mlp_v = OpsBuf {
+                            buf: bc.conv_mlp_base.buf,
+                            off: bc.conv_mlp_base.off + (visit * bc.n_seqs) as u64 * conv_sz,
+                        };
+                        self.tape.short_conv_batch(
+                            self.scratch.mlp_out.as_buf(),
                             layer.mlp_sconv_w.as_buf(),
-                            vc.convs[3].as_buf(),
                             Some(self.scratch.resid.as_buf()),
-                            if verify_mode { Some(self.conv_hist[visit][3].as_buf()) } else { None },
+                            self.scratch.x_cur.as_buf(),
+                            seq_tbl_v,
+                            conv_mlp_v,
+                            bc.n_seqs,
+                            &bc.visit_mlp_conv_bufs[visit],
+                            count,
+                            h,
                             inv_s5,
-                        )),
-                        tree_meta,
-                        self.scratch.top_ids.as_buf(),
-                        self.scratch.top_wts.as_buf(),
-                        self.scratch.moe_planes[li].as_buf(),
-                        self.scratch.moe_mid.as_buf(),
-                        self.scratch.moe_slot_out.as_buf(),
-                        self.scratch.x_cur.as_buf(),
-                        self.scratch.moe_sorted.as_buf(),
-                        self.scratch.moe_buckets.as_buf(),
-                        Some(self.scratch.moe_bucket_meta.as_buf()),
-                        max_bkts,
-                        moe_p,
-                    );
+                            save_hist,
+                        );
+                    } else {
+                        self.tape.moe_run_grouped_small(
+                            mlp_x_buf,
+                            self.scratch.moe_x_h.as_buf(),
+                            mlp_fused_norm.map(|(g, _, e)| (g, e)),
+                            if fuse_route_into_moe {
+                                Some((
+                                    self.scratch.route_logits.as_buf(),
+                                    layer.router_bias.as_ref().map(OpsBuffer::as_buf),
+                                    self.cfg.route_scale,
+                                ))
+                            } else {
+                                None
+                            },
+                            Some((
+                                layer.mlp_sconv_w.as_buf(),
+                                vc.convs[3].as_buf(),
+                                Some(self.scratch.resid.as_buf()),
+                                if verify_mode { Some(self.conv_hist[visit][3].as_buf()) } else { None },
+                                inv_s5,
+                            )),
+                            tree_meta,
+                            self.scratch.top_ids.as_buf(),
+                            self.scratch.top_wts.as_buf(),
+                            self.scratch.moe_planes[li].as_buf(),
+                            self.scratch.moe_mid.as_buf(),
+                            self.scratch.moe_slot_out.as_buf(),
+                            self.scratch.x_cur.as_buf(),
+                            self.scratch.moe_sorted.as_buf(),
+                            self.scratch.moe_buckets.as_buf(),
+                            Some(self.scratch.moe_bucket_meta.as_buf()),
+                            max_bkts,
+                            moe_p,
+                        );
+                    }
                 }
             } else {
                 // Flush up through routing so we load ONLY the exact selected experts (0 B swap!)

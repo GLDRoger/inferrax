@@ -2804,7 +2804,7 @@ impl Checkpoint {
             if missing.is_empty() {
                 break;
             }
-            const PIPE: usize = 64;
+            const PIPE: usize = 128;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
                 while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
@@ -3051,7 +3051,7 @@ impl Checkpoint {
             }
             // Pipeline up to 24 disk reads ahead across the 4-thread reader pool
             // without blocking the sync_channel(32) queue, then resolve cleanly.
-            const PIPE: usize = 64;
+            const PIPE: usize = 128;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
                 while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
@@ -3218,7 +3218,7 @@ impl Checkpoint {
             if missing.is_empty() {
                 break;
             }
-            const PIPE: usize = 64;
+            const PIPE: usize = 128;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
                 while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
@@ -3531,7 +3531,7 @@ impl Checkpoint {
                 }
             }
             if missing.is_empty() { break; }
-            const PIPE: usize = 64;
+            const PIPE: usize = 128;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
                 while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
@@ -3603,7 +3603,7 @@ impl Checkpoint {
                 }
             }
             if missing.is_empty() { break; }
-            const PIPE: usize = 64;
+            const PIPE: usize = 128;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
                 while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
@@ -3906,7 +3906,7 @@ impl Checkpoint {
             }
         }
         let n_miss = missing.len();
-        const MAX_PREFETCH: usize = 64;
+        const MAX_PREFETCH: usize = 128;
         for &(j, id) in missing.iter().take(MAX_PREFETCH) {
             self.prefetch_jang_expert(&switch_names[j], &layouts[j], id)?;
         }
@@ -3970,7 +3970,7 @@ impl Checkpoint {
             if missing.is_empty() {
                 break;
             }
-            const PIPE: usize = 64;
+            const PIPE: usize = 128;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
                 while scheduled < missing.len() && scheduled < resolve_idx + PIPE {

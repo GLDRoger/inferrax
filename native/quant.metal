@@ -2043,6 +2043,73 @@ kernel void quant_nax_mxint8_64x64(device half *A [[buffer(0)]], device uchar *W
     quant_nax_mx_wa16_impl<int8_t, 8, 64, 64>(A, W, WS, C, p, tgid);
 }
 
+// Fused Multi-Plane MX W{4,8}A16 NAX + Mistral 5 clamped squared ReLU + FP16 output!
+// Eliminates the 268 MB FP32 scratch round-trip & full-GPU barrier per prefill FFN layer.
+template <class WType, int WBits, int BM, int BN>
+inline void quant_nax_mx_wa16_m5act_impl(device half *A, device uchar *W, device uchar *WS,
+                                         device half *C_h, constant QuantMatParams &p, uint2 tgid) {
+    int m0 = int(tgid.y) * BM, n0 = int(tgid.x) * BN;
+    int m_rem = min(BM, int(p.M) - m0), n_rem = min(BN, int(p.N) - n0);
+    if (m_rem <= 0 || n_rem <= 0) return;
+    int K = int(p.K), N = int(p.N);
+    auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+        A + ulong(m0) * K, dextents<int, 2>(K, m_rem), array<int, 2>{1, K});
+    auto b_scales = tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>(
+        WS + ulong(n0) * (K >> 5));
+    using WPtr = typename tensor<device WType, dextents<int, 2>, tensor_inline,
+                                 tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>>::data_handle_type;
+    ulong w_row_bytes = (WBits == 4) ? (ulong(K) >> 1) : ulong(K);
+    auto tB = tensor<device WType, dextents<int, 2>, tensor_inline,
+                     tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>>(
+        reinterpret_cast<WPtr>(W + ulong(n0) * w_row_bytes),
+        dextents<int, 2>(K, n_rem), array<int, 2>{1, K}, b_scales);
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    op.run(tA, tB, cT);
+    float cs = p.clamp_scale;
+    float inv_cs = 1.0f / cs;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int r = idx[1];
+            int c = idx[0];
+            if (r < m_rem && c < n_rem) {
+                float v = cT[i];
+                float out_v = 0.0f;
+                if (v > 0.0f) {
+                    float t = cs * tanh(v * inv_cs);
+                    out_v = t * t;
+                }
+                C_h[ulong(m0 + r) * N + (n0 + c)] = half(out_v);
+            }
+        }
+    }
+}
+kernel void quant_nax_mxfp4_64x64_m5act(device half *A [[buffer(0)]], device uchar *W [[buffer(1)]],
+                                        device uchar *WS [[buffer(2)]], device half *C_h [[buffer(3)]],
+                                        constant QuantMatParams &p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    quant_nax_mx_wa16_m5act_impl<metal_fp4_e2m1_format, 4, 64, 64>(A, W, WS, C_h, p, tgid);
+}
+kernel void quant_nax_mxfp8_64x64_m5act(device half *A [[buffer(0)]], device uchar *W [[buffer(1)]],
+                                        device uchar *WS [[buffer(2)]], device half *C_h [[buffer(3)]],
+                                        constant QuantMatParams &p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    quant_nax_mx_wa16_m5act_impl<metal_fp8_e4m3_format, 8, 64, 64>(A, W, WS, C_h, p, tgid);
+}
+kernel void quant_nax_mxint4_64x64_m5act(device half *A [[buffer(0)]], device uchar *W [[buffer(1)]],
+                                         device uchar *WS [[buffer(2)]], device half *C_h [[buffer(3)]],
+                                         constant QuantMatParams &p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    quant_nax_mx_wa16_m5act_impl<int4b_format, 4, 64, 64>(A, W, WS, C_h, p, tgid);
+}
+kernel void quant_nax_mxint8_64x64_m5act(device half *A [[buffer(0)]], device uchar *W [[buffer(1)]],
+                                         device uchar *WS [[buffer(2)]], device half *C_h [[buffer(3)]],
+                                         constant QuantMatParams &p [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    quant_nax_mx_wa16_m5act_impl<int8_t, 8, 64, 64>(A, W, WS, C_h, p, tgid);
+}
+
 // Double-buffered BN=64, BK=64 Hybrid TG-Dequant + FP16 NAX for NVFP4, INT4 Affine g64,
 // and INT8 Affine g64 (1 barrier/K-step, 2x wider BN=64, Split-K support).
 template <int MODE>

@@ -2480,6 +2480,336 @@ kernel void dflash_u4_hyb_16x64(device half *x_h [[buffer(0)]],
         y + n0, dextents<int, 2>(n_rem, m_len), array<int, 2>{1, int(p.rows)});
     acc.store(tY);
 }
+
+// Zero-W_tg In-Register NAX 4-bit g64 GEMM (BM=16, BN=32, NSG=8, 4 KB epilogue SRAM, 0 barriers in K-loop).
+// Works for BOTH BF16 (`splits & 1 == 0`) and F16 (`splits & 1 != 0`) scales/biases!
+inline half dflash_unpack_sb_h(ushort bits, bool is_f16) {
+    return is_f16 ? as_type<half>(bits) : half(as_type<float>(uint(bits) << 16));
+}
+
+kernel void dflash_u4_regb_16x32(device half *x_h [[buffer(0)]],
+                                 device const uchar *w_u4 [[buffer(1)]],
+                                 device const ushort *scales [[buffer(2)]],
+                                 device const ushort *biases [[buffer(3)]],
+                                 device float *y [[buffer(4)]],
+                                 constant U4NaxParams &p [[buffer(5)]],
+                                 uint tgid [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float smem[2 * 16 * 32]; // 4 KB epilogue SRAM!
+    uint n0 = tgid * 32u;
+    if (n0 >= p.rows || p.m == 0u || p.m > 16u) return;
+    int n_rem = min(32, int(p.rows) - int(n0));
+    int m_len = int(p.m);
+    int K = int(p.cols);
+    bool is_f16 = (p.splits & 1u) != 0u;
+
+    constexpr int BN = 32, BK = 64, NSG = 8;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+
+    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(
+        x_h, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+    auto regB = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tA0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    uint rg[4];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+        rg[r] = min(n0 + uint(regB.get_multidimensional_index(uint16_t(r * 4u))[1]), p.rows - 1u);
+    }
+    uint k_off0 = uint(regB.get_multidimensional_index(uint16_t(0))[0]);
+    uint G = p.cols >> 6;
+    ulong rb_u16 = ulong(p.cols >> 2);
+    device const ushort *W16 = reinterpret_cast<device const ushort *>(w_u4);
+
+    for (uint k0 = sg * 64u; k0 < p.cols; k0 += uint(NSG) * 64u) {
+        uint g = k0 >> 6;
+        half sc[4], bi[4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            ulong sb_idx = ulong(rg[r]) * G + g;
+            sc[r] = dflash_unpack_sb_h(scales[sb_idx], is_f16);
+            bi[r] = dflash_unpack_sb_h(biases[sb_idx], is_f16);
+        }
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < 4u; ++b) {
+            uint k_u16 = (k0 + k_off0 + b * 16u) >> 2;
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                ushort pk = W16[ulong(rg[r]) * rb_u16 + k_u16];
+                half4 v = fma(half4(pk & 15u, (pk >> 4) & 15u, (pk >> 8) & 15u, pk >> 12), sc[r], bi[r]);
+                uint16_t base_i = uint16_t(b * 16u + r * 4u);
+                regB[base_i + 0] = v.x;
+                regB[base_i + 1] = v.y;
+                regB[base_i + 2] = v.z;
+                regB[base_i + 3] = v.w;
+            }
+        }
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            x_h + k0, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+        op.run(tA, regB, acc);
+    }
+
+    constexpr uint SLOT = 16u * 32u;
+    uint lane = tid & 31u;
+    float pv0 = 0.0f, pv1 = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint ph = 0u; ph < 4u; ++ph) {
+        if (sg == ph * 2u || sg == ph * 2u + 1u) {
+            auto tC = tensor<threadgroup float, extents<int, 32, 16>, tensor_inline>(
+                smem + (sg & 1u) * SLOT, extents<int, 32, 16>());
+            acc.store(tC);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(lane) < n_rem) {
+            if (int(sg) < m_len)       pv0 += smem[sg * 32u + lane] + smem[SLOT + sg * 32u + lane];
+            if (int(sg + 8u) < m_len)  pv1 += smem[(sg + 8u) * 32u + lane] + smem[SLOT + (sg + 8u) * 32u + lane];
+        }
+        if (ph < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (int(lane) < n_rem) {
+        if (int(sg) < m_len)      y[ulong(sg) * p.rows + n0 + lane] = pv0;
+        if (int(sg + 8u) < m_len) y[ulong(sg + 8u) * p.rows + n0 + lane] = pv1;
+    }
+}
+
+kernel void dflash_q4_multi_regb_16x32(device half *x_h [[buffer(0)]],
+                                       device const uchar *weights [[buffer(1)]],
+                                       device float *scratch [[buffer(2)]],
+                                       constant DFlashMultiShape &s [[buffer(3)]],
+                                       uint tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float smem[2 * 16 * 32];
+    if (s.inputs == 0u || s.inputs > 16u || s.count == 0u) return;
+    uint pidx = 0u, prev_tg = 0u;
+    for (uint k = 0u; k < s.count; ++k) {
+        uint blks = (s.targets[k].rows + 31u) >> 5;
+        if (tgid < prev_tg + blks) { pidx = k; break; }
+        prev_tg += blks;
+    }
+    DFlashMultiTarget tgt = s.targets[pidx];
+    uint n0 = (tgid - prev_tg) * 32u;
+    if (n0 >= tgt.rows) return;
+    int n_rem = min(32, int(tgt.rows) - int(n0));
+    int m_len = int(s.inputs);
+    int K = int(s.cols);
+
+    constexpr int BN = 32, BK = 64, NSG = 8;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+
+    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(
+        x_h, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+    auto regB = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tA0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    uint rg[4];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+        rg[r] = min(n0 + uint(regB.get_multidimensional_index(uint16_t(r * 4u))[1]), tgt.rows - 1u);
+    }
+    uint k_off0 = uint(regB.get_multidimensional_index(uint16_t(0))[0]);
+    uint G = s.cols >> 6;
+    ulong rb_u16 = ulong(s.cols >> 2);
+    device const ushort *W16 = reinterpret_cast<device const ushort *>(weights + tgt.w_off);
+    device const ushort *S16 = reinterpret_cast<device const ushort *>(weights + tgt.sc_off);
+    device const ushort *B16 = reinterpret_cast<device const ushort *>(weights + tgt.bi_off);
+
+    for (uint k0 = sg * 64u; k0 < s.cols; k0 += uint(NSG) * 64u) {
+        uint g = k0 >> 6;
+        half sc[4], bi[4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            ulong sb_idx = ulong(rg[r]) * G + g;
+            sc[r] = half(as_type<float>(uint(S16[sb_idx]) << 16));
+            bi[r] = half(as_type<float>(uint(B16[sb_idx]) << 16));
+        }
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < 4u; ++b) {
+            uint k_u16 = (k0 + k_off0 + b * 16u) >> 2;
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                ushort pk = W16[ulong(rg[r]) * rb_u16 + k_u16];
+                half4 v = fma(half4(pk & 15u, (pk >> 4) & 15u, (pk >> 8) & 15u, pk >> 12), sc[r], bi[r]);
+                uint16_t base_i = uint16_t(b * 16u + r * 4u);
+                regB[base_i + 0] = v.x;
+                regB[base_i + 1] = v.y;
+                regB[base_i + 2] = v.z;
+                regB[base_i + 3] = v.w;
+            }
+        }
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            x_h + k0, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+        op.run(tA, regB, acc);
+    }
+
+    constexpr uint SLOT = 16u * 32u;
+    uint lane = tid & 31u;
+    float pv0 = 0.0f, pv1 = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint ph = 0u; ph < 4u; ++ph) {
+        if (sg == ph * 2u || sg == ph * 2u + 1u) {
+            auto tC = tensor<threadgroup float, extents<int, 32, 16>, tensor_inline>(
+                smem + (sg & 1u) * SLOT, extents<int, 32, 16>());
+            acc.store(tC);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(lane) < n_rem) {
+            if (int(sg) < m_len)       pv0 += smem[sg * 32u + lane] + smem[SLOT + sg * 32u + lane];
+            if (int(sg + 8u) < m_len)  pv1 += smem[(sg + 8u) * 32u + lane] + smem[SLOT + (sg + 8u) * 32u + lane];
+        }
+        if (ph < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *y = scratch + tgt.out_off;
+    if (int(lane) < n_rem) {
+        if (int(sg) < m_len)      y[ulong(sg) * tgt.rows + n0 + lane] = pv0;
+        if (int(sg + 8u) < m_len) y[ulong(sg + 8u) * tgt.rows + n0 + lane] = pv1;
+    }
+}
+
+kernel void dflash_q4_swiglu_regb_16x32(device half *x_h [[buffer(0)]],
+                                        device const uchar *wg [[buffer(1)]],
+                                        device const ushort *sg_p [[buffer(2)]],
+                                        device const ushort *bg_p [[buffer(3)]],
+                                        device const uchar *wu [[buffer(4)]],
+                                        device const ushort *su_p [[buffer(5)]],
+                                        device const ushort *bu_p [[buffer(6)]],
+                                        device half *y [[buffer(7)]],
+                                        constant DFlashGemmShape &s [[buffer(8)]],
+                                        uint tgid [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float smem[2 * 16 * 32];
+    uint n0 = tgid * 32u;
+    if (n0 >= s.rows || s.inputs == 0u || s.inputs > 16u) return;
+    int n_rem = min(32, int(s.rows) - int(n0));
+    int m_len = int(s.inputs);
+    int K = int(s.cols);
+
+    constexpr int BN = 32, BK = 64, NSG = 8;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+
+    auto tA0 = tensor<device half, dextents<int, 2>, tensor_inline>(
+        x_h, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+    auto regB = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tA0), float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tA0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc_g.get_capacity(); ++i) {
+        if (acc_g.is_valid_element(i)) { acc_g[i] = 0.0f; acc_u[i] = 0.0f; }
+    }
+
+    uint rg[4];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+        rg[r] = min(n0 + uint(regB.get_multidimensional_index(uint16_t(r * 4u))[1]), s.rows - 1u);
+    }
+    uint k_off0 = uint(regB.get_multidimensional_index(uint16_t(0))[0]);
+    uint G = s.cols >> 6;
+    ulong rb_u16 = ulong(s.cols >> 2);
+    device const ushort *Wg16 = reinterpret_cast<device const ushort *>(wg);
+    device const ushort *Wu16 = reinterpret_cast<device const ushort *>(wu);
+
+    for (uint k0 = sg * 64u; k0 < s.cols; k0 += uint(NSG) * 64u) {
+        uint g = k0 >> 6;
+        auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(
+            x_h + k0, dextents<int, 2>(BK, m_len), array<int, 2>{1, K});
+        {
+            half sc[4], bi[4];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                ulong sb_idx = ulong(rg[r]) * G + g;
+                sc[r] = half(as_type<float>(uint(sg_p[sb_idx]) << 16));
+                bi[r] = half(as_type<float>(uint(bg_p[sb_idx]) << 16));
+            }
+            #pragma clang loop unroll(full)
+            for (uint b = 0u; b < 4u; ++b) {
+                uint k_u16 = (k0 + k_off0 + b * 16u) >> 2;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < 4u; ++r) {
+                    ushort pk = Wg16[ulong(rg[r]) * rb_u16 + k_u16];
+                    half4 v = fma(half4(pk & 15u, (pk >> 4) & 15u, (pk >> 8) & 15u, pk >> 12), sc[r], bi[r]);
+                    uint16_t base_i = uint16_t(b * 16u + r * 4u);
+                    regB[base_i + 0] = v.x;
+                    regB[base_i + 1] = v.y;
+                    regB[base_i + 2] = v.z;
+                    regB[base_i + 3] = v.w;
+                }
+            }
+            op.run(tA, regB, acc_g);
+        }
+        {
+            half sc[4], bi[4];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                ulong sb_idx = ulong(rg[r]) * G + g;
+                sc[r] = half(as_type<float>(uint(su_p[sb_idx]) << 16));
+                bi[r] = half(as_type<float>(uint(bu_p[sb_idx]) << 16));
+            }
+            #pragma clang loop unroll(full)
+            for (uint b = 0u; b < 4u; ++b) {
+                uint k_u16 = (k0 + k_off0 + b * 16u) >> 2;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < 4u; ++r) {
+                    ushort pk = Wu16[ulong(rg[r]) * rb_u16 + k_u16];
+                    half4 v = fma(half4(pk & 15u, (pk >> 4) & 15u, (pk >> 8) & 15u, pk >> 12), sc[r], bi[r]);
+                    uint16_t base_i = uint16_t(b * 16u + r * 4u);
+                    regB[base_i + 0] = v.x;
+                    regB[base_i + 1] = v.y;
+                    regB[base_i + 2] = v.z;
+                    regB[base_i + 3] = v.w;
+                }
+            }
+            op.run(tA, regB, acc_u);
+        }
+    }
+
+    constexpr uint SLOT = 16u * 32u;
+    uint lane = tid & 31u;
+    float gv0 = 0.0f, gv1 = 0.0f, uv0 = 0.0f, uv1 = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint ph = 0u; ph < 4u; ++ph) {
+        if (sg == ph * 2u || sg == ph * 2u + 1u) {
+            auto tC = tensor<threadgroup float, extents<int, 32, 16>, tensor_inline>(
+                smem + (sg & 1u) * SLOT, extents<int, 32, 16>());
+            acc_g.store(tC);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(lane) < n_rem) {
+            if (int(sg) < m_len)       gv0 += smem[sg * 32u + lane] + smem[SLOT + sg * 32u + lane];
+            if (int(sg + 8u) < m_len)  gv1 += smem[(sg + 8u) * 32u + lane] + smem[SLOT + (sg + 8u) * 32u + lane];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma clang loop unroll(full)
+    for (uint ph = 0u; ph < 4u; ++ph) {
+        if (sg == ph * 2u || sg == ph * 2u + 1u) {
+            auto tC = tensor<threadgroup float, extents<int, 32, 16>, tensor_inline>(
+                smem + (sg & 1u) * SLOT, extents<int, 32, 16>());
+            acc_u.store(tC);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(lane) < n_rem) {
+            if (int(sg) < m_len)       uv0 += smem[sg * 32u + lane] + smem[SLOT + sg * 32u + lane];
+            if (int(sg + 8u) < m_len)  uv1 += smem[(sg + 8u) * 32u + lane] + smem[SLOT + (sg + 8u) * 32u + lane];
+        }
+        if (ph < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (int(lane) < n_rem) {
+        if (int(sg) < m_len)      y[ulong(sg) * s.rows + n0 + lane] = half((gv0 / (1.0f + exp(-gv0))) * uv0);
+        if (int(sg + 8u) < m_len) y[ulong(sg + 8u) * s.rows + n0 + lane] = half((gv1 / (1.0f + exp(-gv1))) * uv1);
+    }
+}
 #endif
 #endif
 

@@ -671,7 +671,7 @@ impl Qwen4 {
             let xs: Vec<&[f32]> = streams.iter().map(Vec::as_slice).collect();
             let mut seq = [(&mut self.layers[i..end], tokens)];
             let (advanced, batch, layer_caps, fout) = routed_span(
-                c, &mut seq, &xs, start, eps, i, cap_ids, final_spec, None, Some(tree),
+                c, &mut seq, &xs, &[start], eps, i, cap_ids, final_spec, None, Some(tree),
             )?;
             if advanced == 0 {
                 return Ok(None);
@@ -910,7 +910,7 @@ impl Qwen4 {
                 let res = {
                     let mut seq = [(&mut state.layers[..], *tokens)];
                     let xs = [embed_buf.as_slice()];
-                    routed_span(c, &mut seq, &xs, *start, eps, 0, cap_ids, final_spec, mrope, None)
+                    routed_span(c, &mut seq, &xs, &[*start], eps, 0, cap_ids, final_spec, mrope, None)
                 };
                 state.embed_buf = embed_buf;
                 match res {
@@ -1010,22 +1010,32 @@ impl Qwen4 {
             }
             if can_routed {
                 let mut routed = Vec::new();
-                // Equal-length spans at the same position share the stateless
-                // grids. No padding, cross-request attention or replay on miss.
-                let ready: Vec<_> = rows.iter_mut().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
+                // Equal-length spans share the stateless projection/MoE grids even
+                // across heterogeneous sequence positions & rope_deltas, grouped by
+                // QSA sparse-vs-dense regime and sorted by ascending row index `r`.
+                let mut ready: Vec<_> = rows.iter_mut().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
                     let len = span.iter().take_while(|x| x.is_ok()).count();
                     let needs_mrope = mm.is_some_and(|m| state.chunk_needs_mrope_with_qsa(m, *start, len));
-                    (!handled[r] && len != 0 && len <= Self::BATCH_ROWS)
-                        .then_some((r, *start, len, state.rope_delta, needs_mrope))
+                    if handled[r] || len == 0 || len > Self::BATCH_ROWS {
+                        return None;
+                    }
+                    let qsa_sparse = state.layers[i..].iter_mut().find_map(|l| {
+                        let s = l.block.resident_state()?;
+                        let q = s.qsa_val();
+                        (q.block_topk > 0 && q.compress_ratio > 0)
+                            .then(|| ((*start + len) as u32 / q.compress_ratio) > q.block_topk)
+                    }).unwrap_or(false);
+                    Some((r, *start, len, state.rope_delta, needs_mrope, qsa_sparse))
                 }).collect();
-                for raw_group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
+                ready.sort_by_key(|&(r, _, len, _, needs_mrope, qsa_sparse)| (needs_mrope, qsa_sparse, len, r));
+                for raw_group in ready.chunk_by(|a, b| a.2 == b.2 && !a.4 && !b.4 && a.5 == b.5) {
                     let max_seqs = (Self::BATCH_ROWS / raw_group[0].2).clamp(1, 8);
                     for group in raw_group.chunks(max_seqs) {
-                    let (r0, start, len, _, needs_mrope) = group[0];
+                    let (r0, start, len, _, needs_mrope, _) = group[0];
                     let final_ids = rows[0].0.final_ids;
                     let lm_head_id = rows[0].0.lm_head_id;
                     let cached_final = rows[0].0.cached_final.clone();
-                    let end = count.min(i + group.iter().map(|&(r, _, _, _, _)| depth[r]).min().unwrap_or(1));
+                    let end = count.min(i + group.iter().map(|&(r, _, _, _, _, _)| depth[r]).min().unwrap_or(1));
                     let mrope_buf = if needs_mrope {
                         rows[r0].3.map(|m| (m.chunk_mrope_flat(start, len), m.axis_bits))
                     } else {
@@ -1051,19 +1061,20 @@ impl Qwen4 {
                         qsa_blk_pos: qsa_blk_buf.as_deref(),
                         axis_bits: *bits,
                     });
-                    let need_pre = group.iter().any(|&(r, _, _, _, _)| rows[r].0.mtp_active());
+                    let need_pre = group.iter().any(|&(r, _, _, _, _, _)| rows[r].0.mtp_active());
+                    let starts: Vec<usize> = group.iter().map(|&(_, st, _, _, _, _)| st).collect();
                     let mut layers: Vec<_> = rows.iter_mut().enumerate()
                         .filter(|(r, _)| group.iter().any(|g| g.0 == *r))
                         .map(|(_, (state, tokens, _, _))| (&mut state.layers[i..end], &tokens[..len])).collect();
-                    let xs: Vec<_> = group.iter().flat_map(|&(r, _, _, _, _)| streams[r][..len].iter().filter_map(|x| x.as_deref().ok())).collect();
+                    let xs: Vec<_> = group.iter().flat_map(|&(r, _, _, _, _, _)| streams[r][..len].iter().filter_map(|x| x.as_deref().ok())).collect();
                     let final_spec = if end == count {
                         build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some(), need_pre).ok().flatten()
                     } else { None };
-                    match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec, mrope, None) {
+                    match routed_span(c, &mut layers, &xs, &starts, eps, i, cap_ids, final_spec, mrope, None) {
                         Ok((0, _, _, _)) => continue, // no submission, eligible for the ordinary path
                         Ok((advanced, batch, layer_caps, final_out)) => {
                             for (slot, data) in layer_caps {
-                                for (gi, &(r, _, _, _, _)) in group.iter().enumerate() {
+                                for (gi, &(r, _, _, _, _, _)) in group.iter().enumerate() {
                                     for t in 0..len {
                                         let src = &data[(gi * len + t) * width..][..width];
                                         captures[r][t][slot * width..(slot + 1) * width].copy_from_slice(src);
@@ -1071,12 +1082,12 @@ impl Qwen4 {
                                 }
                             }
                             let mut batch = batch.into_iter();
-                            for &(r, _, _, _, _) in group {
+                            for &(r, r_start, _, _, _, _) in group {
                                 next[r] = i + advanced;
                                 for (t, row) in batch.by_ref().take(len).enumerate() {
                                     if let Some(error) = row.failure {
                                         streams[r].clear();
-                                        span_errors[r] = Some(format!("Qwen4 at positions {start}..{}: {error}", start + len));
+                                        span_errors[r] = Some(format!("Qwen4 at positions {r_start}..{}: {error}", r_start + len));
                                         continue;
                                     }
                                     if span_errors[r].is_some() { continue; }
@@ -1093,7 +1104,7 @@ impl Qwen4 {
                                 let mut pre_it = out.pre_mixer.into_iter();
                                 let last_only = greedy_head.is_some_and(|(_, lo)| lo);
                                 let mut tok_it = out.tokens.map(Vec::into_iter);
-                                for &(r, _, _, _, _) in group {
+                                for &(r, _, _, _, _, _) in group {
                                     let h: Vec<Vec<f32>> = if hidden_empty {
                                         Vec::new()
                                     } else {
@@ -1117,12 +1128,12 @@ impl Qwen4 {
                                 }
                             }
                         },
-                        Err(error) => for &(r, _, _, _, _) in group {
+                        Err(error) => for &(r, _, _, _, _, _) in group {
                             streams[r].clear();
                             span_errors[r] = Some(error.clone());
                         },
                     }
-                    for &(r, _, _, _, _) in group { handled[r] = true; }
+                    for &(r, _, _, _, _, _) in group { handled[r] = true; }
                     }
                 }
                 routed.sort_by_key(|entry| entry.0);
@@ -1439,7 +1450,7 @@ fn mix_active(c: &Checkpoint, base: &str, spans: &mut [Vec<Result<Vec<f32>, Stri
     active
 }
 
-fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], pos: usize, eps: f32,
+fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], starts: &[usize], eps: f32,
                first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>,
                mrope: Option<MropeChunk<'_>>, tree: Option<&TreeMeta>)
     -> Result<(usize, Vec<RoutedInput>, Vec<(usize, Vec<f32>)>, Option<FinalOut>), String>
@@ -1515,11 +1526,11 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
     let slabs = cache.as_deref().map_or(&[][..], |c| c.slab_handles());
     let tail = (routes.len() == total_layers).then_some(final_spec).flatten();
     let (advanced, rows, final_out) = if let Some(tm) = tree {
-        State::routed_tree(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, tm)
+        State::routed_tree(c.gpu()?, &mut routes, streams, starts[0], eps, slabs, tail, tm)
     } else {
-        State::routed(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, mrope)
+        State::routed(c.gpu()?, &mut routes, streams, starts, eps, slabs, tail, mrope)
     }
-        .map_err(|e| format!("Qwen4 at positions {pos}..{}: {e}", pos + span))?;
+        .map_err(|e| format!("Qwen4 at positions {}..{}: {e}", starts[0], starts[0] + span))?;
     drop(cache);
     let any_selected = routes[..advanced].iter().any(|r| {
         r.cache.as_ref().is_some_and(|(_, t)| t.has_selected())

@@ -5051,9 +5051,13 @@ kernel void ds_wht32_rows(constant DsWhtShape &s [[buffer(0)]],
     }
 }
 
-inline float2 ds_jangt_decode_raw(uint s, uint mult) {
+inline half2 ds_jangt_decode_raw_h(uint s, uint mult) {
     uint p = ((s * mult) & 0x8FFF8FFFu) | 0x30003000u;
-    return float2(as_type<half2>(p));
+    return as_type<half2>(p);
+}
+
+inline float2 ds_jangt_decode_raw(uint s, uint mult) {
+    return float2(ds_jangt_decode_raw_h(s, mult));
 }
 
 inline void ds_jangt_extract_4(device const uint *row_w, uint m, constant DsJangProjParam &jp,
@@ -6036,22 +6040,19 @@ inline void ds_jangt_dequant_tile_64(device const uint *base, constant DsJangPro
     device const uint *wr = base + ulong(row_g) * jp.w_words;
     uint m0 = (k0 + half_k * 32u) >> 3; // 4 steps per m, 4 iterations = 16 steps = 32 weights!
     threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + half_k * 32u);
-    float mu0 = jp.mu0, mu1 = jp.mu1, isd0 = jp.isd0, isd1 = jp.isd1;
+    half2 isd_h = half2(half(jp.isd0), half(jp.isd1));
+    half2 off_h = half2(half(-jp.mu0 * jp.isd0), half(-jp.mu1 * jp.isd1));
     uint mult = jp.mult;
     #pragma clang loop unroll(full)
     for (uint q = 0u; q < 4u; ++q) {
         uint s0, s1, s2, s3;
         ds_jangt_extract_4(wr, m0 + q, jp, s0, s1, s2, s3);
-        float2 d0 = ds_jangt_decode_raw(s0, mult);
-        float2 d1 = ds_jangt_decode_raw(s1, mult);
-        float2 d2 = ds_jangt_decode_raw(s2, mult);
-        float2 d3 = ds_jangt_decode_raw(s3, mult);
-        dst4[q * 2u + 0u] = half4(
-            half((d0.x - mu0) * isd0), half((d0.y - mu1) * isd1),
-            half((d1.x - mu0) * isd0), half((d1.y - mu1) * isd1));
-        dst4[q * 2u + 1u] = half4(
-            half((d2.x - mu0) * isd0), half((d2.y - mu1) * isd1),
-            half((d3.x - mu0) * isd0), half((d3.y - mu1) * isd1));
+        half2 d0 = fma(ds_jangt_decode_raw_h(s0, mult), isd_h, off_h);
+        half2 d1 = fma(ds_jangt_decode_raw_h(s1, mult), isd_h, off_h);
+        half2 d2 = fma(ds_jangt_decode_raw_h(s2, mult), isd_h, off_h);
+        half2 d3 = fma(ds_jangt_decode_raw_h(s3, mult), isd_h, off_h);
+        dst4[q * 2u + 0u] = half4(d0, d1);
+        dst4[q * 2u + 1u] = half4(d2, d3);
     }
 }
 
@@ -6064,22 +6065,19 @@ inline void ds_jangt_dequant_tile_64_256(device const uint *base, constant DsJan
     device const uint *wr = base + ulong(row_g) * jp.w_words;
     uint m0 = (k0 + q_blk * 16u) >> 3;
     threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + q_blk * 16u);
-    float mu0 = jp.mu0, mu1 = jp.mu1, isd0 = jp.isd0, isd1 = jp.isd1;
+    half2 isd_h = half2(half(jp.isd0), half(jp.isd1));
+    half2 off_h = half2(half(-jp.mu0 * jp.isd0), half(-jp.mu1 * jp.isd1));
     uint mult = jp.mult;
     #pragma clang loop unroll(full)
     for (uint q = 0u; q < 2u; ++q) {
         uint s0, s1, s2, s3;
         ds_jangt_extract_4(wr, m0 + q, jp, s0, s1, s2, s3);
-        float2 d0 = ds_jangt_decode_raw(s0, mult);
-        float2 d1 = ds_jangt_decode_raw(s1, mult);
-        float2 d2 = ds_jangt_decode_raw(s2, mult);
-        float2 d3 = ds_jangt_decode_raw(s3, mult);
-        dst4[q * 2u + 0u] = half4(
-            half((d0.x - mu0) * isd0), half((d0.y - mu1) * isd1),
-            half((d1.x - mu0) * isd0), half((d1.y - mu1) * isd1));
-        dst4[q * 2u + 1u] = half4(
-            half((d2.x - mu0) * isd0), half((d2.y - mu1) * isd1),
-            half((d3.x - mu0) * isd0), half((d3.y - mu1) * isd1));
+        half2 d0 = fma(ds_jangt_decode_raw_h(s0, mult), isd_h, off_h);
+        half2 d1 = fma(ds_jangt_decode_raw_h(s1, mult), isd_h, off_h);
+        half2 d2 = fma(ds_jangt_decode_raw_h(s2, mult), isd_h, off_h);
+        half2 d3 = fma(ds_jangt_decode_raw_h(s3, mult), isd_h, off_h);
+        dst4[q * 2u + 0u] = half4(d0, d1);
+        dst4[q * 2u + 1u] = half4(d2, d3);
     }
 }
 
