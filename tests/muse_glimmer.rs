@@ -2038,3 +2038,74 @@ fn muse_glimmer_ssd_prefix_persist_restore_bit_exact() {
         assert_eq!(got, cold, "cap-bounded Muse SSD restore must remain bit-exact");
     }
 }
+
+#[test]
+fn muse_glimmer_oq4e_mixed_bits_dflash2_block16_and_batched_cc4() {
+    let tdir = TempDir::new("oqe_cc4_target");
+    let ddir = TempDir::new("oqe_cc4_draft");
+    let _oracle = build_synthetic_target(&tdir.0, TargetQuantLayout::MlxMixedOq4e, 4, 16, 1024, 424242);
+    build_synthetic_draft(&ddir.0, DraftLayout::ShardedMlxAffineDFlash2, 535353);
+
+    let mut target = unsafe { Checkpoint::open(&tdir.0) }.unwrap();
+    target.set_shared_cache_bytes(64 << 20);
+    let draft = unsafe { DFlash2::open(&ddir.0, &target) }.unwrap();
+    assert_eq!(draft.block_size(), 16);
+
+    // 1) Long (>16 token) prefill exercises ops_prefill_u56_nax and matches serial step-by-step decode.
+    let long_prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 3) % 60) as u32).collect();
+    let mut dec_pf = target.decoder().unwrap();
+    let pf_tok = dec_pf.greedy(&long_prompt).unwrap();
+    let mut dec_ser = target.decoder().unwrap();
+    let mut ser_tok = 0;
+    for &t in &long_prompt {
+        ser_tok = dec_ser.greedy(&[t]).unwrap();
+    }
+    assert_eq!(pf_tok, ser_tok, "oQ4e 5/6-bit NAX prefill diverged from serial step");
+
+    // 2) Concurrent cc=4 batched decode matches independent serial decoders and collapses Metal waits.
+    let prompts: Vec<Vec<u32>> = (0..4)
+        .map(|s| vec![2, 4, 6, 8, 10, 12, (s * 7 + 3) as u32, (s * 7 + 5) as u32])
+        .collect();
+    let mut serial_expected = Vec::new();
+    for p in &prompts {
+        let mut dec = target.decoder().unwrap();
+        let mut tok = dec.greedy(p).unwrap();
+        let mut out = vec![tok];
+        if tok != 62 && tok != 63 {
+            for _ in 0..9 {
+                tok = dec.greedy(&[tok]).unwrap();
+                out.push(tok);
+                if tok == 62 || tok == 63 {
+                    break;
+                }
+            }
+        }
+        serial_expected.push(out);
+    }
+
+    let waits_before = target.metal_waits();
+    let mut sched_cc4 = Scheduler::new(&target, 4, 256).unwrap();
+    for (i, p) in prompts.iter().enumerate() {
+        sched_cc4.submit(&format!("cc4-{i}"), p.clone(), 10).unwrap();
+    }
+    let cc4_out = run_scheduler_to_completion(&mut sched_cc4);
+    let waits_cc4 = target.metal_waits() - waits_before;
+    assert!(
+        waits_cc4 <= 24,
+        "expected cross-request batched decode to collapse Metal waits, got {waits_cc4}"
+    );
+    for (i, exp) in serial_expected.iter().enumerate() {
+        assert_eq!(&cc4_out[&format!("cc4-{i}")], exp, "cc=4 batched decode seq {i} mismatch");
+    }
+
+    // 3) DFlash2 (block_size=16 + 6-bit lm_head) at cc=4 exercises batched linear verify & 5/6-bit heads.
+    let mut sched_df = Scheduler::with_dflash2(&target, &draft, 4, 256, 7).unwrap();
+    for (i, p) in prompts.iter().enumerate() {
+        sched_df.submit(&format!("df-{i}"), p.clone(), 10).unwrap();
+    }
+    let df_out = run_scheduler_to_completion(&mut sched_df);
+    for (i, exp) in serial_expected.iter().enumerate() {
+        assert_eq!(&df_out[&format!("df-{i}")], exp, "oQ4e DFlash2 cc=4 seq {i} mismatch");
+    }
+    assert!(sched_df.draft_stats().verified > 0, "expected DFlash2 cc=4 to verify drafts");
+}

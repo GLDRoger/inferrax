@@ -521,8 +521,9 @@ simt_fallback:
     // Hardware Metal 3.1+ simdgroup_matrix 64x64 tiled GEMM for prefill / large-M on
     // pre-M5 Apple Silicon (M1-M4 on macOS 15/26/27) and Metal 3.2 fallback!
     // Reuses every weight tile across 64 tokens via native AMX/simdgroup_half8x8 MMA
-    // without touching emulated Metal 4 matmul2d. (force_mode == 3 forces this path for tests.)
-    if ((force_mode == 3 || (force_mode == 0 && inputs >= 16u && rows >= 16u)) &&
+    // without touching emulated Metal 4 matmul2d. Keeps inputs <= 16 (decode & verify)
+    // on bit-exact FP32 SIMT. (force_mode == 3 forces this path for unit tests.)
+    if ((force_mode == 3 || (force_mode == 0 && !linear->has_native_nax && inputs > 16u && rows >= 16u)) &&
         cols >= 64u && (cols % 64u) == 0u) {
         NSString *m3_name = nil;
         switch (fmt) {

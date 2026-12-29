@@ -1836,7 +1836,15 @@ impl Checkpoint {
             conv_scales: None,
             conv_biases: None,
         };
-        if layout.dtype == Dtype::F16 {
+        let native_f16_ops = scales.shape.len() == 2
+            && group == 64
+            && matches!(bits, 4 | 5 | 6)
+            && self
+                .text()
+                .get("model_type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(t, "muse_glimmer" | "muse_glimmer_text" | "inkling2_loop" | "inkling2_loop_text"));
+        if layout.dtype == Dtype::F16 && !native_f16_ops {
             let sc = f16_params_to_bf16(&self.shards[layout.scales.0].bytes()[layout.scales.1.clone()]);
             let bi = f16_params_to_bf16(&self.shards[layout.biases.0].bytes()[layout.biases.1.clone()]);
             if !sc.is_empty() && sc.len() == layout.scales.1.len() && bi.len() == layout.biases.1.len() {
@@ -4168,6 +4176,14 @@ impl Checkpoint {
             .and_then(Value::as_str)
             .is_some_and(|t| t.starts_with("inkling2"))
             && self.config.get("mtp_config").is_some_and(Value::is_object)
+    }
+
+    /// True if this checkpoint is a dense Muse Glimmer target (batched verify/decode up to M=16).
+    pub fn is_muse_glimmer(&self) -> bool {
+        self.text()
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| matches!(t, "muse_glimmer" | "muse_glimmer_text"))
     }
 
     /// Attach a standalone `mtp.safetensors` file (or directory containing it) for Inkling-2 DSpark/MTP.

@@ -2116,4 +2116,524 @@ impl MuseGlimmer {
         self.pending_tree_accept = None;
         true
     }
+
+    /// Cross-request batched decode and linear verify across `rows.len() >= 2` sequences
+    /// sharing the same checkpoint (`total_tokens <= 16`). Reads all dense layer weights
+    /// and `lm_head` once for the entire batch while running per-sequence QK-norm/RoPE,
+    /// KV write, and attention against each sequence's private KV cache.
+    pub(crate) fn forward_batch_capturing(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize)],
+        capture_layers: Option<&[usize]>,
+        emit_greedy: bool,
+    ) -> Result<(Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>), String> {
+        let total_tokens: usize = rows.iter().map(|(_, t, _)| t.len()).sum();
+        if rows.is_empty() || total_tokens == 0 || total_tokens > MAX_VERIFY_TOKENS {
+            return Err(format!("muse_glimmer invalid batch total_tokens={total_tokens}"));
+        }
+        let gpu = c.gpu()?;
+
+        // Flush any deferred tree KV compactions, validate bounds, and ensure KV capacity.
+        let mut max_splits = 1usize;
+        for (mg, toks, base_pos) in rows.iter_mut() {
+            if toks.is_empty() {
+                return Err("empty muse_glimmer batch row".into());
+            }
+            let need_pos = *base_pos + toks.len();
+            if need_pos > mg.limit {
+                return Err(format!(
+                    "muse_glimmer context length {need_pos} exceeds limit {}",
+                    mg.limit
+                ));
+            }
+            mg.flush_pending_tree_accept(gpu)?;
+            mg.ensure_kv_cap(gpu, need_pos, *base_pos)?;
+            for kv in &mg.kv {
+                let s = det_kv_splits_needed(
+                    *base_pos,
+                    toks.len(),
+                    if kv.is_sliding { kv.sliding_window } else { 0 },
+                );
+                max_splits = max_splits.max(s).min(128);
+            }
+        }
+
+        let cfg = rows[0].0.cfg.clone();
+        let h = cfg.hidden;
+        let q_dim = cfg.nq * cfg.head_dim;
+        let kv_dim = cfg.nk * cfg.head_dim;
+        let inter = cfg.inter;
+        let eps = cfg.rms_norm_eps;
+        let post_eps = cfg.post_norm_eps;
+        let kv_int8 = rows[0].0.kv_int8;
+        let num_layers = cfg.num_layers;
+        let tap_ids: &[usize] = capture_layers.unwrap_or(&[]);
+        let n_taps = tap_ids.len();
+
+        let h_aligned = h >= 64 && h.is_multiple_of(64);
+        let q_aligned = q_dim >= 64 && q_dim.is_multiple_of(64);
+        let i_aligned = inter >= 64 && inter.is_multiple_of(64);
+
+        let mut row_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(rows.len());
+        let mut cursor = 0usize;
+        for (_, toks, base_pos) in rows.iter() {
+            row_spans.push((cursor, toks.len(), *base_pos));
+            cursor += toks.len();
+        }
+        let mut kv_handles: Vec<Vec<(OpsBuf, OpsBuf, Option<OpsBuf>, Option<OpsBuf>, usize, u32)>> =
+            Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let mut per_row = Vec::with_capacity(rows.len());
+            for (mg, _, _) in rows.iter() {
+                let kv = &mg.kv[l];
+                let sliding = if kv.is_sliding { kv.sliding_window as u32 } else { 0u32 };
+                per_row.push((
+                    kv.k.as_buf(),
+                    kv.v.as_buf(),
+                    kv.ks.as_ref().map(OpsBuffer::as_buf),
+                    kv.vs.as_ref().map(OpsBuffer::as_buf),
+                    kv.kv_cap,
+                    sliding,
+                ));
+            }
+            kv_handles.push(per_row);
+        }
+
+        let embed_id = rows[0].0.embed_id;
+        let embed_base = rows[0].0.embed_base.clone();
+        let mut all_embeds = Vec::with_capacity(total_tokens * h);
+        for (_, toks, _) in rows.iter() {
+            for &tok in *toks {
+                c.row_into_by_id(embed_id, &embed_base, tok as usize, &mut all_embeds)?;
+            }
+        }
+        if all_embeds.len() != total_tokens * h || !all_finite(&all_embeds) {
+            return Err("non-finite muse_glimmer batch token embedding".into());
+        }
+
+        let first = &mut *rows[0].0;
+        first.scratch.ensure_cap(gpu, &cfg, total_tokens)?;
+        first.scratch.ensure_splits(gpu, &cfg, max_splits)?;
+        if emit_greedy {
+            first.scratch.ensure_logits_rows(gpu, &cfg, total_tokens)?;
+        }
+        if n_taps > 0 {
+            first.ensure_taps(gpu, n_taps, total_tokens)?;
+        }
+        first.scratch.x_in.as_mut_slice::<f32>(total_tokens * h).copy_from_slice(&all_embeds);
+
+        let taps_buf = if n_taps > 0 {
+            first.taps.as_ref().map(OpsBuffer::as_buf)
+        } else {
+            None
+        };
+        let xh = first.scratch.x_h.as_buf();
+        let xs = first.scratch.x_sum.as_buf();
+        let mxh = first.scratch.mlp_xh.as_buf();
+        let mxs = first.scratch.mlp_xsum.as_buf();
+        let attn_scale = (cfg.head_dim as f32).sqrt().recip();
+        let splits_cap = first.scratch.splits_cap.min(128);
+        let splits = splits_cap as u32;
+        let all_u4_nax = first.all_u4_nax;
+
+        first.tape.clear();
+
+        // 1) Scaleless embedding RMSNorm + Layer 0 input norm (+ optional tap_id == 0).
+        if cfg.normalize_tok_embeddings {
+            first.tape.rms_norm(
+                first.scratch.x_in.as_buf(),
+                None,
+                None,
+                first.scratch.x_cur.as_buf(),
+                total_tokens,
+                h,
+                eps,
+                0.0,
+            );
+        } else {
+            first.tape.copy_buf(
+                first.scratch.x_in.as_buf(),
+                first.scratch.x_cur.as_buf(),
+                total_tokens * h * 4,
+            );
+        }
+        let tap_slot_0 = tap_ids.iter().position(|&id| id == 0);
+        let mut entry_flags = 8u32 | 64u32; // pre_norm | write_xnorm
+        let (tap0_dst, tap0_stride, tap0_offset) = match (taps_buf, tap_slot_0) {
+            (Some(tb), Some(ti)) => {
+                entry_flags |= 4u32;
+                (Some(tb), (n_taps * h) as u32, (ti * h) as u32)
+            }
+            _ => (None, 0u32, 0u32),
+        };
+        if h_aligned {
+            entry_flags |= 16u32 | 32u32; // write_xh | write_xsum
+        }
+        first.tape.post_pre_norm_xh(
+            None,
+            first.scratch.x_cur.as_buf(),
+            None,
+            Some(first.layers[0].input_norm.as_buf()),
+            if h_aligned { Some(xh) } else { None },
+            if h_aligned { Some(xs) } else { None },
+            Some(first.scratch.x_norm.as_buf()),
+            tap0_dst,
+            OpsPostPreNormXhParams {
+                count: total_tokens as u32,
+                dim: h as u32,
+                flags: entry_flags,
+                tap_stride: tap0_stride,
+                tap_offset: tap0_offset,
+                post_eps: eps,
+                pre_eps: eps,
+                pad0: 0,
+            },
+        );
+
+        let encode_batch_layer = |tape: &mut OpsTape,
+                                  lw: &LayerWeights,
+                                  projs: &LayerProjs,
+                                  scratch: &Scratch,
+                                  l: usize,
+                                  next_pre_gamma: Option<OpsBuf>,
+                                  next_tap_slot: Option<usize>| {
+            let theta = cfg.layer_rope_theta[l];
+            tape.project_multi_prepped(
+                &[
+                    (projs.q, scratch.q.as_buf()),
+                    (projs.k, scratch.k.as_buf()),
+                    (projs.v, scratch.v.as_buf()),
+                    (projs.gate, scratch.gate.as_buf()),
+                ],
+                scratch.x_norm.as_buf(),
+                xh,
+                xs,
+                total_tokens,
+                false,
+                h_aligned,
+            );
+
+            for (r_idx, &(off, r_len, base_pos)) in row_spans.iter().enumerate() {
+                let (k_cache, v_cache, k_scales, v_scales, kv_cap, sliding) = kv_handles[l][r_idx];
+                let q_buf = scratch.q.at(off * q_dim * 4);
+                let k_buf = scratch.k.at(off * kv_dim * 4);
+                let v_buf = scratch.v.at(off * kv_dim * 4);
+                let g_buf = scratch.gate.at(off * q_dim * 4);
+                let o_buf = scratch.attn_out.at(off * q_dim * 4);
+                let pml_buf = scratch.part_ml.at(off * cfg.nq * splits_cap * 8);
+                let po_buf = scratch.part_o.at(off * cfg.nq * splits_cap * cfg.head_dim * 4);
+
+                tape.qk_rope_kv_write(
+                    q_buf,
+                    k_buf,
+                    v_buf,
+                    None,
+                    None,
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                    None,
+                    OpsQkRopeKvParams {
+                        count: r_len as u32,
+                        nq: cfg.nq as u32,
+                        nk: cfg.nk as u32,
+                        head_dim: cfg.head_dim as u32,
+                        base_pos: base_pos as u32,
+                        kv_cap: kv_cap as u32,
+                        sliding,
+                        kv_int8: u32::from(kv_int8),
+                        q_norm_mode: 2,
+                        k_norm_mode: 2,
+                        eps,
+                        rope_theta: theta,
+                        q_scale: cfg.qk_scale_factor,
+                        k_scale: 1.0,
+                        k_clip_thresh: 0.0,
+                        v_norm_eps: 0.0,
+                    },
+                );
+                let attn_p = OpsAttnParams {
+                    count: r_len as u32,
+                    base_pos: base_pos as u32,
+                    nq: cfg.nq as u32,
+                    nk: cfg.nk as u32,
+                    head_dim: cfg.head_dim as u32,
+                    kv_cap: kv_cap as u32,
+                    sliding,
+                    d_rel: 0,
+                    rel_extent: 0,
+                    has_sink: 0,
+                    has_gate: 1,
+                    kv_int8: u32::from(kv_int8),
+                    scale: attn_scale,
+                    splits,
+                    k_clip_thresh: 0.0,
+                    v_norm_eps: 0.0,
+                };
+                tape.attn_flash_tree_with_xh_xsum(
+                    q_buf,
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                    None,
+                    None,
+                    None,
+                    Some(g_buf),
+                    o_buf,
+                    None,
+                    None,
+                    Some(pml_buf),
+                    Some(po_buf),
+                    None,
+                    attn_p,
+                );
+            }
+
+            tape.project_with_prepped_xh(
+                projs.o,
+                scratch.attn_out.as_buf(),
+                xh,
+                xs,
+                scratch.branch_out.as_buf(),
+                total_tokens,
+                false,
+                false,
+            );
+            let mut mid_flags = 1u32 | 2u32 | 8u32 | 64u32; // post_norm | resid_add | pre_norm | write_xnorm
+            if h_aligned {
+                mid_flags |= 16u32 | 32u32;
+            }
+            tape.post_pre_norm_xh(
+                Some(scratch.branch_out.as_buf()),
+                scratch.x_cur.as_buf(),
+                Some(lw.post_attn_norm.as_buf()),
+                Some(lw.pre_ffn_norm.as_buf()),
+                if h_aligned { Some(xh) } else { None },
+                if h_aligned { Some(xs) } else { None },
+                Some(scratch.x_norm.as_buf()),
+                None,
+                OpsPostPreNormXhParams {
+                    count: total_tokens as u32,
+                    dim: h as u32,
+                    flags: mid_flags,
+                    tap_stride: 0,
+                    tap_offset: 0,
+                    post_eps,
+                    pre_eps: eps,
+                    pad0: 0,
+                },
+            );
+            let need_mlp_f32 = scratch.need_mlp_f32_tmp || !all_u4_nax || !i_aligned;
+            tape.affine4_swiglu(
+                projs.mlp_gate,
+                projs.mlp_up,
+                scratch.x_norm.as_buf(),
+                xh,
+                xs,
+                mxh,
+                if need_mlp_f32 { Some(scratch.mlp_gate.as_buf()) } else { None },
+                if scratch.need_mlp_f32_tmp { Some(scratch.mlp_gate.as_buf()) } else { None },
+                if scratch.need_mlp_f32_tmp { Some(scratch.mlp_up.as_buf()) } else { None },
+                if i_aligned { Some(mxs) } else { None },
+                total_tokens,
+                false,
+            );
+            tape.project_with_prepped_xh(
+                projs.mlp_down,
+                scratch.mlp_gate.as_buf(),
+                mxh,
+                mxs,
+                scratch.branch_out.as_buf(),
+                total_tokens,
+                false,
+                i_aligned,
+            );
+            let mut end_flags = 1u32 | 2u32;
+            let (tap_dst, tap_stride, tap_offset) = match (taps_buf, next_tap_slot) {
+                (Some(tb), Some(ti)) => {
+                    end_flags |= 4u32;
+                    (Some(tb), (n_taps * h) as u32, (ti * h) as u32)
+                }
+                _ => (None, 0u32, 0u32),
+            };
+            if next_pre_gamma.is_some() {
+                end_flags |= 8u32 | 64u32;
+                if h_aligned {
+                    end_flags |= 16u32 | 32u32;
+                }
+            }
+            tape.post_pre_norm_xh(
+                Some(scratch.branch_out.as_buf()),
+                scratch.x_cur.as_buf(),
+                Some(lw.post_ffn_norm.as_buf()),
+                next_pre_gamma,
+                if next_pre_gamma.is_some() && h_aligned { Some(xh) } else { None },
+                if next_pre_gamma.is_some() && h_aligned { Some(xs) } else { None },
+                if next_pre_gamma.is_some() { Some(scratch.x_norm.as_buf()) } else { None },
+                tap_dst,
+                OpsPostPreNormXhParams {
+                    count: total_tokens as u32,
+                    dim: h as u32,
+                    flags: end_flags,
+                    tap_stride,
+                    tap_offset,
+                    post_eps,
+                    pre_eps: eps,
+                    pad0: 0,
+                },
+            );
+            let _ = q_aligned;
+        };
+
+        for l in 0..num_layers {
+            let next_tap_slot = tap_ids.iter().position(|&id| id == l + 1);
+            let next_pre_gamma = if l + 1 < num_layers {
+                Some(first.layers[l + 1].input_norm.as_buf())
+            } else if emit_greedy {
+                Some(first.final_norm.as_buf())
+            } else {
+                None
+            };
+            if let Some(projs) = first.layers[l].projs {
+                encode_batch_layer(
+                    &mut first.tape,
+                    &first.layers[l],
+                    &projs,
+                    &first.scratch,
+                    l,
+                    next_pre_gamma,
+                    next_tap_slot,
+                );
+            } else {
+                if !first.tape.is_empty() {
+                    first.tape.execute(gpu, &[])?;
+                    first.tape.clear();
+                }
+                let (_transient_owned, projs) = first.load_transient_layer(c, l)?;
+                encode_batch_layer(
+                    &mut first.tape,
+                    &first.layers[l],
+                    &projs,
+                    &first.scratch,
+                    l,
+                    next_pre_gamma,
+                    next_tap_slot,
+                );
+                first.tape.execute(gpu, &[])?;
+                first.tape.clear();
+            }
+        }
+
+        let n_tiles = cfg.unpadded_vocab.div_ceil(512).max(1);
+        if emit_greedy {
+            if let Some(lm_head) = first.lm_head {
+                first.tape.lm_head_batch_prepped(
+                    lm_head,
+                    first.scratch.x_norm.as_buf(),
+                    xh,
+                    xs,
+                    h_aligned,
+                    Some(first.scratch.win_ids.as_buf()),
+                    Some(first.scratch.win_vals.as_buf()),
+                    None,
+                    first.scratch.logits.as_buf(),
+                    total_tokens,
+                    h,
+                    cfg.vocab,
+                    cfg.unpadded_vocab,
+                    false,
+                    cfg.final_logit_softcap,
+                    n_tiles,
+                );
+                first.tape.execute(gpu, &[])?;
+                first.tape.clear();
+            } else {
+                if !first.tape.is_empty() {
+                    first.tape.execute(gpu, &[])?;
+                    first.tape.clear();
+                }
+                let (_transient_head, lm_head) = c.pack_transient_projection(cfg.head_base)?;
+                first.tape.lm_head_batch_prepped(
+                    lm_head,
+                    first.scratch.x_norm.as_buf(),
+                    xh,
+                    xs,
+                    h_aligned,
+                    Some(first.scratch.win_ids.as_buf()),
+                    Some(first.scratch.win_vals.as_buf()),
+                    None,
+                    first.scratch.logits.as_buf(),
+                    total_tokens,
+                    h,
+                    cfg.vocab,
+                    cfg.unpadded_vocab,
+                    false,
+                    cfg.final_logit_softcap,
+                    n_tiles,
+                );
+                first.tape.execute(gpu, &[])?;
+                first.tape.clear();
+            }
+        } else if !first.tape.is_empty() {
+            first.tape.execute(gpu, &[])?;
+            first.tape.clear();
+        }
+
+        let mut all_ids: Vec<Vec<u32>> = Vec::with_capacity(row_spans.len());
+        if emit_greedy {
+            let wids = first.scratch.win_ids.as_slice::<u32>(total_tokens * n_tiles);
+            let wvals = first.scratch.win_vals.as_slice::<f32>(total_tokens * n_tiles);
+            for &(off, r_len, _) in &row_spans {
+                let mut ids = Vec::with_capacity(r_len);
+                for row in off..off + r_len {
+                    let mut best_v = f32::NEG_INFINITY;
+                    let mut best_i = u32::MAX;
+                    let r_off = row * n_tiles;
+                    for (&id, &v) in wids[r_off..r_off + n_tiles]
+                        .iter()
+                        .zip(wvals[r_off..r_off + n_tiles].iter())
+                    {
+                        if v.is_nan() {
+                            return Err(format!("non-finite muse_glimmer batch logit at row {row}"));
+                        }
+                        if v > best_v || (v == best_v && id < best_i) {
+                            best_v = v;
+                            best_i = id;
+                        }
+                    }
+                    if !best_v.is_finite() || best_i as usize >= cfg.unpadded_vocab {
+                        return Err(format!("invalid muse_glimmer batch greedy token at row {row}"));
+                    }
+                    ids.push(best_i);
+                }
+                all_ids.push(ids);
+            }
+        } else {
+            for _ in &row_spans {
+                all_ids.push(Vec::new());
+            }
+        }
+
+        let mut all_caps: Vec<Vec<Vec<f32>>> = Vec::with_capacity(row_spans.len());
+        if n_taps > 0 {
+            let row_elems = n_taps * h;
+            let taps_sl = first.taps.as_ref().unwrap().as_slice::<f32>(total_tokens * row_elems);
+            for &(off, r_len, _) in &row_spans {
+                let mut caps = Vec::with_capacity(r_len);
+                for row in off..off + r_len {
+                    let s = row * row_elems;
+                    caps.push(taps_sl[s..s + row_elems].to_vec());
+                }
+                all_caps.push(caps);
+            }
+        } else {
+            for _ in &row_spans {
+                all_caps.push(Vec::new());
+            }
+        }
+
+        Ok((all_ids, all_caps))
+    }
 }
