@@ -178,6 +178,7 @@ enum { PrefillSlabMax = 2048, PrefillMaxSlots = 69632 };
     id<MTLBuffer> moe_h;          // 4096 * 1024 * 2
     id<MTLBuffer> moe_h_sum;      // 4096 * 16 * 4
     id<MTLBuffer> moe_out;        // 4096 * width * 4
+    id<MTLBuffer> moe_ranked;     // lazy P * k * width * 2 for deterministic multi-group rank combine
     id<MTLBuffer> moe_table;      // 256 * 3 * 8
     id<MTLBuffer> moe_tiles;      // dynamic total tiles * 16
     id<MTLBuffer> moe_sorted_tok; // dynamic total slots * 4
@@ -259,6 +260,8 @@ enum { PrefillSlabMax = 2048, PrefillMaxSlots = 69632 };
     id<MTLComputePipelineState> pso_shared_gate_up_q8;
     id<MTLComputePipelineState> pso_scale_init;
     id<MTLComputePipelineState> pso_moe_wave_add;
+    id<MTLComputePipelineState> pso_moe_rank_store;
+    id<MTLComputePipelineState> pso_moe_rank_combine;
     id<MTLComputePipelineState> pso_accum_inject;
     bool psos_ready;
 }
@@ -354,6 +357,8 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
     a->pso_shared_gate_up_q8  = prefill_pso(dev, fast, @"prefill_shared_gate_up_q8");
     a->pso_scale_init         = prefill_pso(dev, safe, @"prefill_scale_init");
     a->pso_moe_wave_add       = prefill_pso(dev, safe, @"prefill_moe_wave_add");
+    a->pso_moe_rank_store     = prefill_pso(dev, safe, @"prefill_moe_rank_store");
+    a->pso_moe_rank_combine   = prefill_pso(dev, safe, @"prefill_moe_rank_combine");
     a->pso_accum_inject       = prefill_pso(dev, safe, @"prefill_accum_inject");
     a->psos_ready = (a->pso_broadcast_4stream && a->pso_f32_to_half_sum && a->pso_f32_to_half_bulk && a->pso_moe_gather_x &&
                      a->pso_u4_nax && a->pso_q8_nax && a->pso_dense_gemm &&
@@ -2068,6 +2073,16 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
             report(error, capacity, @"Could not allocate prefill shared expert scratch");
             return false;
         }
+        bool ranked_mode = ((desc->flags & 16u) != 0u) && a->pso_moe_rank_store && a->pso_moe_rank_combine;
+        if (ranked_mode) {
+            size_t ranked_bytes = P * (size_t)k * (size_t)width * sizeof(uint16_t);
+            a->moe_ranked = prefill_alloc(dev, a->moe_ranked, ranked_bytes, MTLResourceStorageModePrivate);
+            if (!a->moe_ranked) {
+                PREFILL_MOE_DRAIN_SHARED();
+                report(error, capacity, @"Could not allocate prefill ranked MoE buffer");
+                return false;
+            }
+        }
         if (max_wave_slots > 0) {
             a->moe_x_h   = prefill_alloc(dev, a->moe_x_h,   max_wave_slots * (size_t)width * sizeof(uint16_t), MTLResourceStorageModePrivate);
             a->moe_x_sum = prefill_alloc(dev, a->moe_x_sum, max_wave_slots * ((size_t)width / 64u) * sizeof(float), MTLResourceStorageModePrivate);
@@ -2159,7 +2174,7 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                 }
             }
             if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            if (sum_slots == 0) {
+            if (sum_slots == 0 && !ranked_mode) {
                 // Degenerate empty-routed fallback: scale accum in-place.
                 uint32_t sp[3] = {(uint32_t)P, width, 0u};
                 [enc setComputePipelineState:a->pso_scale_init];
@@ -2171,7 +2186,7 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             MSP_MARK(0);
-        } else if ((desc->flags & 1u) && shared_overlapped && sum_slots == 0) {
+        } else if ((desc->flags & 1u) && shared_overlapped && sum_slots == 0 && !ranked_mode) {
             uint32_t sp[3] = {(uint32_t)P, width, 0u};
             [enc setComputePipelineState:a->pso_scale_init];
             [enc setBuffer:a->accum offset:0 atIndex:0];
@@ -2341,30 +2356,69 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                 struct { uint32_t P, width, k, slot_base, slot_end, flags; } wp = {
                     (uint32_t)P, width, k, slot_off, slot_off + wv->total_slots, w_flags
                 };
-                [enc setComputePipelineState:a->pso_moe_wave_add];
-                [enc setBuffer:a->accum offset:0 atIndex:0];
-                [enc setBuffer:a->moe_out offset:0 atIndex:1];
-                [enc setBuffer:a->moe_tok_slots offset:0 atIndex:2];
-                [enc setBuffer:a->moe_sorted_wt offset:0 atIndex:3];
-                [enc setBytes:&wp length:sizeof(wp) atIndex:4];
-                [enc setBuffer:a->res_all offset:0 atIndex:5];
-                [enc setBuffer:a->sh_scale_all offset:0 atIndex:6];
-                [enc setBuffer:a->inj_all offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (ranked_mode) {
+                    [enc setComputePipelineState:a->pso_moe_rank_store];
+                    [enc setBuffer:a->moe_ranked offset:0 atIndex:0];
+                    [enc setBuffer:a->moe_out offset:0 atIndex:1];
+                    [enc setBuffer:a->moe_tok_slots offset:0 atIndex:2];
+                    [enc setBytes:&wp length:sizeof(wp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:a->pso_moe_wave_add];
+                    [enc setBuffer:a->accum offset:0 atIndex:0];
+                    [enc setBuffer:a->moe_out offset:0 atIndex:1];
+                    [enc setBuffer:a->moe_tok_slots offset:0 atIndex:2];
+                    [enc setBuffer:a->moe_sorted_wt offset:0 atIndex:3];
+                    [enc setBytes:&wp length:sizeof(wp) atIndex:4];
+                    [enc setBuffer:a->res_all offset:0 atIndex:5];
+                    [enc setBuffer:a->sh_scale_all offset:0 atIndex:6];
+                    [enc setBuffer:a->inj_all offset:0 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 MSP_MARK(4);
 
                 tile_off += wv->num_tiles;
                 slot_off += wv->total_slots;
             }
+            if (ranked_mode && (desc->flags & 2u)) {
+                if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                struct { uint32_t P, width, k, slot_base, slot_end, flags; } cp = {
+                    (uint32_t)P, width, k, 0u, 0u, 0u
+                };
+                [enc setComputePipelineState:a->pso_moe_rank_combine];
+                [enc setBuffer:a->accum offset:0 atIndex:0];
+                [enc setBuffer:a->moe_ranked offset:0 atIndex:1];
+                [enc setBuffer:a->top_wts_all offset:0 atIndex:2];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:3];
+                [enc setBuffer:a->res_all offset:0 atIndex:4];
+                [enc setBuffer:a->sh_scale_all offset:0 atIndex:5];
+                [enc setBuffer:a->inj_all offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         } else if (desc->flags & 2u) {
-            // Fallback inject when no routed slots were present in this group.
-            uint32_t ip[2] = {(uint32_t)P, width};
-            [enc setComputePipelineState:a->pso_accum_inject];
-            [enc setBuffer:a->res_all offset:0 atIndex:0];
-            [enc setBuffer:a->accum offset:0 atIndex:1];
-            [enc setBuffer:a->inj_all offset:0 atIndex:2];
-            [enc setBytes:ip length:sizeof(ip) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (ranked_mode) {
+                struct { uint32_t P, width, k, slot_base, slot_end, flags; } cp = {
+                    (uint32_t)P, width, k, 0u, 0u, 0u
+                };
+                [enc setComputePipelineState:a->pso_moe_rank_combine];
+                [enc setBuffer:a->accum offset:0 atIndex:0];
+                [enc setBuffer:a->moe_ranked offset:0 atIndex:1];
+                [enc setBuffer:a->top_wts_all offset:0 atIndex:2];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:3];
+                [enc setBuffer:a->res_all offset:0 atIndex:4];
+                [enc setBuffer:a->sh_scale_all offset:0 atIndex:5];
+                [enc setBuffer:a->inj_all offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                // Fallback inject when no routed slots were present in this group.
+                uint32_t ip[2] = {(uint32_t)P, width};
+                [enc setComputePipelineState:a->pso_accum_inject];
+                [enc setBuffer:a->res_all offset:0 atIndex:0];
+                [enc setBuffer:a->accum offset:0 atIndex:1];
+                [enc setBuffer:a->inj_all offset:0 atIndex:2];
+                [enc setBytes:ip length:sizeof(ip) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
         #undef MSP_MARK
         if (do_msp) {

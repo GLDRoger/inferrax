@@ -1680,6 +1680,9 @@ inline void resident_down_nax_body(constant ResidentMoE &s, ResidentPlane plane,
                 if (r < m_len) bacc[r] += dot(bv, xs4[r]);
             }
         }
+        // Synchronize before the next iteration overwrites tg_xs/tg_sc or
+        // acc.store(tTmp) aliases smem[0..1024] over tg_xs (smem + 768).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     threadgroup float *tg_c = reinterpret_cast<threadgroup float *>(smem);

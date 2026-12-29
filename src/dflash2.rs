@@ -469,7 +469,6 @@ pub struct DFlash2 {
     ingest_tokens: Cell<usize>,
     drafted_tokens: Cell<usize>,
     total_ms: Cell<f64>,
-    learned_depth: Cell<Option<DepthModel>>,
 }
 
 /// Online model-agnostic renewal-reward estimator for speculative depth / tree-size control.
@@ -483,13 +482,19 @@ struct DepthModel {
     v1_ms: f32,
     smooth_curve: bool,
     dense_curve: bool,
-    // Damped sufficient statistics for EWLS fit of verify_ms ~ v0 + v1 * j.
+    #[cfg(test)]
     s_w: f32,
+    #[cfg(test)]
     s_j: f32,
+    #[cfg(test)]
     s_j2: f32,
+    #[cfg(test)]
     s_y: f32,
+    #[cfg(test)]
     s_jy: f32,
+    #[cfg(test)]
     ema_v: [f32; 16],
+    #[cfg(test)]
     seen_v: [f32; 16],
     ema_toks: f32,
     ema_ms: f32,
@@ -514,24 +519,38 @@ impl DepthModel {
         } else {
             (6.1f32, 0.98f32)
         };
+        #[cfg(test)]
         let w = 1.0f32;
+        #[cfg(test)]
         let j_mean = 3.0f32;
+        #[cfg(test)]
         let j_var = 4.0f32;
+        #[cfg(test)]
         let s_j = w * j_mean;
+        #[cfg(test)]
         let s_j2 = w * (j_mean * j_mean + j_var);
+        #[cfg(test)]
         let s_y = w * (v0 + v1 * j_mean);
+        #[cfg(test)]
         let s_jy = v0 * s_j + v1 * s_j2;
         Self {
             v0_ms: v0,
             v1_ms: v1,
             smooth_curve,
             dense_curve,
+            #[cfg(test)]
             s_w: w,
+            #[cfg(test)]
             s_j,
+            #[cfg(test)]
             s_j2,
+            #[cfg(test)]
             s_y,
+            #[cfg(test)]
             s_jy,
+            #[cfg(test)]
             ema_v: [0.0; 16],
+            #[cfg(test)]
             seen_v: [0.0; 16],
             ema_toks: if dense_curve { 5.0 } else if smooth_curve { 4.2 } else { 3.3 },
             ema_ms: init_draft + v0 + v1 * 7.0,
@@ -554,64 +573,86 @@ impl DepthModel {
 
     fn verify_cost_ms(&self, j: usize) -> f32 {
         let base_prior = self.v0_ms + self.v1_ms * self.shape_basis(j);
-        if j < self.ema_v.len() && self.seen_v[j] > 0.0 {
-            let alpha = self.seen_v[j] / (self.seen_v[j] + 1.5);
-            return alpha * self.ema_v[j] + (1.0 - alpha) * base_prior;
-        }
-        // On dense NAX targets (Muse Glimmer 30B), count = 5..16 (j = 4..15) shares the exact same
-        // BM=16 NAX tile cost (~flat verify latency across j = 4..15), so anchor unseen j >= 4
-        // flatly to the nearest observed NAX verify size instead of extrapolating a SIMT->NAX slope!
-        if self.dense_curve && j >= 4 && j < self.ema_v.len() {
-            let mut best_k: Option<usize> = None;
-            let mut best_dist = usize::MAX;
-            for k in 4..self.ema_v.len() {
-                if self.seen_v[k] > 0.0 {
-                    let d = k.abs_diff(j);
-                    if d < best_dist {
-                        best_dist = d;
-                        best_k = Some(k);
+        #[cfg(test)]
+        {
+            if j < self.ema_v.len() && self.seen_v[j] > 0.0 {
+                let alpha = self.seen_v[j] / (self.seen_v[j] + 1.5);
+                return alpha * self.ema_v[j] + (1.0 - alpha) * base_prior;
+            }
+            if self.dense_curve && j >= 4 && j < self.ema_v.len() {
+                let mut best_k: Option<usize> = None;
+                let mut best_dist = usize::MAX;
+                for k in 4..self.ema_v.len() {
+                    if self.seen_v[k] > 0.0 {
+                        let d = k.abs_diff(j);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_k = Some(k);
+                        }
                     }
                 }
-            }
-            if let Some(k) = best_k {
-                let delta = 0.08 * (j as f32 - k as f32);
-                let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
-                let alpha = self.seen_v[k] / (self.seen_v[k] + 1.0);
-                return alpha * anchored + (1.0 - alpha) * base_prior;
-            }
-        }
-        // Only anchor unseen sizes within the same hardware wave regime (for non-smooth targets,
-        // j >= 8 anchors to k >= 8 so the +~4ms 2-wave cliff at count = 9 is never masked).
-        if j >= 8 && j < self.ema_v.len() {
-            let start_k = if self.smooth_curve { 1 } else { 8 };
-            let mut best_k: Option<usize> = None;
-            let mut best_dist = usize::MAX;
-            for k in start_k..self.ema_v.len() {
-                if self.seen_v[k] > 0.0 {
-                    let d = k.abs_diff(j);
-                    if d < best_dist {
-                        best_dist = d;
-                        best_k = Some(k);
-                    }
+                if let Some(k) = best_k {
+                    let delta = 0.08 * (j as f32 - k as f32);
+                    let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
+                    let alpha = self.seen_v[k] / (self.seen_v[k] + 1.0);
+                    return alpha * anchored + (1.0 - alpha) * base_prior;
                 }
             }
-            if let Some(k) = best_k {
-                let slope = if self.dense_curve {
-                    self.v1_ms.clamp(0.05, 5.0)
-                } else if self.smooth_curve {
-                    self.v1_ms.clamp(0.4, 5.0)
-                } else {
-                    0.78
-                };
-                let delta = slope * (j as f32 - k as f32);
-                let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
-                let alpha = self.seen_v[k] / (self.seen_v[k] + 2.5);
-                return alpha * anchored + (1.0 - alpha) * base_prior;
+            if j >= 8 && j < self.ema_v.len() {
+                let start_k = if self.smooth_curve { 1 } else { 8 };
+                let mut best_k: Option<usize> = None;
+                let mut best_dist = usize::MAX;
+                for k in start_k..self.ema_v.len() {
+                    if self.seen_v[k] > 0.0 {
+                        let d = k.abs_diff(j);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_k = Some(k);
+                        }
+                    }
+                }
+                if let Some(k) = best_k {
+                    let slope = if self.dense_curve {
+                        self.v1_ms.clamp(0.05, 5.0)
+                    } else if self.smooth_curve {
+                        self.v1_ms.clamp(0.4, 5.0)
+                    } else {
+                        0.78
+                    };
+                    let delta = slope * (j as f32 - k as f32);
+                    let anchored = (self.ema_v[k] + delta).max(self.v0_ms);
+                    let alpha = self.seen_v[k] / (self.seen_v[k] + 2.5);
+                    return alpha * anchored + (1.0 - alpha) * base_prior;
+                }
             }
         }
         base_prior
     }
 
+    /// Deterministic analytical verify cost incorporating context length so
+    /// depth/tree sizing never depends on wall-clock jitter across requests.
+    #[inline]
+    fn verify_cost_ms_at(&self, j: usize, ctx_len: usize) -> f32 {
+        let ctx_slope = if self.dense_curve { 0.00010f32 } else { 0.00004f32 };
+        self.verify_cost_ms(j) + (ctx_len as f32) * ctx_slope
+    }
+
+    /// Update running renewal-reward rate deterministically from `(verified, accepted, ctx_len)`
+    /// without feeding noisy wall-clock measurements into draft tree/depth selection.
+    fn observe_round(&mut self, verified: usize, accepted: usize, ctx_len: usize) {
+        let toks = 1.0 + accepted as f32;
+        let round_ms = self.last_draft_ms + self.verify_cost_ms_at(verified, ctx_len);
+        self.rounds = self.rounds.saturating_add(1);
+        let alpha = if self.rounds <= 6 {
+            (1.0 / (self.rounds as f32 + 1.0)).max(0.12)
+        } else {
+            0.12
+        };
+        self.ema_toks = (1.0 - alpha) * self.ema_toks + alpha * toks;
+        self.ema_ms = (1.0 - alpha) * self.ema_ms + alpha * round_ms;
+    }
+
+    #[cfg(test)]
     fn observe_verify(&mut self, verified: usize, accepted: usize, verify_ms: f32) {
         if !verify_ms.is_finite() || verify_ms <= 0.1 || verify_ms > 2000.0 {
             return;
@@ -1615,7 +1656,6 @@ impl DFlash2 {
             ingest_tokens: Cell::new(0),
             drafted_tokens: Cell::new(0),
             total_ms: Cell::new(0.0),
-            learned_depth: Cell::new(None),
         })
     }
 
@@ -1734,18 +1774,7 @@ impl DFlash2 {
         let hidden = self.cfg.hidden as usize;
         let k = self.cfg.selector_top_k as usize;
         let rank = self.cfg.selector_rank as usize;
-        let depth_model = match self.learned_depth.get() {
-            Some(mut m) => {
-                // Keep learned hardware verify curve warm across requests, while resetting
-                // short-term acceptance rate rounds so each prompt adapts fast.
-                m.rounds = 0;
-                for v in &mut m.seen_v {
-                    *v = (*v * 0.5).min(4.0);
-                }
-                m
-            }
-            None => DepthModel::new(self.cfg.weight_bits, self.smooth_target, self.dense_target),
-        };
+        let depth_model = DepthModel::new(self.cfg.weight_bits, self.smooth_target, self.dense_target);
         Ok(Session {
             state,
             fed: 0,
@@ -1771,14 +1800,6 @@ impl DFlash2 {
             ph: vec![0.0f32; rank],
             suffix: SuffixIndex::new(),
         })
-    }
-
-    /// Persist a session's learned target verify latency curve onto the draft model
-    /// so subsequent requests skip cold hardware calibration.
-    pub fn record_session_depth(&self, session: &Session) {
-        if session.depth_model.rounds > 0 {
-            self.learned_depth.set(Some(session.depth_model));
-        }
     }
 
     /// Deep-clone an existing session's Metal KV ring buffer and metadata for concurrent
@@ -2138,17 +2159,14 @@ impl DFlash2 {
             )
         };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if !bulk_ingested {
-            let clamped = (elapsed_ms as f32).clamp(0.3, 16.0);
-            session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
-            session.depth_model.last_draft_ms = clamped;
-        }
+        let _ = bulk_ingested;
         if self.throughput_sizing {
             let best_j = choose_optimal_depth(
                 &probs[..n_probs],
                 self.min_drafts.min(n_probs),
                 session.sharp,
                 session.est_draft_ms,
+                session.fed,
                 &session.depth_model,
             );
             session.ema_chosen = 0.72 * session.ema_chosen + 0.28 * (best_j as f32);
@@ -2380,11 +2398,7 @@ impl DFlash2 {
         )?;
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if !bulk_ingested {
-            let clamped = (elapsed_ms as f32).clamp(0.3, 16.0);
-            session.est_draft_ms = 0.8 * session.est_draft_ms + 0.2 * clamped;
-            session.depth_model.last_draft_ms = clamped;
-        }
+        let _ = bulk_ingested;
 
         if self.throughput_sizing && tree.tokens.len() > 1 {
             let n_drafts = tree.tokens.len() - 1;
@@ -2394,6 +2408,7 @@ impl DFlash2 {
                 self.min_drafts.min(n_drafts),
                 session.sharp,
                 session.est_draft_ms,
+                session.fed,
                 &session.depth_model,
             );
             let keep = 1 + best_drafts;
@@ -2932,7 +2947,14 @@ fn apply_rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
     }
 }
 
-fn choose_optimal_depth(probs: &[f32], min_drafts: usize, sharp: f32, draft_ms: f32, model: &DepthModel) -> usize {
+fn choose_optimal_depth(
+    probs: &[f32],
+    min_drafts: usize,
+    sharp: f32,
+    draft_ms: f32,
+    ctx_len: usize,
+    model: &DepthModel,
+) -> usize {
     // Exact Dinkelbach renewal-reward criterion for maximizing long-run tok/s:
     //   argmax_{j in min_drafts..=n} [ (1 + sum_{i=1..j} prod_{t<i} p_t^sharp) - R * (draft_ms + v0 + v1 * j) ]
     // Cap opportunity-cost rate at the current round's achievable peak tok/ms so brief
@@ -2944,7 +2966,7 @@ fn choose_optimal_depth(probs: &[f32], min_drafts: usize, sharp: f32, draft_ms: 
         let mut exp_i = 1.0f32;
         let mut cv_i = 0.0f32;
         for j in 0..=probs.len() {
-            let base = model.verify_cost_ms(j);
+            let base = model.verify_cost_ms_at(j, ctx_len);
             cv_i = if j == 0 { base } else { base.max(cv_i + min_step) };
             if j > 0 {
                 cum_i *= probs[j - 1].clamp(1e-6, 1.0).powf(sharp);
@@ -2965,7 +2987,7 @@ fn choose_optimal_depth(probs: &[f32], min_drafts: usize, sharp: f32, draft_ms: 
     let mut expected = 1.0f32;
     let mut cur_v = 0.0f32;
     for j in 0..=probs.len() {
-        let base = model.verify_cost_ms(j);
+        let base = model.verify_cost_ms_at(j, ctx_len);
         cur_v = if j == 0 { base } else { base.max(cur_v + min_step) };
         if j > 0 {
             cum *= probs[j - 1].clamp(1e-6, 1.0).powf(sharp);
@@ -2989,6 +3011,7 @@ fn choose_optimal_tree_drafts(
     min_drafts: usize,
     sharp: f32,
     draft_ms: f32,
+    ctx_len: usize,
     model: &DepthModel,
 ) -> usize {
     // Exact linearity-of-expectation Dinkelbach criterion for maximizing long-run tok/s:
@@ -3003,7 +3026,7 @@ fn choose_optimal_tree_drafts(
         let mut exp_i = 1.0f32;
         let mut cv_i = 0.0f32;
         for j in 0..=node_probs.len() {
-            let base = model.verify_cost_ms(j);
+            let base = model.verify_cost_ms_at(j, ctx_len);
             cv_i = if j == 0 { base } else { base.max(cv_i + 0.08 * model.v1_ms) };
             if j > 0 {
                 let p = node_probs[j - 1].clamp(1e-6, 1.0);
@@ -3024,7 +3047,7 @@ fn choose_optimal_tree_drafts(
     let mut expected = 1.0f32;
     let mut cur_v = 0.0f32;
     for j in 0..=node_probs.len() {
-        let base = model.verify_cost_ms(j);
+        let base = model.verify_cost_ms_at(j, ctx_len);
         cur_v = if j == 0 { base } else { base.max(cur_v + min_step) };
         if j > 0 {
             let p = node_probs[j - 1].clamp(1e-6, 1.0);
@@ -3140,10 +3163,10 @@ impl Session {
         self.suffix.truncate(len);
     }
 
-    /// Update online target verify latency model and running throughput estimate.
+    /// Update deterministic renewal-reward throughput estimate for a verification round.
     /// Accepts `verified == 0` when a low-confidence draft clipped to an ordinary 1-token step.
-    pub fn observe_verify_timing(&mut self, verified: usize, accepted: usize, verify_ms: f32) {
-        self.depth_model.observe_verify(verified, accepted, verify_ms);
+    pub fn observe_verify_round(&mut self, verified: usize, accepted: usize) {
+        self.depth_model.observe_round(verified, accepted, self.fed);
     }
 
     pub(crate) fn debug_draft_ms(&self) -> f32 {
@@ -4099,13 +4122,13 @@ mod tests {
 
         // High-confidence prefix keeps confident tokens and drops the low-confidence tail.
         let high = [0.95f32, 0.92, 0.90, 0.85, 0.10];
-        let depth_high = choose_optimal_depth(&high, 0, 1.0, 1.0, &model);
+        let depth_high = choose_optimal_depth(&high, 0, 1.0, 1.0, 0, &model);
         assert_eq!(depth_high, 4, "expected to keep 4 confident tokens, got {depth_high}");
 
         // Low-confidence sequence clips to 0 when min_drafts == 0, or respects min_drafts.
         let low = [0.10f32, 0.10, 0.10];
-        assert_eq!(choose_optimal_depth(&low, 0, 1.0, 1.0, &model), 0);
-        assert_eq!(choose_optimal_depth(&low, 1, 1.0, 1.0, &model), 1);
+        assert_eq!(choose_optimal_depth(&low, 0, 1.0, 1.0, 0, &model), 0);
+        assert_eq!(choose_optimal_depth(&low, 1, 1.0, 1.0, 0, &model), 1);
 
         // Even if a transient GPU spike inflates ema_v[1] above ema_v[5], monotonic
         // smoothing must prevent low-confidence deeper depths from looking cheaper.
@@ -4114,6 +4137,21 @@ mod tests {
         model.ema_v[5] = 8.0;
         model.seen_v[5] = 10.0;
         let low5 = [0.05f32, 0.05, 0.05, 0.05, 0.05];
-        assert_eq!(choose_optimal_depth(&low5, 1, 1.0, 1.0, &model), 1);
+        assert_eq!(choose_optimal_depth(&low5, 1, 1.0, 1.0, 0, &model), 1);
+
+        // Deterministic analytical round updates produce identical sizing decisions
+        // across independent sessions regardless of wall-clock timing.
+        let mut a = DepthModel::new(4, false, false);
+        let mut b = DepthModel::new(4, false, false);
+        let probs = [0.92f32, 0.85, 0.78, 0.65, 0.50, 0.35, 0.20, 0.15];
+        let is_suf = [false; 8];
+        for step in 0..12 {
+            let ctx = 256 + step * 512;
+            let da = choose_optimal_tree_drafts(&probs, &is_suf, 1, 1.0, a.last_draft_ms, ctx, &a);
+            let db = choose_optimal_tree_drafts(&probs, &is_suf, 1, 1.0, b.last_draft_ms, ctx, &b);
+            assert_eq!(da, db);
+            a.observe_round(da, da.min(4), ctx);
+            b.observe_round(db, db.min(4), ctx);
+        }
     }
 }

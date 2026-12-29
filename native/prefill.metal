@@ -4925,6 +4925,75 @@ kernel void prefill_moe_wave_add(device float4 *accum4 [[buffer(0)]],
     }
 }
 
+// Store a wave's FP16 routed expert outputs into rank-indexed scratch [P, k, width]
+// so multi-group / multi-wave overlap prefills accumulate in bit-exact rank order 0..k-1
+// regardless of expert cache hit/miss partitioning.
+kernel void prefill_moe_rank_store(device half4 *ranked4 [[buffer(0)]],
+                                   device const half4 *moe_out4 [[buffer(1)]],
+                                   device const uint *tok_slots [[buffer(2)]],
+                                   constant PrefillWaveAddParams &params [[buffer(3)]],
+                                   uint token [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    uint P = params.P, w4 = params.width >> 2, k = params.k;
+    uint sb = params.slot_base, se = params.slot_end;
+    if (token >= P) return;
+    device const uint *slots = tok_slots + ulong(token) * k;
+    uint act_sl[8];
+    uint act_rank[8];
+    uint n_act = 0u;
+    for (uint j = 0; j < k; ++j) {
+        uint sl = slots[j];
+        if (sl >= sb && sl < se) {
+            act_sl[n_act] = sl - sb;
+            act_rank[n_act] = j;
+            ++n_act;
+        }
+    }
+    if (n_act == 0u) return;
+    ulong tok_base = ulong(token) * k;
+    for (uint col = tid; col < w4; col += 256u) {
+        for (uint a = 0; a < n_act; ++a) {
+            ranked4[(tok_base + act_rank[a]) * w4 + col] = moe_out4[ulong(act_sl[a]) * w4 + col];
+        }
+    }
+}
+
+// Deterministically reduce sh_scale * shared_out + sum_{j=0..k-1} top_wts[j] * ranked[j]
+// and inject into the 4-stream residual (bit-identical to single-wave prefill_moe_wave_add).
+kernel void prefill_moe_rank_combine(device const float4 *accum4 [[buffer(0)]],
+                                     device const half4 *ranked4 [[buffer(1)]],
+                                     device const float *top_wts [[buffer(2)]],
+                                     constant PrefillWaveAddParams &params [[buffer(3)]],
+                                     device float4 *streams4 [[buffer(4)]],
+                                     device const float *sh_scale [[buffer(5)]],
+                                     device const float *inject [[buffer(6)]],
+                                     uint token [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    uint P = params.P, w4 = params.width >> 2, k = params.k;
+    if (token >= P) return;
+    float sh_s = sh_scale[token];
+    float inj0 = inject[ulong(token) * 4u + 0u];
+    float inj1 = inject[ulong(token) * 4u + 1u];
+    float inj2 = inject[ulong(token) * 4u + 2u];
+    float inj3 = inject[ulong(token) * 4u + 3u];
+    float wts[8];
+    device const float *tw = top_wts + ulong(token) * k;
+    for (uint j = 0; j < k; ++j) wts[j] = tw[j];
+    device const float4 *dst = accum4 + ulong(token) * w4;
+    device float4 *s0 = streams4 + ulong(token) * 4u * w4;
+    ulong tok_base = ulong(token) * k;
+    for (uint col = tid; col < w4; col += 256u) {
+        float4 sum = sh_s * dst[col];
+        for (uint j = 0; j < k; ++j) {
+            sum = fma(float4(ranked4[(tok_base + j) * w4 + col]), wts[j], sum);
+        }
+        s0[col] += inj0 * sum;
+        s0[w4 + col] += inj1 * sum;
+        s0[2u * w4 + col] += inj2 * sum;
+        s0[3u * w4 + col] += inj3 * sum;
+    }
+}
+
 // Inject final MoE output accum[0..P, width] into 4-stream residual streams[0..P, 4, width].
 kernel void prefill_accum_inject(device float4 *streams4 [[buffer(0)]],
                                  device const float4 *accum4 [[buffer(1)]],

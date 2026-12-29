@@ -1573,12 +1573,7 @@ impl<'a> Scheduler<'a> {
                                     session.observe_verification(count, hits);
                                 }
                                 if replayed == 0 {
-                                    if let Some(ms) = target_ms {
-                                        session.observe_verify_timing(count, hits, ms);
-                                        if let Some(df) = self.dflash {
-                                            df.record_session_depth(session);
-                                        }
-                                    }
+                                    session.observe_verify_round(count, hits);
                                 }
                                 if std::env::var_os("EMLX_DFLASH_DEBUG").is_some() {
                                     eprintln!(
@@ -1608,12 +1603,9 @@ impl<'a> Scheduler<'a> {
                                 // even when streaming experts from SSD.
                                 sequence.resume_drafting = sequence.computed + ids.len() + 4;
                             }
-                        } else if let (Some(session), Some(ms)) = (&mut sequence.dflash, target_ms) {
+                        } else if let Some(session) = &mut sequence.dflash {
                             if plan.scheduled[i] == 1 {
-                                session.observe_verify_timing(0, 0, ms);
-                                if let Some(df) = self.dflash {
-                                    df.record_session_depth(session);
-                                }
+                                session.observe_verify_round(0, 0);
                             }
                         }
                         sequence.computed += advanced;

@@ -2106,7 +2106,7 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
     t["indexer_head_dim"] = json!(128);
     t["indexer_budget"] = json!(16);
     t["indexer_compress_ratio"] = json!(4);
-    t["max_position_embeddings"] = json!(256);
+    t["max_position_embeddings"] = json!(512);
     t["layer_types"] = json!(["indexed_attention"]);
     t["rope_parameters"] = json!({"rope_theta": 10000.0, "partial_rotary_factor": 0.25});
     cfg["quantization"] = json!({"bits": 4, "group_size": 64, "mode": "affine"});
@@ -2248,7 +2248,39 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
             "MoE 512 indirect/NAX64 + QSA-NAX mismatch at span={span}: err={err}, got={got:?}, want={:?}",
             want_logits[span - 1]
         );
+        // Repeat warm resident_paired_down_nax (span == 8) to catch threadgroup-memory races.
+        if span == 8 {
+            let mut warm_ref: Option<Vec<f32>> = None;
+            for r in 0..5 {
+                let mut dec2 = warm.decoder().unwrap();
+                let _ = dec2.prefill(&prefix).unwrap();
+                let got2 = dec2.prefill(&tail[..span]).unwrap();
+                if let Some(ref first_warm) = warm_ref {
+                    assert_eq!(&got2, first_warm, "warm resident_paired_down_nax diverged on repeat {r}");
+                } else {
+                    warm_ref = Some(got2);
+                }
+            }
+        }
     }
+
+    // 3) Batched prefill (>= 256 tokens) must be bit-identical across cold (multi-group miss),
+    //    partial (hit + miss overlap), and fully warm (single-group) expert cache states!
+    let long_prompt: Vec<u32> = (0..264).map(|i| ((i * 5 + i / 3) % 8) as u32).collect();
+    let mut c_det = f.open();
+    c_det.set_kv_fp16(true);
+    c_det.set_shared_cache_bytes(256 << 20);
+    c_det.set_expert_cache_bytes(512 << 20).unwrap();
+    // Cold (0 hits -> multi-group miss chunks via prefill_moe_rank_store/combine)
+    let cold_long = c_det.decoder().unwrap().prefill(&long_prompt).unwrap();
+    // Fully warm (all hits -> single-group prefill_moe_wave_add)
+    let warm_long = c_det.decoder().unwrap().prefill(&long_prompt).unwrap();
+    // Partial (reset cache, warm a subset via short prefix, then run full prompt -> hit+miss overlap!)
+    c_det.set_expert_cache_bytes(512 << 20).unwrap();
+    let _ = c_det.decoder().unwrap().prefill(&tail).unwrap();
+    let partial_long = c_det.decoder().unwrap().prefill(&long_prompt).unwrap();
+    assert_eq!(cold_long, warm_long, "cold vs warm batched prefill diverged");
+    assert_eq!(partial_long, warm_long, "partial-overlap vs warm batched prefill diverged");
 }
 
 #[test]

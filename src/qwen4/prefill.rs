@@ -526,7 +526,14 @@ impl Qwen4 {
                 }
                 ordered_experts.clear();
                 group_ranges.clear();
-                let use_overlap = !miss_experts.is_empty()
+                // Rank-indexed deterministic reduction (`moe_ranked`: P * k * width * 2B <= 256 MiB
+                // for P <= 8192) guarantees bit-exact FP accumulation order 0..top_k regardless of
+                // dynamic hit/miss group splits or multi-wave cuts. For P > 8192 (bounded-cache
+                // 16K outer slabs), keep fixed deterministic 64-expert ID chunks instead of dynamic
+                // hit/miss reordering so NVMe prefetch overlap still runs with fixed summation order.
+                let can_ranked = p.saturating_mul(top_k) <= 65536;
+                let use_overlap = can_ranked
+                    && !miss_experts.is_empty()
                     && p >= 256
                     && (hit_experts.len() >= 8 || miss_experts.len() >= 96);
                 if use_overlap {
@@ -542,7 +549,12 @@ impl Qwen4 {
                         group_ranges.push((s, ordered_experts.len()));
                     }
                 } else {
-                    for chunk in unique_experts.chunks(max_exp_per_group) {
+                    let fixed_chunk = if !can_ranked {
+                        64usize.min(max_exp_per_group).max(1)
+                    } else {
+                        max_exp_per_group
+                    };
+                    for chunk in unique_experts.chunks(fixed_chunk) {
                         let s = ordered_experts.len();
                         ordered_experts.extend_from_slice(chunk);
                         group_ranges.push((s, ordered_experts.len()));
@@ -550,6 +562,7 @@ impl Qwen4 {
                 }
                 let num_groups = group_ranges.len().max(1);
                 let single_group = num_groups == 1;
+                let use_ranked = can_ranked && (num_groups > 1 || total_assign > PREFILL_MAX_SLOTS);
 
                 flat_tok.resize(total_assign, 0);
                 flat_wt.resize(total_assign, 0.0);
@@ -784,7 +797,8 @@ impl Qwen4 {
                     let flags = (if g_idx == 0 { 1u32 } else { 0u32 })
                         | (if g_idx + 1 == num_groups { 2u32 } else { 0u32 })
                         | (if (moe_flags & 1) != 0 { 4u32 } else { 0u32 })
-                        | (if (moe_flags & 4) != 0 { 8u32 } else { 0u32 });
+                        | (if (moe_flags & 4) != 0 { 8u32 } else { 0u32 })
+                        | (if use_ranked { 16u32 } else { 0u32 });
                     let moe_desc = PrefillMoeDesc {
                         width: width as u32,
                         hidden: hidden as u32,
