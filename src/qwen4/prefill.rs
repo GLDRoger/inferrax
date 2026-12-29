@@ -99,6 +99,7 @@ impl Qwen4 {
         tokens: &[u32],
         start: usize,
         capture_layers: Option<&[usize]>,
+        capture_history: usize,
         _emit: bool,
         mm: Option<&PromptMultimodal>,
     ) -> Result<Option<PrefillOut>, String> {
@@ -205,8 +206,13 @@ impl Qwen4 {
         let eps = self.eps;
         let cap_ids = capture_layers.unwrap_or(&[]);
         let cap_k = cap_ids.len();
+        let cap_limit = if capture_history == usize::MAX {
+            DFLASH_CAPTURE_WINDOW
+        } else {
+            capture_history
+        };
         let cap_window = if cap_k > 0 {
-            tokens.len().min(DFLASH_CAPTURE_WINDOW)
+            tokens.len().min(cap_limit)
         } else {
             0
         };

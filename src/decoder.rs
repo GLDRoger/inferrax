@@ -980,7 +980,13 @@ impl Decoder<'_> {
         -> Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>
     {
         if matches!(self.state, State::Qwen4(_)) {
-            return Self::qwen4_chunks_capturing(self.checkpoint, &mut [(self, tokens)], capture_layers, &[emit_greedy])
+            return Self::qwen4_chunks_capturing(
+                self.checkpoint,
+                &mut [(self, tokens)],
+                capture_layers,
+                &[emit_greedy],
+                usize::MAX,
+            )
                 .pop().ok_or("missing Qwen4 row")?;
         }
         if matches!(self.state, State::DeepSeek(_)) {
@@ -1039,6 +1045,7 @@ impl Decoder<'_> {
         rows: &mut [(&mut Self, &[u32])],
         capture_layers: Option<&[usize]>,
         emits: &[bool],
+        capture_history: usize,
     ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>>
     {
         let Some((first, _)) = rows.first() else { return Vec::new() };
@@ -1051,14 +1058,14 @@ impl Decoder<'_> {
         {
             return Self::mistral5_chunks(checkpoint, rows, emits);
         }
-        if rows.len() == 1 || !rows.iter().all(|(decoder, _)| {
+        if (rows.len() == 1 && capture_layers.is_none()) || !rows.iter().all(|(decoder, _)| {
             std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Qwen4(_))
         }) {
             return rows.iter_mut().zip(emits).map(|((decoder, tokens), &emit)| {
                 decoder.forward_chunk_capturing(tokens, capture_layers, emit)
             }).collect();
         }
-        Self::qwen4_chunks_capturing(checkpoint, rows, capture_layers, emits)
+        Self::qwen4_chunks_capturing(checkpoint, rows, capture_layers, emits, capture_history)
     }
 
     fn mistral5_chunks(
@@ -1103,6 +1110,7 @@ impl Decoder<'_> {
         rows: &mut [(&mut Self, &[u32])],
         capture_layers: Option<&[usize]>,
         emits: &[bool],
+        capture_history: usize,
     ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>>
     {
         // Fast layer-major Metal 4.1 NAX prefill path for single long prompts (>= 64 tokens).
@@ -1117,7 +1125,7 @@ impl Decoder<'_> {
             let start = end - tokens.len();
             let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
             let mm = decoder.multimodal.as_deref();
-            match state.try_prefill(checkpoint, tokens, start, capture_layers, emit, mm) {
+            match state.try_prefill(checkpoint, tokens, start, capture_layers, capture_history, emit, mm) {
                 Ok(Some(out)) => {
                     // Pad skipped_capture prefix with empty sentinels? No: Scheduler checks
                     // captured.len() vs advanced and calls skip_context(advanced - captured.len()).
@@ -1158,7 +1166,14 @@ impl Decoder<'_> {
             }
             if active.is_empty() { break; }
             let greedy_head = all_final_emit.then_some((head.as_str(), true));
-            let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, capture_layers, greedy_head);
+            // Only a single prompt has a common cutoff for every active row.
+            // The scheduler advances missing rows with Session::skip_context.
+            let taps = if pending.len() == 1 {
+                crate::dflash2::capture_suffix(capture_layers, pending[0].len(), capture_history)
+            } else {
+                capture_layers
+            };
+            let outputs = Qwen4::forward_batch_capturing(checkpoint, &mut active, taps, greedy_head);
             for (((state, _, span_start, mm), span), (result, output)) in active.into_iter().zip(active_tokens).zip(destinations.into_iter().zip(outputs)) {
                 match output {
                     Ok(mut out) => if let Ok((_, slot, cap_slot, tok_slot)) = result {

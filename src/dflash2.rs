@@ -1707,6 +1707,12 @@ impl DFlash2 {
         &self.target_layer_ids
     }
 
+    /// Number of target rows the draft can use before the next anchor.
+    /// Must agree with `Session::push_context`, including for custom drafts.
+    pub(crate) fn capture_history(&self) -> usize {
+        (self.cfg.window as usize).saturating_sub(1)
+    }
+
     pub fn mask_token_id(&self) -> u32 {
         self.mask_token_id
     }
@@ -3065,6 +3071,16 @@ fn choose_optimal_tree_drafts(
     best_j
 }
 
+/// Omit only complete chunks outside the retained suffix. Keep the
+/// boundary chunk intact, including the first row the draft will need.
+pub(crate) fn capture_suffix(
+    layers: Option<&[usize]>,
+    remaining: usize,
+    history: usize,
+) -> Option<&[usize]> {
+    layers.filter(|_| remaining < history)
+}
+
 impl Session {
     /// Append newly committed captured target feature rows (`[num_captures * hidden]` each).
     pub fn push_context(&mut self, rows: &[Vec<f32>]) -> Result<(), String> {
@@ -3484,6 +3500,36 @@ mod tests {
         let draft = unsafe { DFlash2::open(&draft_dir, &target) }.unwrap();
         let mut sess = draft.session().unwrap();
         let mut peer = draft.session().unwrap();
+
+        // Skipping whole tiles before the capture window must preserve both
+        // the absolute position and the pending features used by the draft.
+        for n in [1usize, 8, 15, 16, 23, 24, 25, 63, 64, 65, 127] {
+            let mut full = draft.session().unwrap();
+            let mut trimmed = draft.session().unwrap();
+            let history = draft.capture_history();
+            assert_eq!(history, window - 1);
+            let rows: Vec<_> = (0..n).map(|j| vals(2 * d, 180 + j, 0.5)).collect();
+            full.push_context(&rows).unwrap();
+            let mut offset = 0;
+            for tile in rows.chunks(8) {
+                offset += tile.len();
+                if super::capture_suffix(Some(draft.target_layer_ids()), n - offset, history).is_some() {
+                    trimmed.push_context(tile).unwrap();
+                } else {
+                    trimmed.skip_context(tile.len());
+                }
+            }
+            assert_eq!(trimmed.fed_and_pending(), n);
+            assert_eq!(trimmed.fed, full.fed);
+            assert_eq!(trimmed.valid_from, full.valid_from);
+            assert_eq!(trimmed.pending, full.pending);
+            if n == 65 {
+                let propose = |session: &mut _| {
+                    draft.propose(session, &target, "language_model.lm_head", 5, 4).unwrap()
+                };
+                assert_eq!(propose(&mut trimmed), propose(&mut full));
+            }
+        }
 
         // Feed 12 context rows (exercises >8 bulk ingest + tail) then 7 more (exercises sliding window wrap > 16)
         let mut all_ctx: Vec<Vec<f32>> = Vec::new();

@@ -1932,7 +1932,8 @@ impl<'a> Scheduler<'a> {
                 capture_layers: Option<&[usize]>)
         -> Vec<Result<(Vec<u32>, Vec<Vec<f32>>), String>>
     {
-        let prepared = Decoder::forward_chunks_capturing(active, capture_layers, &emits);
+        let history = self.dflash.map_or(usize::MAX, DFlash2::capture_history);
+        let prepared = Decoder::forward_chunks_capturing(active, capture_layers, &emits, history);
         let inputs: Vec<_> = prepared.iter().zip(&emits).filter_map(|(row, &emit)| {
             let (_, hidden, _, pre_tok) = row.as_ref().ok()?;
             (emit && pre_tok.is_none()).then_some(hidden.as_slice())
@@ -1986,7 +1987,15 @@ impl<'a> Scheduler<'a> {
         for &cp in checkpoints {
             let next_rel = cp - start_pos;
             let sub = &tokens[rel..next_rel];
-            let mut res = self.ordinary(&mut [(decoder, sub)], vec![false], capture_layers);
+            // Earlier checkpoints in this same scheduled chunk may be entirely
+            // outside the draft window. Still compute their KV and snapshots.
+            let taps = if self.checkpoint.config["model_type"] == "qwen4_moe" {
+                let history = self.dflash.map_or(usize::MAX, DFlash2::capture_history);
+                crate::dflash2::capture_suffix(capture_layers, tokens.len() - next_rel, history)
+            } else {
+                capture_layers
+            };
+            let mut res = self.ordinary(&mut [(decoder, sub)], vec![false], taps);
             let (_, cap) = res.pop().ok_or("missing checkpoint sub-chunk output")??;
             // Maintain strict contiguity at the tail: if this sub-chunk skipped
             // earlier positions (fast long-context prefill), drop older captures
