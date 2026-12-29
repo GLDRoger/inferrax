@@ -18,10 +18,12 @@
 //! ```
 
 use crate::vision::ImageSpanKey;
+use ring::aead::{self, Aad, LessSafeKey, Nonce, Tag, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +51,10 @@ const MAX_LABEL: usize = 1024;
 const MAX_VAR: usize = 512 << 20;
 const MAX_PAYLOAD: u64 = 1 << 42;
 const FLAG_EPHEMERAL: u32 = 1;
+const FLAG_ENCRYPTED: u32 = 2;
+const GCM_TAG_LEN: usize = 16;
+const GCM_CHUNK_LEN: usize = 4 << 20;
+const MAX_KEY_FILE_BYTES: u64 = 256;
 /// Stale temp files older than this are removed on startup (any PID).
 const STALE_TMP: Duration = Duration::from_secs(120);
 /// At most this many bytes of captured snapshots may wait for the writer.
@@ -329,6 +335,7 @@ impl Fingerprint {
 pub struct SnapshotHeader {
     pub kind: u32,
     pub ephemeral: bool,
+    pub encrypted: bool,
     pub fingerprint: Fingerprint,
     pub created_ms: u64,
     pub tokens: Vec<u32>,
@@ -338,7 +345,116 @@ pub struct SnapshotHeader {
     pub label: String,
     pub header_len: u64,
     pub payload_len: u64,
+    raw_payload_len: u64,
     payload_crc: u32,
+    var_crc: u32,
+    nonce: [u8; 12],
+}
+
+fn encoded_payload_len(buffer_lens: &[u64], encrypted: bool) -> Option<(u64, u64)> {
+    let mut raw = 0u64;
+    let mut on_disk = 0u64;
+    for &l in buffer_lens {
+        if l == 0 {
+            return None;
+        }
+        raw = raw.checked_add(l)?;
+        on_disk = on_disk.checked_add(l)?;
+        if encrypted {
+            let chunks = l.div_ceil(GCM_CHUNK_LEN as u64);
+            on_disk = on_disk.checked_add(chunks.checked_mul(GCM_TAG_LEN as u64)?)?;
+        }
+    }
+    Some((raw, on_disk))
+}
+
+fn chunk_nonce(base: &[u8; 12], buf_idx: u32, chunk_idx: u32) -> Nonce {
+    let mut n = *base;
+    let b = buf_idx.to_le_bytes();
+    let c = chunk_idx.to_le_bytes();
+    for i in 0..4 {
+        n[4 + i] ^= b[i];
+        n[8 + i] ^= c[i];
+    }
+    Nonce::assume_unique_for_key(n)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunk_aad(
+    fp: &Fingerprint,
+    kind: u32,
+    var_crc: u32,
+    raw_payload_len: u64,
+    buf_idx: u32,
+    chunk_idx: u32,
+    chunk_len: u32,
+    is_final: bool,
+) -> Aad<[u8; 32]> {
+    let mut d = Sha256::new();
+    d.update(b"inferrax-kvcache-aead-v1");
+    d.update(fp.0);
+    d.update(kind.to_le_bytes());
+    d.update(var_crc.to_le_bytes());
+    d.update(raw_payload_len.to_le_bytes());
+    d.update(buf_idx.to_le_bytes());
+    d.update(chunk_idx.to_le_bytes());
+    d.update(chunk_len.to_le_bytes());
+    d.update([u8::from(is_final)]);
+    Aad::from(<[u8; 32]>::from(d.finalize()))
+}
+
+fn aead_key(key: &[u8; 32]) -> Result<LessSafeKey, String> {
+    UnboundKey::new(&aead::AES_256_GCM, key)
+        .map(LessSafeKey::new)
+        .map_err(|_| "failed to initialize AES-256-GCM key".to_owned())
+}
+
+/// Load a 256-bit AES-GCM encryption key from a non-symlink regular file.
+/// Accepts either exactly 32 raw bytes or 64 hexadecimal characters (ignoring surrounding whitespace).
+pub fn load_encryption_key_file(path: &Path) -> Result<[u8; 32], String> {
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|e| format!("prefix-cache key file {}: {e}", path.display()))?;
+    if !lmeta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular or symlinked prefix-cache key file: {}",
+            path.display()
+        ));
+    }
+    if lmeta.len() > MAX_KEY_FILE_BYTES {
+        return Err(format!(
+            "prefix-cache key file {} is too large ({} bytes; expected 32 raw bytes or 64 hex chars)",
+            path.display(),
+            lmeta.len()
+        ));
+    }
+    let mut f = open_nofollow(path)
+        .map_err(|e| format!("prefix-cache key file {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw)
+        .map_err(|e| format!("reading prefix-cache key file {}: {e}", path.display()))?;
+    if raw.len() == 32 {
+        return Ok(raw.try_into().unwrap());
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| format!(
+            "prefix-cache key file {} must be 32 raw bytes or 64 hex chars (got {} bytes)",
+            path.display(),
+            raw.len()
+        ))?
+        .trim();
+    if text.len() != 64 {
+        return Err(format!(
+            "prefix-cache key file {} must be 32 raw bytes or 64 hex chars (got {} chars)",
+            path.display(),
+            text.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("prefix-cache key file {} contains invalid hex", path.display()))?;
+    }
+    Ok(out)
 }
 
 fn pad(n: usize) -> usize { n.div_ceil(ALIGN) * ALIGN }
@@ -347,17 +463,60 @@ fn le_u32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into()
 fn le_u64(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_header(
+fn encode_fixed_header(
     fp: &Fingerprint,
     kind: u32,
     ephemeral: bool,
+    encrypted: bool,
+    nonce: &[u8; 12],
+    header_len: u64,
+    payload_len: u64,
+    n_tokens: usize,
+    n_keys: usize,
+    meta_len: usize,
+    n_bufs: usize,
+    label_len: usize,
+    payload_crc: u32,
+    var_crc: u32,
+    created_ms: u64,
+) -> [u8; FIXED] {
+    let mut flags = 0u32;
+    if ephemeral {
+        flags |= FLAG_EPHEMERAL;
+    }
+    if encrypted {
+        flags |= FLAG_ENCRYPTED;
+    }
+    let mut h = [0u8; FIXED];
+    h[0..8].copy_from_slice(MAGIC);
+    h[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    h[12..16].copy_from_slice(&flags.to_le_bytes());
+    h[16..48].copy_from_slice(&fp.0);
+    h[48..56].copy_from_slice(&header_len.to_le_bytes());
+    h[56..64].copy_from_slice(&payload_len.to_le_bytes());
+    h[64..72].copy_from_slice(&(n_tokens as u64).to_le_bytes());
+    h[72..80].copy_from_slice(&created_ms.to_le_bytes());
+    h[80..84].copy_from_slice(&(n_tokens as u32).to_le_bytes());
+    h[84..88].copy_from_slice(&(n_keys as u32).to_le_bytes());
+    h[88..92].copy_from_slice(&kind.to_le_bytes());
+    h[92..96].copy_from_slice(&(meta_len as u32).to_le_bytes());
+    h[96..100].copy_from_slice(&(n_bufs as u32).to_le_bytes());
+    h[100..104].copy_from_slice(&payload_crc.to_le_bytes());
+    h[104..108].copy_from_slice(&var_crc.to_le_bytes());
+    h[108..112].copy_from_slice(&(label_len as u32).to_le_bytes());
+    h[112..124].copy_from_slice(nonce);
+    let crc = crc32c_update(0, &h[..124]);
+    h[124..128].copy_from_slice(&crc.to_le_bytes());
+    h
+}
+
+fn encode_var_header(
     tokens: &[u32],
     image_keys: &[ImageSpanKey],
     buffer_lens: &[u64],
     meta: &[u8],
     label: &str,
-    payload_crc: u32,
-) -> Vec<u8> {
+) -> (Vec<u8>, usize, u32) {
     let label = &label.as_bytes()[..label.floor_char_boundary(MAX_LABEL)];
     let mut var = Vec::with_capacity(tokens.len() * 4 + image_keys.len() * 24 + buffer_lens.len() * 8 + meta.len() + label.len());
     for &t in tokens { var.extend_from_slice(&t.to_le_bytes()); }
@@ -371,28 +530,8 @@ fn encode_header(
     var.extend_from_slice(label);
     let header_len = pad(FIXED + var.len());
     var.resize(header_len - FIXED, 0);
-    let payload_len: u64 = buffer_lens.iter().copied().fold(0u64, u64::saturating_add);
-    let mut h = vec![0u8; FIXED];
-    h[0..8].copy_from_slice(MAGIC);
-    h[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    h[12..16].copy_from_slice(&(if ephemeral { FLAG_EPHEMERAL } else { 0 }).to_le_bytes());
-    h[16..48].copy_from_slice(&fp.0);
-    h[48..56].copy_from_slice(&(header_len as u64).to_le_bytes());
-    h[56..64].copy_from_slice(&payload_len.to_le_bytes());
-    h[64..72].copy_from_slice(&(tokens.len() as u64).to_le_bytes());
-    h[72..80].copy_from_slice(&now_ms().to_le_bytes());
-    h[80..84].copy_from_slice(&(tokens.len() as u32).to_le_bytes());
-    h[84..88].copy_from_slice(&(image_keys.len() as u32).to_le_bytes());
-    h[88..92].copy_from_slice(&kind.to_le_bytes());
-    h[92..96].copy_from_slice(&(meta.len() as u32).to_le_bytes());
-    h[96..100].copy_from_slice(&(buffer_lens.len() as u32).to_le_bytes());
-    h[100..104].copy_from_slice(&payload_crc.to_le_bytes());
-    h[104..108].copy_from_slice(&crc32c_update(0, &var).to_le_bytes());
-    h[108..112].copy_from_slice(&(label.len() as u32).to_le_bytes());
-    let crc = crc32c_update(0, &h[..124]);
-    h[124..128].copy_from_slice(&crc.to_le_bytes());
-    h.extend_from_slice(&var);
-    h
+    let var_crc = crc32c_update(0, &var);
+    (var, label.len(), var_crc)
 }
 
 /// Parse and fully validate the fixed header. Returns `(header_len, payload_len)`.
@@ -451,22 +590,28 @@ fn parse_var(h: &[u8; FIXED], var: &[u8], header_len: u64, payload_len: u64) -> 
     }
     let buffer_lens: Vec<u64> = (0..n_bufs).map(|i| le_u64(var, o + i * 8)).collect();
     o += n_bufs * 8;
-    let mut total = 0u64;
-    for &l in &buffer_lens {
-        if l == 0 {
-            return Err("zero-length buffer in header".into());
-        }
-        total = total.checked_add(l).ok_or("payload length overflow")?;
+    let flags = le_u32(h, 12);
+    if flags & !(FLAG_EPHEMERAL | FLAG_ENCRYPTED) != 0 {
+        return Err("unsupported header flags".into());
     }
-    if total != payload_len {
+    let encrypted = flags & FLAG_ENCRYPTED != 0;
+    if buffer_lens.contains(&0) {
+        return Err("zero-length buffer in header".into());
+    }
+    let Some((raw_payload_len, expected_disk_len)) = encoded_payload_len(&buffer_lens, encrypted) else {
+        return Err("payload length overflow".into());
+    };
+    if expected_disk_len != payload_len {
         return Err("buffer lengths disagree with payload length".into());
     }
     let meta = var[o..o + meta_len].to_vec();
     o += meta_len;
     let label = String::from_utf8_lossy(&var[o..o + label_len]).into_owned();
+    let nonce: [u8; 12] = h[112..124].try_into().unwrap();
     Ok(SnapshotHeader {
         kind: le_u32(h, 88),
-        ephemeral: le_u32(h, 12) & FLAG_EPHEMERAL != 0,
+        ephemeral: flags & FLAG_EPHEMERAL != 0,
+        encrypted,
         fingerprint: Fingerprint(h[16..48].try_into().unwrap()),
         created_ms: le_u64(h, 72),
         tokens,
@@ -476,7 +621,10 @@ fn parse_var(h: &[u8; FIXED], var: &[u8], header_len: u64, payload_len: u64) -> 
         label,
         header_len,
         payload_len,
+        raw_payload_len,
         payload_crc: le_u32(h, 100),
+        var_crc: le_u32(h, 104),
+        nonce,
     })
 }
 
@@ -597,11 +745,19 @@ pub struct KvStoreConfig {
     pub queue_bytes: u64,
     /// Human-readable model label stored in headers (for `inferrax cache status`).
     pub label: String,
+    /// Optional 256-bit AES-GCM key for opt-in authenticated encryption at rest.
+    pub encryption_key: Option<[u8; 32]>,
 }
 
 impl KvStoreConfig {
     pub fn new(dir: PathBuf, cap_bytes: u64) -> Self {
-        Self { dir, cap_bytes, queue_bytes: DEFAULT_QUEUE_BYTES, label: String::new() }
+        Self {
+            dir,
+            cap_bytes,
+            queue_bytes: DEFAULT_QUEUE_BYTES,
+            label: String::new(),
+            encryption_key: None,
+        }
     }
 }
 
@@ -698,6 +854,7 @@ struct Shared {
     queue_cap: u64,
     label: String,
     fingerprint: Fingerprint,
+    encryption_key: Option<[u8; 32]>,
     index: Mutex<Index>,
     queue: Mutex<Queue>,
     queue_cv: Condvar,
@@ -840,12 +997,18 @@ impl KvStore {
                 }
                 continue;
             }
+            let want_encrypted = cfg.encryption_key.is_some();
             match read_header_from(&mut f) {
                 Ok(h) if h.fingerprint == fingerprint
                     && entry_name(&h.tokens, &h.image_keys) == name
                     && !h.tokens.is_empty()
                     && h.header_len.saturating_add(h.payload_len) <= cfg.cap_bytes =>
                 {
+                    if h.encrypted != want_encrypted {
+                        // Valid snapshot from the opposite encryption mode: leave on disk
+                        // untouched (do not index or treat as corrupt).
+                        continue;
+                    }
                     let id = index.next_id;
                     index.next_id += 1;
                     index.entries.push(Entry {
@@ -874,6 +1037,7 @@ impl KvStore {
             queue_cap: cfg.queue_bytes.max(1),
             label: cfg.label,
             fingerprint,
+            encryption_key: cfg.encryption_key,
             index: Mutex::new(index),
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
@@ -1071,7 +1235,19 @@ impl KvStore {
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        if payload_bytes > MAX_PAYLOAD {
+        let Some(disk_payload_bytes) = (0..n).try_fold(0u64, |acc, i| {
+            let l = payload.bytes(i).len() as u64;
+            let extra = if self.shared.encryption_key.is_some() {
+                l.div_ceil(GCM_CHUNK_LEN as u64).checked_mul(GCM_TAG_LEN as u64)?
+            } else {
+                0
+            };
+            acc.checked_add(l)?.checked_add(extra)
+        }) else {
+            self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if disk_payload_bytes > MAX_PAYLOAD {
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -1082,7 +1258,7 @@ impl KvStore {
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let est_total = (pad(FIXED + var_len) as u64).saturating_add(payload_bytes);
+        let est_total = (pad(FIXED + var_len) as u64).saturating_add(disk_payload_bytes);
         if est_total > self.shared.cap || bytes > self.shared.queue_cap {
             self.shared.counters.write_skips.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -1237,18 +1413,63 @@ impl KvStore {
         if header.tokens[..] != hit.tokens[..] || header.image_keys != hit.image_keys {
             return Err(("snapshot replaced concurrently".into(), true, false));
         }
+        if header.encrypted != self.shared.encryption_key.is_some() {
+            return Err(("snapshot encryption mode mismatch".into(), true, false));
+        }
         let mut sink = alloc(&header).ok_or_else(|| ("failed to allocate restore buffers".to_owned(), false, false))?;
         if sink.count() != header.buffer_lens.len() {
             return Err(("restore buffer count mismatch".into(), false, false));
         }
         let mut crc = 0u32;
-        for (i, &len) in header.buffer_lens.iter().enumerate() {
-            let dst = sink.bytes_mut(i);
-            if dst.len() as u64 != len {
-                return Err(("restore buffer length mismatch".into(), false, false));
+        if let Some(key_bytes) = &self.shared.encryption_key {
+            let key = aead_key(key_bytes).map_err(|e| (e, false, false))?;
+            let n_bufs = header.buffer_lens.len();
+            for (bi, &len) in header.buffer_lens.iter().enumerate() {
+                let dst = sink.bytes_mut(bi);
+                if dst.len() as u64 != len {
+                    return Err(("restore buffer length mismatch".into(), false, false));
+                }
+                let n_chunks = dst.len().div_ceil(GCM_CHUNK_LEN);
+                for (ci, chunk) in dst.chunks_mut(GCM_CHUNK_LEN).enumerate() {
+                    f.read_exact(chunk).map_err(|e| (format!("truncated encrypted payload: {e}"), true, true))?;
+                    let mut tag = [0u8; GCM_TAG_LEN];
+                    f.read_exact(&mut tag).map_err(|e| (format!("truncated GCM tag: {e}"), true, true))?;
+                    crc = crc32c_update(crc, chunk);
+                    crc = crc32c_update(crc, &tag);
+                    let is_final = bi + 1 == n_bufs && ci + 1 == n_chunks;
+                    let nonce = chunk_nonce(&header.nonce, bi as u32, ci as u32);
+                    let aad = chunk_aad(
+                        &header.fingerprint,
+                        header.kind,
+                        header.var_crc,
+                        header.raw_payload_len,
+                        bi as u32,
+                        ci as u32,
+                        chunk.len() as u32,
+                        is_final,
+                    );
+                    if key
+                        .open_in_place_separate_tag(nonce, aad, Tag::from(tag), chunk, 0..)
+                        .is_err()
+                    {
+                        chunk.fill(0);
+                        return Err((
+                            "encrypted snapshot authentication failed (wrong key or tampered payload)".into(),
+                            true,
+                            false,
+                        ));
+                    }
+                }
             }
-            f.read_exact(dst).map_err(|e| (format!("truncated payload: {e}"), true, true))?;
-            crc = crc32c_update(crc, dst);
+        } else {
+            for (i, &len) in header.buffer_lens.iter().enumerate() {
+                let dst = sink.bytes_mut(i);
+                if dst.len() as u64 != len {
+                    return Err(("restore buffer length mismatch".into(), false, false));
+                }
+                f.read_exact(dst).map_err(|e| (format!("truncated payload: {e}"), true, true))?;
+                crc = crc32c_update(crc, dst);
+            }
         }
         if crc != header.payload_crc {
             return Err(("payload checksum mismatch".into(), true, true));
@@ -1402,34 +1623,132 @@ impl Shared {
     fn write_job(&self, job: Job) -> Result<(), String> {
         let n = job.payload.count();
         let lens: Vec<u64> = (0..n).map(|i| job.payload.bytes(i).len() as u64).collect();
-        let mut crc = 0u32;
-        for i in 0..n {
-            crc = crc32c_update(crc, job.payload.bytes(i));
-        }
-        let header = encode_header(&self.fingerprint, job.kind, job.ephemeral, &job.tokens, &job.image_keys,
-            &lens, &job.meta, &self.label, crc);
-        let total = (header.len() as u64).saturating_add(lens.iter().copied().fold(0u64, u64::saturating_add));
+        let encrypted = self.encryption_key.is_some();
+        let Some((raw_payload_len, disk_payload_len)) = encoded_payload_len(&lens, encrypted) else {
+            return Err("invalid snapshot buffer lengths".into());
+        };
+        let (var, label_len, var_crc) = encode_var_header(
+            &job.tokens,
+            &job.image_keys,
+            &lens,
+            &job.meta,
+            &self.label,
+        );
+        let header_len = (FIXED + var.len()) as u64;
+        let total = header_len.saturating_add(disk_payload_len);
         if total > self.cap {
             return Err(format!("snapshot of {total} bytes exceeds disk cap {}", self.cap));
         }
+        let mut nonce = [0u8; 12];
+        if encrypted {
+            SystemRandom::new()
+                .fill(&mut nonce)
+                .map_err(|_| "failed to generate AES-GCM nonce".to_owned())?;
+        }
+        let enc_key = match &self.encryption_key {
+            Some(kb) => Some(aead_key(kb)?),
+            None => None,
+        };
+        let created_ms = now_ms();
         ensure_private_dir(&self.root, &self.dir)?;
         let name = entry_name(&job.tokens, &job.image_keys);
         let tmp_name = format!(".tmp.{}.{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
         let _tmp_guard = ActiveTmpGuard::register(tmp_name.clone());
         let tmp = self.dir.join(&tmp_name);
-        let result = (|| -> std::io::Result<()> {
-            let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.write_all(&header)?;
-            for i in 0..n {
-                f.write_all(job.payload.bytes(i))?;
+        let result = (|| -> Result<(), String> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            let mut crc = 0u32;
+            if let Some(key) = enc_key {
+                // Write placeholder fixed header, then var header, then stream encrypted chunks,
+                // then seek back to offset 0 to finalize payload_crc + header CRC32C.
+                f.write_all(&[0u8; FIXED]).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                f.write_all(&var).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                let mut scratch = Vec::new();
+                for bi in 0..n {
+                    let buf = job.payload.bytes(bi);
+                    let n_chunks = buf.len().div_ceil(GCM_CHUNK_LEN);
+                    for (ci, chunk) in buf.chunks(GCM_CHUNK_LEN).enumerate() {
+                        scratch.clear();
+                        scratch.extend_from_slice(chunk);
+                        let is_final = bi + 1 == n && ci + 1 == n_chunks;
+                        let cn = chunk_nonce(&nonce, bi as u32, ci as u32);
+                        let aad = chunk_aad(
+                            &self.fingerprint,
+                            job.kind,
+                            var_crc,
+                            raw_payload_len,
+                            bi as u32,
+                            ci as u32,
+                            chunk.len() as u32,
+                            is_final,
+                        );
+                        let tag = key
+                            .seal_in_place_separate_tag(cn, aad, &mut scratch)
+                            .map_err(|_| "AES-256-GCM encryption failed".to_owned())?;
+                        crc = crc32c_update(crc, &scratch);
+                        crc = crc32c_update(crc, tag.as_ref());
+                        f.write_all(&scratch).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                        f.write_all(tag.as_ref()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                    }
+                }
+                let fixed = encode_fixed_header(
+                    &self.fingerprint,
+                    job.kind,
+                    job.ephemeral,
+                    true,
+                    &nonce,
+                    header_len,
+                    disk_payload_len,
+                    job.tokens.len(),
+                    job.image_keys.len(),
+                    job.meta.len(),
+                    lens.len(),
+                    label_len,
+                    crc,
+                    var_crc,
+                    created_ms,
+                );
+                f.seek(SeekFrom::Start(0)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                f.write_all(&fixed).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            } else {
+                for i in 0..n {
+                    crc = crc32c_update(crc, job.payload.bytes(i));
+                }
+                let fixed = encode_fixed_header(
+                    &self.fingerprint,
+                    job.kind,
+                    job.ephemeral,
+                    false,
+                    &nonce,
+                    header_len,
+                    disk_payload_len,
+                    job.tokens.len(),
+                    job.image_keys.len(),
+                    job.meta.len(),
+                    lens.len(),
+                    label_len,
+                    crc,
+                    var_crc,
+                    created_ms,
+                );
+                f.write_all(&fixed).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                f.write_all(&var).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                for i in 0..n {
+                    f.write_all(job.payload.bytes(i)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                }
             }
-            f.sync_all()?;
+            f.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
             Ok(())
         })();
         drop(job.payload);
         if let Err(e) = result {
             let _ = fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", tmp.display()));
+            return Err(e);
         }
         let path = self.dir.join(&name);
         if let Err(e) = fs::rename(&tmp, &path) {
@@ -1681,5 +2000,105 @@ mod tests {
         assert!(MetaReader::new(&evil.0).u32s().is_none());
         assert!(MetaReader::new(&evil.0).f32s().is_none());
         assert!(MetaReader::new(&w.0[..14]).u32s().is_none());
+    }
+
+    #[test]
+    fn encrypted_snapshots_roundtrip_multi_chunk_and_reject_tamper_or_wrong_key() {
+        let dir = std::env::temp_dir().join(format!("inferrax-kv-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut key = [0u8; 32];
+        SystemRandom::new().fill(&mut key).unwrap();
+
+        // Verify load_encryption_key_file supports both raw 32-byte and 64-hex key files.
+        let raw_path = dir.join("raw.key");
+        fs::write(&raw_path, key).unwrap();
+        assert_eq!(load_encryption_key_file(&raw_path).unwrap(), key);
+        let hex_path = dir.join("hex.key");
+        let hex_str: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(&hex_path, format!("  {hex_str}\n")).unwrap();
+        assert_eq!(load_encryption_key_file(&hex_path).unwrap(), key);
+        let bad_path = dir.join("bad.key");
+        fs::write(&bad_path, b"short").unwrap();
+        assert!(load_encryption_key_file(&bad_path).is_err());
+
+        let fp = Fingerprint::from_material(b"enc-test-model");
+        let tokens = vec![10u32, 20, 30, 40, 50, 60];
+        let query = vec![10u32, 20, 30, 40, 50, 60, 70];
+        // Buffer 0 spans > GCM_CHUNK_LEN (4 MiB + 137 bytes) to exercise multi-chunk nonce/AAD derivation!
+        let buf0: Vec<u8> = (0..(GCM_CHUNK_LEN + 137)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let buf1: Vec<u8> = (0..4096).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        let meta = b"model-meta-v1".to_vec();
+
+        let store_dir = dir.join("cache");
+        {
+            let mut cfg = KvStoreConfig::new(store_dir.clone(), 64 << 20);
+            cfg.encryption_key = Some(key);
+            let store = KvStore::open(cfg, fp).unwrap();
+            assert!(store.submit(tokens.clone(), vec![], 7, meta.clone(), Box::new(vec![buf0.clone(), buf1.clone()]), false));
+            store.flush();
+            assert_eq!(store.stats().writes, 1);
+        }
+
+        // Plaintext store must not index encrypted snapshots (and must not delete them).
+        {
+            let plain = KvStore::open(KvStoreConfig::new(store_dir.clone(), 64 << 20), fp).unwrap();
+            assert!(plain.lookup(&query, &[]).is_none());
+            assert_eq!(plain.stats().corrupt, 0);
+        }
+
+        // Reopened with the exact key: must restore bit-identical buffers!
+        {
+            let mut cfg = KvStoreConfig::new(store_dir.clone(), 64 << 20);
+            cfg.encryption_key = Some(key);
+            let store = KvStore::open(cfg, fp).unwrap();
+            let hit = store.lookup(&query, &[]).expect("encrypted snapshot should be indexed");
+            let (hdr, loaded): (_, Vec<Vec<u8>>) = store
+                .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()))
+                .unwrap();
+            assert!(hdr.encrypted);
+            assert_eq!(hdr.meta, meta);
+            assert_eq!(loaded[0], buf0);
+            assert_eq!(loaded[1], buf1);
+        }
+
+        // Reopened with a wrong key: must reject authentication without importing state.
+        {
+            let mut wrong_key = key;
+            wrong_key[0] ^= 1;
+            let mut cfg = KvStoreConfig::new(store_dir.clone(), 64 << 20);
+            cfg.encryption_key = Some(wrong_key);
+            let store = KvStore::open(cfg, fp).unwrap();
+            let hit = store.lookup(&query, &[]).unwrap();
+            let res: Result<(_, Vec<Vec<u8>>), _> = store
+                .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()));
+            assert!(res.is_err(), "wrong key must fail AEAD authentication");
+        }
+
+        // Tamper a ciphertext byte (and recompute payload_crc to test pure AEAD defense against forged CRC!).
+        let snap_path = store_dir.join(fp.dir_name()).join(entry_name(&tokens, &[]));
+        let mut raw_snap = fs::read(&snap_path).unwrap();
+        let header_len = le_u64(&raw_snap, 48) as usize;
+        // Verify plaintext bytes do NOT appear in ciphertext on disk.
+        assert_ne!(&raw_snap[header_len..header_len + 64], &buf0[..64]);
+        raw_snap[header_len + 17] ^= 0x80;
+        let forged_pcrc = crc32c_update(0, &raw_snap[header_len..]);
+        raw_snap[100..104].copy_from_slice(&forged_pcrc.to_le_bytes());
+        let forged_hcrc = crc32c_update(0, &raw_snap[..124]);
+        raw_snap[124..128].copy_from_slice(&forged_hcrc.to_le_bytes());
+        fs::write(&snap_path, &raw_snap).unwrap();
+
+        {
+            let mut cfg = KvStoreConfig::new(store_dir.clone(), 64 << 20);
+            cfg.encryption_key = Some(key);
+            let store = KvStore::open(cfg, fp).unwrap();
+            let hit = store.lookup(&query, &[]).unwrap();
+            let res: Result<(_, Vec<Vec<u8>>), _> = store
+                .load(&hit, |h| Some(h.buffer_lens.iter().map(|&l| vec![0u8; l as usize]).collect()));
+            assert!(res.is_err(), "tampered ciphertext with forged CRC must fail AEAD authentication");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

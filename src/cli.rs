@@ -245,6 +245,7 @@ pub struct ServeArgs {
     pub prefix_cache_dir: Option<PathBuf>,
     pub prefix_cache_disk_bytes: u64,
     pub prefix_cache_min_tokens: usize,
+    pub prefix_cache_key_file: Option<PathBuf>,
     pub kv_cache: KvCacheMode,
     pub target_quant: Option<QuantFormat>,
     pub act_quant: ActQuantMode,
@@ -287,6 +288,7 @@ impl ServeArgs {
         cfg.prefix_cache_dir = self.prefix_cache_dir.clone();
         cfg.prefix_cache_disk_bytes = self.prefix_cache_disk_bytes;
         cfg.prefix_cache_min_tokens = self.prefix_cache_min_tokens;
+        cfg.prefix_cache_key_file = self.prefix_cache_key_file.clone();
         cfg.kv_cache = self.kv_cache;
         cfg.target_quant = self.target_quant;
         cfg.act_quant = self.act_quant;
@@ -318,6 +320,7 @@ pub struct ChatArgs {
     pub prefix_cache_dir: Option<PathBuf>,
     pub prefix_cache_disk_bytes: u64,
     pub prefix_cache_min_tokens: usize,
+    pub prefix_cache_key_file: Option<PathBuf>,
     pub target_quant: Option<QuantFormat>,
     pub act_quant: ActQuantMode,
     pub revision: Option<String>,
@@ -597,6 +600,9 @@ fn parse_serve_args_with_harness(
     let mut prefix_cache_dir: Option<PathBuf> = None;
     let mut prefix_cache_disk_bytes: u64 = crate::kv_store::DEFAULT_DISK_CAP;
     let mut prefix_cache_min_tokens: usize = crate::scheduler::DEFAULT_DISK_MIN_TOKENS;
+    let mut prefix_cache_key_file: Option<PathBuf> = std::env::var_os("INFERRAX_PREFIX_CACHE_KEY_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut kv_cache = KvCacheMode::Fp16;
     let mut target_quant: Option<QuantFormat> = None;
     let mut act_quant = ActQuantMode::Auto;
@@ -749,6 +755,13 @@ fn parse_serve_args_with_harness(
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 prefix_cache_min_tokens = parse_token_count(flag, val, i32::MAX as usize)?;
             }
+            "--prefix-cache-key-file" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                if val.is_empty() {
+                    return Err(format!("{flag} path cannot be empty"));
+                }
+                prefix_cache_key_file = Some(PathBuf::from(val));
+            }
             "--kv-cache" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 kv_cache = KvCacheMode::parse(val)?;
@@ -810,6 +823,7 @@ fn parse_serve_args_with_harness(
         prefix_cache_dir,
         prefix_cache_disk_bytes,
         prefix_cache_min_tokens,
+        prefix_cache_key_file,
         kv_cache,
         target_quant,
         act_quant,
@@ -844,6 +858,9 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
     let mut prefix_cache_dir: Option<PathBuf> = None;
     let mut prefix_cache_disk_bytes: u64 = crate::kv_store::DEFAULT_DISK_CAP;
     let mut prefix_cache_min_tokens: usize = crate::scheduler::DEFAULT_DISK_MIN_TOKENS;
+    let mut prefix_cache_key_file: Option<PathBuf> = std::env::var_os("INFERRAX_PREFIX_CACHE_KEY_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut target_quant: Option<QuantFormat> = None;
     let mut act_quant = ActQuantMode::Auto;
     let mut revision: Option<String> = None;
@@ -971,6 +988,13 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 prefix_cache_min_tokens = parse_token_count(flag, val, i32::MAX as usize)?;
             }
+            "--prefix-cache-key-file" => {
+                let val = take_val(args, &mut i, flag, eq_val)?;
+                if val.is_empty() {
+                    return Err(format!("{flag} path cannot be empty"));
+                }
+                prefix_cache_key_file = Some(PathBuf::from(val));
+            }
             "--quant" | "--model-format" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
                 if val.eq_ignore_ascii_case("native") || val.eq_ignore_ascii_case("auto") {
@@ -1019,6 +1043,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
         prefix_cache_dir,
         prefix_cache_disk_bytes,
         prefix_cache_min_tokens,
+        prefix_cache_key_file,
         target_quant,
         act_quant,
         revision,

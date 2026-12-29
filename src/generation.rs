@@ -1316,6 +1316,7 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
     let prefix_cache_dir = args.prefix_cache_dir;
     let prefix_cache_disk_bytes = args.prefix_cache_disk_bytes;
     let prefix_cache_min_tokens = args.prefix_cache_min_tokens;
+    let prefix_cache_key_file = args.prefix_cache_key_file;
     let target_quant = args.target_quant;
     let act_quant = args.act_quant;
     let lora_dir = args.lora;
@@ -1486,6 +1487,15 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         let dir = prefix_cache_dir.unwrap_or_else(inferrax::kv_store::default_cache_dir);
         let mut kv_cfg = inferrax::kv_store::KvStoreConfig::new(dir.clone(), prefix_cache_disk_bytes);
         kv_cfg.label = model_name.clone();
+        if let Some(key_path) = &prefix_cache_key_file {
+            match inferrax::kv_store::load_encryption_key_file(key_path) {
+                Ok(key) => kv_cfg.encryption_key = Some(key),
+                Err(e) => {
+                    spinner.finish_clear();
+                    return Err(format!("failed to load prefix-cache key: {e}"));
+                }
+            }
+        }
         sched.set_disk_min_tokens(prefix_cache_min_tokens);
         match sched.open_disk_cache(kv_cfg) {
             Ok(_) => resolved_disk_dir = Some(dir),

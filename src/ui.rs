@@ -1920,12 +1920,12 @@ pub fn print_help(to_stderr: bool) {
     s.push_str(&format!(
         "    {} {}\n",
         st.magenta_bold("❯"),
-        st.white_bold("inferrax serve --model erfanzar/Qwen4-rax --harness xerxes --cc 4 --max-model-len 131k --quant mxfp4")
+        st.white_bold("inferrax serve --model Inferrax/Qwen4-35B-A3B-rax --harness xerxes --cc 4 --max-model-len 131k")
     ));
     s.push_str(&format!(
         "    {} {}\n",
         st.magenta_bold("❯"),
-        st.white_bold("inferrax launch hermes --model erfanzar/Qwen4-rax --max-model-len 131k --quant mxfp4")
+        st.white_bold("inferrax launch hermes --model Inferrax/Qwen4-35B-A3B-rax --max-model-len 131k")
     ));
     s.push_str(&format!(
         "    {} {}\n",
@@ -2005,6 +2005,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; e.g. 32g, 0 disables)"));
             s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
             s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
+            s.push_str(&flag("--prefix-cache-key-file <PATH>", "Optional 256-bit key file (32B raw or 64 hex) for AES-256-GCM encryption"));
             s.push_str(&flag("--effort, --thinking <LEVEL>", "Default reasoning effort: off, low, medium, high, xhigh"));
             s.push('\n');
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("ENDPOINTS")));
@@ -2090,6 +2091,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--prefix-cache-disk-size <SIZE>", "Hard SSD prefix KV cache disk cap (alias: --prefix-cache-disk-gb; default: 32g, 0 disables)"));
             s.push_str(&flag("--no-disk-cache", "Disable persistent SSD prefix KV cache"));
             s.push_str(&flag("--prefix-cache-min-tokens <N>", "Minimum prefix length to persist to SSD (default: 64)"));
+            s.push_str(&flag("--prefix-cache-key-file <PATH>", "Optional 256-bit key file (32B raw or 64 hex) for AES-256-GCM encryption"));
             s.push_str(&flag("--revision <REV>", "Hugging Face branch, tag, or commit SHA override"));
             s.push_str(&flag("--offline", "Use local Hugging Face cache only without network calls"));
             s.push('\n');

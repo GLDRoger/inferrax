@@ -80,6 +80,8 @@ pub struct ServerConfig {
     pub prefix_cache_disk_bytes: u64,
     /// Minimum prefix length in tokens before persisting to SSD.
     pub prefix_cache_min_tokens: usize,
+    /// Optional 256-bit key file (32 raw bytes or 64 hex chars) enabling AES-256-GCM at-rest encryption.
+    pub prefix_cache_key_file: Option<PathBuf>,
     /// KV cache storage precision (`Fp16`, `Int8`, or `Fp32`).
     pub kv_cache: crate::KvCacheMode,
     /// Optional target-model weight quantization format (`--quant` / `--model-format`).
@@ -467,6 +469,7 @@ impl ServerConfig {
             prefix_cache_dir: None,
             prefix_cache_disk_bytes: crate::kv_store::DEFAULT_DISK_CAP,
             prefix_cache_min_tokens: crate::scheduler::DEFAULT_DISK_MIN_TOKENS,
+            prefix_cache_key_file: None,
             kv_cache: crate::KvCacheMode::Fp16,
             target_quant: None,
             act_quant: ActQuantMode::Auto,
@@ -4383,6 +4386,15 @@ impl Server {
                                 cfg_for_thread.prefix_cache_disk_bytes,
                             );
                             kv_cfg.label = cfg_for_thread.model_name.clone();
+                            if let Some(key_path) = &cfg_for_thread.prefix_cache_key_file {
+                                match crate::kv_store::load_encryption_key_file(key_path) {
+                                    Ok(key) => kv_cfg.encryption_key = Some(key),
+                                    Err(err) => {
+                                        let _ = init_tx.send(Err(format!("failed to load prefix-cache key: {err}")));
+                                        return;
+                                    }
+                                }
+                            }
                             s.set_disk_min_tokens(cfg_for_thread.prefix_cache_min_tokens);
                             match s.open_disk_cache(kv_cfg) {
                                 Ok(store) => {
