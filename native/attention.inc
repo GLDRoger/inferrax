@@ -1219,7 +1219,7 @@ bool emlx_attention_apply_tree(void *handle, const AttentionLayer *layers, size_
             bool defer = plans[layer].defer_combine;
             if (fits) encoded = encode_cached(linear, command, &encoder, prof, cache, &route,
                                               fuse_shared ? &shared_gate : NULL, shared_buf,
-                                              defer, mlp_xh_ready, count, stop, &experts);
+                                              defer, mlp_xh_ready, count, stop, route.jobs[3].result, &experts);
             if (encoded && defer) {
                 prev_deferred = true;
                 prev_moe_data = (PrevMoe){

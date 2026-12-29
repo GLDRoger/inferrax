@@ -1298,27 +1298,87 @@ impl Checkpoint {
     }
 
     /// Drop clean file-backed pages of the mapped model shards without unmapping
-    /// them. Weights already packed into Metal shared buffers are unaffected;
-    /// any remaining mmap-backed tensor faults back from disk on next use.
+    /// them. Weights already packed into Metal shared buffers and ranges wrapped
+    /// in zero-copy Metal buffers (`mmap_metal`) are preserved; any remaining
+    /// mmap-backed tensor faults back from disk on next use.
     pub fn release_file_cache(&self) {
         #[cfg(unix)]
         unsafe extern "C" {
             fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
+            fn sysconf(name: i32) -> isize;
         }
-        for shard in &self.shards {
+        #[cfg(target_os = "macos")]
+        const SC_PAGESIZE: i32 = 29;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        const SC_PAGESIZE: i32 = 30;
+        #[cfg(unix)]
+        let page_size = unsafe {
+            let ps = sysconf(SC_PAGESIZE);
+            if ps > 0 { ps as usize } else { 16384 }
+        };
+        let pinned = self.mmap_metal.borrow();
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
             let Shard::Mapped(mmap) = shard else {
                 continue;
             };
-            if mmap.is_empty() {
+            let len = mmap.len();
+            if len == 0 {
                 continue;
             }
-            #[cfg(target_os = "macos")]
-            unsafe {
-                msync(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), 0x0002);
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            unsafe {
-                msync(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), 2);
+            #[cfg(unix)]
+            {
+                let mut keep: Vec<(usize, usize)> = pinned
+                    .keys()
+                    .filter(|&&(s, _, _)| s == shard_idx)
+                    .map(|&(_, start, end)| {
+                        let a = start & !(page_size - 1);
+                        let b = end.saturating_add(page_size - 1) & !(page_size - 1);
+                        (a.min(len), b.min(len))
+                    })
+                    .filter(|&(a, b)| a < b)
+                    .collect();
+                keep.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(keep.len());
+                for (a, b) in keep {
+                    if let Some(last) = merged.last_mut() {
+                        if a <= last.1 {
+                            last.1 = last.1.max(b);
+                            continue;
+                        }
+                    }
+                    merged.push((a, b));
+                }
+                let base = mmap.as_ptr() as usize;
+                let invalidate = |from: usize, to: usize| {
+                    let from_aligned = from.saturating_add(page_size - 1) & !(page_size - 1);
+                    let to_aligned = to & !(page_size - 1);
+                    if to_aligned > from_aligned {
+                        unsafe {
+                            #[cfg(target_os = "macos")]
+                            msync(
+                                (base + from_aligned) as *mut std::ffi::c_void,
+                                to_aligned - from_aligned,
+                                0x0002,
+                            );
+                            #[cfg(all(unix, not(target_os = "macos")))]
+                            msync(
+                                (base + from_aligned) as *mut std::ffi::c_void,
+                                to_aligned - from_aligned,
+                                2,
+                            );
+                        }
+                    }
+                };
+                let mut cur = 0usize;
+                for (a, b) in merged {
+                    if a > cur {
+                        invalidate(cur, a);
+                    }
+                    cur = cur.max(b);
+                }
+                if cur < len {
+                    invalidate(cur, len);
+                }
             }
         }
     }

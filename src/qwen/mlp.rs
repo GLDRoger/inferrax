@@ -297,66 +297,70 @@ impl Mlp {
 
     /// Only published complete triples can be bound indirectly. Checking a
     /// stacked tensor's layout slices metadata, not the bytes of a cold plane.
-    pub(super) fn resident_experts<'a>(&'a self, c: &'a Checkpoint, cache: &crate::experts::ExpertCache,
-        width: usize, experts: usize)
-        -> Option<(&'a [String; 3], crate::linear::attention::ResidentExperts<'a>)>
-    {
-        let Routed { routing, stacked: true, switch_names, shared_names, shared_meta, addrs_cache } = self.inner.routed.as_ref()? else { return None };
-        if experts != routing.experts || experts > 256 || routing.top_k > 8 || width % 256 != 0 {
-            return None;
-        }
+    fn ensure_shared_meta(&self, c: &Checkpoint, width: usize) -> Option<SharedMeta> {
+        let Routed { stacked: true, switch_names, shared_names, shared_meta, .. } = self.inner.routed.as_ref()? else { return None };
         let (sid, sgen) = c.shared_identity();
-        let meta = if let Some(m) = shared_meta
+        if let Some(m) = shared_meta
             .borrow()
             .as_ref()
             .and_then(|&(cid, cgen, m)| (cid == sid && cgen == sgen).then_some(m))
         {
-            m
-        } else {
-            let hidden = c.projection_matrix(&switch_names[0], Some(0)).ok()?.rows;
-            if hidden % 256 != 0 || hidden > 4_194_304 { return None; }
-            let mut addrs = [0u64; 3];
-            let mut handles = [std::ptr::null_mut(); 3];
-            let mut planes = [(0, 0); 3];
-            let mut shared_q8 = None;
-            for j in 0..3 {
-                let shared = c.projection_matrix(&shared_names[j], None).ok()?;
-                let stacked = c.projection_matrix(&switch_names[j], Some(0)).ok()?;
-                let dims = if j == 2 { (hidden, width) } else { (width, hidden) };
-                let qsh = shared.affine?;
-                let qst = stacked.affine?;
-                if (shared.width, shared.rows) != dims || (stacked.width, stacked.rows) != dims {
-                    return None;
-                }
-                let packed = shared.packed?;
-                if packed.gpu_addr == 0 { return None; }
-                let is_sh_q8 = match (qsh.bits, qsh.group, qsh.dtype) {
-                    (4, 64, safetensors::Dtype::BF16) => false,
-                    (8, 64, safetensors::Dtype::BF16) => true,
-                    (8, 128, safetensors::Dtype::BF16) if packed.expanded_g64 => true,
-                    _ => return None,
-                };
-                if qst.dtype != safetensors::Dtype::BF16
-                    || *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
-                {
-                    return None;
-                }
-                planes[j] = (qst.bits, qst.group);
-                addrs[j] = packed.gpu_addr;
-                handles[j] = packed.handle.as_ptr();
+            return Some(m);
+        }
+        let hidden = c.projection_matrix(&switch_names[0], Some(0)).ok()?.rows;
+        if hidden % 256 != 0 || hidden > 4_194_304 { return None; }
+        let mut addrs = [0u64; 3];
+        let mut handles = [std::ptr::null_mut(); 3];
+        let mut planes = [(0, 0); 3];
+        let mut shared_q8 = None;
+        for j in 0..3 {
+            let shared = c.projection_matrix(&shared_names[j], None).ok()?;
+            let stacked = c.projection_matrix(&switch_names[j], Some(0)).ok()?;
+            let dims = if j == 2 { (hidden, width) } else { (width, hidden) };
+            let qsh = shared.affine?;
+            let qst = stacked.affine?;
+            if (shared.width, shared.rows) != dims || (stacked.width, stacked.rows) != dims {
+                return None;
             }
-            let routed = resident_layout(planes)?;
-            if routed == ROUTED_Q8 {
-                static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *DISABLED.get_or_init(|| std::env::var_os("INFERRAX_DISABLE_Q8_MOE").is_some()) {
-                    return None;
-                }
+            let packed = shared.packed?;
+            if packed.gpu_addr == 0 { return None; }
+            let is_sh_q8 = match (qsh.bits, qsh.group, qsh.dtype) {
+                (4, 64, safetensors::Dtype::BF16) => false,
+                (8, 64, safetensors::Dtype::BF16) => true,
+                (8, 128, safetensors::Dtype::BF16) if packed.expanded_g64 => true,
+                _ => return None,
+            };
+            if qst.dtype != safetensors::Dtype::BF16
+                || *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
+            {
+                return None;
             }
-            let flags = routed | (u32::from(shared_q8?) << 1);
-            let m = SharedMeta { hidden, flags, addrs, handles };
-            *shared_meta.borrow_mut() = Some((sid, sgen, m));
-            m
-        };
+            planes[j] = (qst.bits, qst.group);
+            addrs[j] = packed.gpu_addr;
+            handles[j] = packed.handle.as_ptr();
+        }
+        let routed = resident_layout(planes)?;
+        if routed == ROUTED_Q8 {
+            static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DISABLED.get_or_init(|| std::env::var_os("INFERRAX_DISABLE_Q8_MOE").is_some()) {
+                return None;
+            }
+        }
+        let flags = routed | (u32::from(shared_q8?) << 1);
+        let m = SharedMeta { hidden, flags, addrs, handles };
+        *shared_meta.borrow_mut() = Some((sid, sgen, m));
+        Some(m)
+    }
+
+    pub(super) fn resident_experts<'a>(&'a self, c: &'a Checkpoint, cache: &crate::experts::ExpertCache,
+        width: usize, experts: usize)
+        -> Option<(&'a [String; 3], crate::linear::attention::ResidentExperts<'a>)>
+    {
+        let Routed { routing, stacked: true, switch_names, addrs_cache, .. } = self.inner.routed.as_ref()? else { return None };
+        if experts != routing.experts || experts > 256 || routing.top_k > 8 || width % 256 != 0 {
+            return None;
+        }
+        let meta = self.ensure_shared_meta(c, width)?;
         let hidden = meta.hidden;
         let flags = meta.flags;
         let (expected_gu, expected_dn) = resident_plane_bytes(width, hidden, flags)?;
@@ -477,6 +481,72 @@ impl Mlp {
             selected_start: 0,
             selected_end: 0,
         }))
+    }
+
+    /// Materialize cold-missed experts into slabbed Metal memory and execute the
+    /// exact same resident MoE GPU kernels as the warm path so cold misses and
+    /// warm hits produce bit-identical residuals.
+    pub(crate) fn recover_resident(
+        &self,
+        c: &Checkpoint,
+        rows: &mut [&mut crate::linear::attention::RoutedInput],
+    ) -> Result<bool, String> {
+        let Some(Routed { routing, stacked: true, switch_names, .. }) = self.inner.routed.as_ref() else {
+            return Ok(false);
+        };
+        if rows.is_empty() || rows.len() > 16 || routing.experts > 256 || routing.top_k > 8 {
+            return Ok(false);
+        }
+        let width = rows[0].x.len();
+        if width == 0 || !width.is_multiple_of(256) {
+            return Ok(false);
+        }
+        let Some(meta) = self.ensure_shared_meta(c, width) else {
+            return Ok(false);
+        };
+        let Some((expected_gu, expected_dn)) = resident_plane_bytes(width, meta.hidden, meta.flags) else {
+            return Ok(false);
+        };
+        let mut unique_ids: Vec<u32> = Vec::with_capacity(rows.len() * routing.top_k);
+        for row in rows.iter() {
+            if let Some(sel) = &row.selection {
+                for &(id, _) in sel {
+                    unique_ids.push(id as u32);
+                }
+            } else {
+                for (id, _) in self.select(row.logits.clone())? {
+                    unique_ids.push(id as u32);
+                }
+            }
+        }
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        if c.ensure_experts_resident_vec(
+            switch_names,
+            routing.experts,
+            &unique_ids,
+            &[],
+            [expected_gu, expected_gu, expected_dn],
+        ).is_err() {
+            return Ok(false);
+        }
+        let shared_gate_mat = match c.projection_matrix(&format!("{}.shared_expert_gate", self.inner.base), None) {
+            Ok(m) if m.packed.is_some() => m,
+            _ => return Ok(false),
+        };
+        let shared_gate = crate::linear::NativeProjection::matrix(&shared_gate_mat)?;
+        let Some(cache_ref) = c.expert_cache() else {
+            return Ok(false);
+        };
+        let Some((_, res)) = self.resident_experts(c, &cache_ref, width, routing.experts) else {
+            return Ok(false);
+        };
+        let extra = if cache_ref.uses_slabs() {
+            cache_ref.slab_handles()
+        } else {
+            &[]
+        };
+        crate::linear::attention::resident_moe_recover(c.gpu()?, &res, extra, &shared_gate, rows)
     }
 
     pub(crate) fn selected(&self, c: &Checkpoint, rows: &[&crate::linear::attention::RoutedInput])

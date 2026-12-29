@@ -695,19 +695,27 @@ impl Qwen4 {
                     *dst = row.residual;
                 }
             } else {
-                // Token-independent cold-miss recovery in chunks of <= 8 tokens.
+                // Token-independent cold-miss recovery: prefer GPU resident MoE replay
+                // after materializing missing experts so cold misses match warm hits bit-for-bit.
                 let mlp = &self.layers[last_layer].block.mlp;
                 let mut rows_mut = batch;
-                for (t_base, chunk) in rows_mut.chunks_mut(Self::BATCH_TOKENS).enumerate() {
-                    let inputs: Vec<&RoutedInput> = chunk.iter().collect();
-                    let outputs = mlp.selected(c, &inputs)?;
-                    for (j, (row, x)) in chunk.iter_mut().zip(outputs).enumerate() {
-                        if row.selection.is_some() {
-                            math::inject_scaled(&mut row.residual, &x, &row.inject)?;
-                        } else {
-                            inject(&mut row.residual, &x, &row.inject)?;
+                let mut row_refs: Vec<&mut RoutedInput> = rows_mut.iter_mut().collect();
+                if mlp.recover_resident(c, &mut row_refs)? {
+                    for (dst, row) in streams.iter_mut().zip(rows_mut) {
+                        *dst = row.residual;
+                    }
+                } else {
+                    for (t_base, chunk) in rows_mut.chunks_mut(Self::BATCH_TOKENS).enumerate() {
+                        let inputs: Vec<&RoutedInput> = chunk.iter().collect();
+                        let outputs = mlp.selected(c, &inputs)?;
+                        for (j, (row, x)) in chunk.iter_mut().zip(outputs).enumerate() {
+                            if row.selection.is_some() {
+                                math::inject_scaled(&mut row.residual, &x, &row.inject)?;
+                            } else {
+                                inject(&mut row.residual, &x, &row.inject)?;
+                            }
+                            streams[t_base * Self::BATCH_TOKENS + j] = std::mem::take(&mut row.residual);
                         }
-                        streams[t_base * Self::BATCH_TOKENS + j] = std::mem::take(&mut row.residual);
                     }
                 }
             }
@@ -961,15 +969,19 @@ impl Qwen4 {
                 Ok(row.residual)
             } else {
                 let mlp = &rows[0].0.layers[advanced - 1].block.mlp;
-                mlp.selected(c, &[&row]).and_then(|mut v| {
-                    let x = v.pop().ok_or("missing expert result")?;
-                    if row.selection.is_some() {
-                        math::inject_scaled(&mut row.residual, &x, &row.inject)?;
-                    } else {
-                        inject(&mut row.residual, &x, &row.inject)?;
-                    }
-                    Ok(row.residual)
-                })
+                match mlp.recover_resident(c, &mut [&mut row]) {
+                    Ok(true) => Ok(row.residual),
+                    Ok(false) => mlp.selected(c, &[&row]).and_then(|mut v| {
+                        let x = v.pop().ok_or("missing expert result")?;
+                        if row.selection.is_some() {
+                            math::inject_scaled(&mut row.residual, &x, &row.inject)?;
+                        } else {
+                            inject(&mut row.residual, &x, &row.inject)?;
+                        }
+                        Ok(row.residual)
+                    }),
+                    Err(e) => Err(e),
+                }
             };
             streams = vec![vec![resolved]];
         } else {
@@ -1114,26 +1126,46 @@ impl Qwen4 {
                     }
                 }
                 routed.sort_by_key(|entry| entry.0);
-                // The fallback SwiGLU grids still take at most eight inputs per expert.
-                for group in routed.chunk_by_mut(|a, b| a.0 == b.0).flat_map(|g| g.chunks_mut(Self::BATCH_TOKENS)) {
+                // Prefer GPU resident MoE replay (up to 16 tokens matching `routed_span`)
+                // after materializing missing experts so cold misses match warm hits bit-for-bit.
+                for group in routed.chunk_by_mut(|a, b| a.0 == b.0).flat_map(|g| g.chunks_mut(16)) {
                     let mlp = &rows[0].0.layers[group[0].0].block.mlp;
-                    let inputs: Vec<_> = group.iter().map(|(_, _, _, row)| row).collect();
-                    // Retry only stateless expert work on a group failure.
-                    let outputs: Vec<_> = match mlp.selected(c, &inputs) {
-                        Ok(values) => values.into_iter().map(Ok).collect(),
-                        Err(e) if inputs.len() == 1 => vec![Err(e)],
-                        Err(_) => inputs.iter().map(|&row| mlp.selected(c, &[row])
-                            .and_then(|mut v| v.pop().ok_or("missing expert result".into()))).collect(),
-                    };
-                    for ((_, r, t, row), output) in group.iter_mut().zip(outputs) {
-                        streams[*r][*t] = output.and_then(|x| {
-                            if row.selection.is_some() {
-                                math::inject_scaled(&mut row.residual, &x, &row.inject)?;
-                            } else {
-                                inject(&mut row.residual, &x, &row.inject)?;
+                    let mut row_refs: Vec<&mut RoutedInput> = group.iter_mut().map(|(_, _, _, row)| row).collect();
+                    match mlp.recover_resident(c, &mut row_refs) {
+                        Ok(true) => {
+                            for (_, r, t, row) in group.iter_mut() {
+                                streams[*r][*t] = Ok(std::mem::take(&mut row.residual));
                             }
-                            Ok(std::mem::take(&mut row.residual))
-                        });
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            for (_, r, t, _) in group.iter_mut() {
+                                streams[*r][*t] = Err(e.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    // The fallback SwiGLU grids still take at most eight inputs per expert.
+                    for sub in group.chunks_mut(Self::BATCH_TOKENS) {
+                        let inputs: Vec<_> = sub.iter().map(|(_, _, _, row)| row).collect();
+                        // Retry only stateless expert work on a group failure.
+                        let outputs: Vec<_> = match mlp.selected(c, &inputs) {
+                            Ok(values) => values.into_iter().map(Ok).collect(),
+                            Err(e) if inputs.len() == 1 => vec![Err(e)],
+                            Err(_) => inputs.iter().map(|&row| mlp.selected(c, &[row])
+                                .and_then(|mut v| v.pop().ok_or("missing expert result".into()))).collect(),
+                        };
+                        for ((_, r, t, row), output) in sub.iter_mut().zip(outputs) {
+                            streams[*r][*t] = output.and_then(|x| {
+                                if row.selection.is_some() {
+                                    math::inject_scaled(&mut row.residual, &x, &row.inject)?;
+                                } else {
+                                    inject(&mut row.residual, &x, &row.inject)?;
+                                }
+                                Ok(std::mem::take(&mut row.residual))
+                            });
+                        }
                     }
                 }
                 if handled.iter().all(|&b| b) { continue; }

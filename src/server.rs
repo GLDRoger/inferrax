@@ -4518,13 +4518,18 @@ impl Server {
                 };
                 let mut prewarm_planes = model.prewarmable_expert_planes();
                 let mut prewarm_cursor = (0usize, 0usize);
+                let mut file_cache_released = false;
                 loop {
                     let cmds = if sched.is_empty() && prewarm_planes.is_empty() {
-                        // Idle: packed weights live in Metal buffers; drop clean
-                        // mmap file-cache pages so they don't sit in Cached Files.
-                        model.release_file_cache();
-                        if let Some(d) = draft.as_ref() {
-                            d.release_file_cache();
+                        // Idle once after startup/prewarm: packed weights live in Metal
+                        // buffers; drop clean mmap file-cache pages once so they don't sit
+                        // in Cached Files without re-evicting hot mmap tables between turns.
+                        if !file_cache_released {
+                            model.release_file_cache();
+                            if let Some(d) = draft.as_ref() {
+                                d.release_file_cache();
+                            }
+                            file_cache_released = true;
                         }
                         q_thread.wait_and_drain()
                     } else {

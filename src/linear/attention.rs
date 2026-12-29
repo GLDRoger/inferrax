@@ -595,6 +595,19 @@ unsafe extern "C" {
         handle: *mut c_void, tail: *mut FinalTail, inputs: *const *const f32,
         count: usize, error: *mut c_char, capacity: usize,
     ) -> bool;
+    fn emlx_resident_moe_recover(
+        handle: *mut c_void,
+        cache: *mut CachedExperts,
+        shared_gate_proj: *const NativeProjection,
+        count: usize,
+        inject_ready: bool,
+        xs: *const *const f32,
+        logits: *const *const f32,
+        injects: *const *const f32,
+        residuals: *const *mut f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
     fn emlx_attention_spare(handle: *mut c_void, memory: *mut c_void) -> *mut c_void;
     fn emlx_attention_destroy(memory: *mut c_void);
     fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
@@ -650,6 +663,103 @@ pub(crate) fn final_mixer(gpu: &Linear, spec: &FinalSpec<'_>, streams: &[&[f32]]
     if !ok { return Err(metal_error(&error)); }
     if !tail.completed || !all_finite(&hidden) { return Ok(None); }
     Ok(Some(hidden.chunks_exact(width).map(|c| c.to_vec()).collect()))
+}
+
+/// Re-run only the resident MoE + hyperconnection combine stage on GPU after
+/// cold-missed experts have been materialized into slabbed Metal storage.
+pub(crate) fn resident_moe_recover(
+    gpu: &Linear,
+    experts: &ResidentExperts<'_>,
+    extra_resources: &[*mut c_void],
+    shared_gate: &NativeProjection,
+    rows: &mut [&mut RoutedInput],
+) -> Result<bool, String> {
+    let count = rows.len();
+    if count == 0 || count > 16 || experts.hidden == 0 || experts.k == 0 || experts.k > 8 {
+        return Ok(false);
+    }
+    let width = rows[0].x.len();
+    let num_experts = rows[0].logits.len();
+    if width == 0 || !width.is_multiple_of(256) || num_experts == 0 || num_experts > 256 {
+        return Ok(false);
+    }
+    let inject_ready = rows[0].selection.is_some();
+    for row in rows.iter() {
+        if row.selection.is_some() != inject_ready
+            || row.x.len() != width
+            || row.logits.len() != num_experts
+            || row.residual.len() != 4 * width
+            || !all_finite(&row.x)
+            || !all_finite(&row.logits)
+            || !all_finite(&row.inject)
+            || !all_finite(&row.residual)
+        {
+            return Ok(false);
+        }
+    }
+    let mut resources: Vec<*mut c_void> = Vec::with_capacity(experts.resources.len() + extra_resources.len());
+    resources.extend_from_slice(&experts.resources);
+    resources.extend_from_slice(extra_resources);
+    let mut cache = CachedExperts {
+        shape: [
+            width as u32,
+            experts.hidden as u32,
+            num_experts as u32,
+            experts.k as u32,
+            u32::from(experts.normalize),
+            experts.flags,
+        ],
+        addrs: if experts.addrs.is_empty() {
+            ptr::null()
+        } else {
+            experts.addrs.as_ptr().cast()
+        },
+        table_buf: experts.table_buf.as_ref().map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
+        resources: if resources.is_empty() { ptr::null() } else { resources.as_ptr() },
+        resource_count: resources.len(),
+        ids: ptr::null_mut(),
+        scores: ptr::null_mut(),
+        selected: false,
+        completed: false,
+    };
+    let mut xs = [ptr::null(); 16];
+    let mut logits = [ptr::null(); 16];
+    let mut injects = [ptr::null(); 16];
+    let mut residuals = [ptr::null_mut(); 16];
+    for (i, row) in rows.iter_mut().enumerate() {
+        xs[i] = row.x.as_ptr();
+        logits[i] = row.logits.as_ptr();
+        injects[i] = row.inject.as_ptr();
+        residuals[i] = row.residual.as_mut_ptr();
+    }
+    let mut error = [0_u8; 4096];
+    // SAFETY: all input/output slices, `cache`, `resources`, and `shared_gate` remain live
+    // until `emlx_resident_moe_recover` finishes synchronizing with the GPU.
+    let ok = unsafe {
+        emlx_resident_moe_recover(
+            gpu.handle.as_ptr(),
+            &mut cache,
+            shared_gate,
+            count,
+            inject_ready,
+            xs.as_ptr(),
+            logits.as_ptr(),
+            injects.as_ptr(),
+            residuals.as_ptr(),
+            error.as_mut_ptr().cast(),
+            error.len(),
+        )
+    };
+    if !ok {
+        if error[0] != 0 {
+            return Err(metal_error(&error));
+        }
+        return Ok(false);
+    }
+    if !cache.completed || !rows.iter().all(|r| all_finite(&r.residual)) {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 impl State {

@@ -100,7 +100,8 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                           id<MTLComputeCommandEncoder> *encoder_ref, ProfCtx *prof,
                           CachedExperts *cache, const RoutePlan *route,
                           const SharedGate4 *shared_gate, id<MTLResource> shared_buf,
-                          bool defer_combine, bool x_h_ready, size_t count, size_t stop, ExpertPlan *p) {
+                          bool defer_combine, bool x_h_ready, size_t count, size_t stop,
+                          size_t inject_select_off, ExpertPlan *p) {
     if (prof && prof->detailed) prof_stage(prof, command, encoder_ref, ProfMoeSelect);
     id<MTLComputeCommandEncoder> encoder = *encoder_ref;
     if (@available(macOS 13.0, *)) {
@@ -138,7 +139,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     [encoder setBuffer:staging offset:p->scores atIndex:5];
     [encoder setBuffer:staging offset:p->status atIndex:6];
     [encoder setBuffer:staging offset:stop atIndex:7];
-    [encoder setBuffer:staging offset:route->jobs[3].result atIndex:8];
+    [encoder setBuffer:staging offset:inject_select_off atIndex:8];
     [encoder setBuffer:staging offset:p->selected atIndex:9];
     bool fast_sel = s.experts == 256 && s.k <= 8 && count >= 1;
     bool fused_sel_match = fast_sel && s.hidden && count >= 2 && count <= 16 &&
@@ -516,4 +517,136 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
     }
     linear->batched_dispatches += 2;
     return true;
+}
+
+// Re-run only the resident MoE + hyperconnection combine stage on GPU after the host
+// materializes cold-missed experts into slabbed Metal memory, guaranteeing bit-exact
+// parity between cold misses and warm resident hits.
+bool emlx_resident_moe_recover(void *handle, CachedExperts *cache,
+                               const Projection *shared_gate_proj,
+                               size_t count,
+                               bool inject_ready,
+                               const float *const *xs,
+                               const float *const *logits,
+                               const float *const *injects,
+                               float *const *residuals,
+                               char *error, size_t capacity) {
+    @autoreleasepool {
+        if (!handle || !cache || !shared_gate_proj || !shared_gate_proj->packed ||
+            !xs || !logits || !injects || !residuals || count == 0 || count > 16) {
+            return false;
+        }
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        ResidentMoE s = cache->shape;
+        if (!s.hidden || !s.width || !s.experts || !s.k) return false;
+        if (shared_gate_proj->rows != 1 || shared_gate_proj->layout.cols != s.width) return false;
+
+        id<MTLBuffer> staging = linear->staging;
+        uint8_t *storage = staging.contents;
+        size_t limit = staging.length;
+        size_t top = limit;
+        size_t cursor = 0;
+
+        RoutePlan route;
+        memset(&route, 0, sizeof(route));
+        size_t stop = 0, mixed_h_stage = 0, inject_scratch = 0;
+        if (!region(&cursor, 1, sizeof(uint32_t), limit, &stop) ||
+            !region(&cursor, (size_t)s.width * 4u, count * sizeof(float), limit, &route.streams) ||
+            !region(&cursor, 4u, count * sizeof(float), limit, &route.jobs[3].result) ||
+            !region(&cursor, 4u, count * sizeof(float), limit, &inject_scratch) ||
+            !region(&cursor, s.width, count * sizeof(float), limit, &route.jobs[6].input) ||
+            !region(&cursor, s.experts, count * sizeof(float), limit, &route.jobs[6].result)) {
+            return false;
+        }
+        bool x_h_ready = (s.width == 2048u && count >= 2 && count <= 16 &&
+                          linear->nax_scratch != nil &&
+                          linear->nax_scratch.length >= 327680u + count * (size_t)s.width * sizeof(uint16_t));
+        if (x_h_ready && !region(&cursor, s.width, count * sizeof(uint16_t), limit, &mixed_h_stage)) {
+            x_h_ready = false;
+        }
+        if (!scratch_projection(shared_gate_proj, count, &top, &route.jobs[7])) {
+            return false;
+        }
+        limit = MIN(limit, top);
+        if (cursor > limit) return false;
+        route.jobs[7].input = route.jobs[6].input;
+
+        ExpertPlan experts;
+        memset(&experts, 0, sizeof(experts));
+        if (!plan_cached(cache, count, cursor, limit, &top, &experts)) {
+            return false;
+        }
+
+        *(uint32_t *)(storage + stop) = 0u;
+        memset(storage + inject_scratch, 0, count * 4u * sizeof(float));
+        size_t res_bytes = (size_t)s.width * 4u * sizeof(float);
+        size_t x_bytes = (size_t)s.width * sizeof(float);
+        size_t logit_bytes = (size_t)s.experts * sizeof(float);
+        for (size_t t = 0; t < count; ++t) {
+            memcpy(storage + route.streams + t * res_bytes, residuals[t], res_bytes);
+            memcpy(storage + route.jobs[3].result + t * 4u * sizeof(float), injects[t], 4u * sizeof(float));
+            memcpy(storage + route.jobs[6].input + t * x_bytes, xs[t], x_bytes);
+            memcpy(storage + route.jobs[6].result + t * logit_bytes, logits[t], logit_bytes);
+        }
+
+        id<MTLCommandBuffer> command = sync_command_buffer(linear->queue);
+        if (!command) {
+            report(error, capacity, @"Could not create Metal resident MoE recovery command");
+            return false;
+        }
+        if (x_h_ready) {
+            __fp16 *mh = (__fp16 *)(storage + mixed_h_stage);
+            for (size_t t = 0; t < count; ++t) {
+                const float *src = xs[t];
+                for (size_t j = 0; j < s.width; ++j) mh[t * (size_t)s.width + j] = (__fp16)src[j];
+            }
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            if (!blit) {
+                report(error, capacity, @"Could not create Metal blit encoder");
+                return false;
+            }
+            [blit copyFromBuffer:staging sourceOffset:mixed_h_stage
+                        toBuffer:linear->nax_scratch destinationOffset:327680u
+                            size:count * (size_t)s.width * sizeof(uint16_t)];
+            [blit endEncoding];
+        }
+        bool use_serial = (count == 1 && !linear->has_metal40);
+        id<MTLComputeCommandEncoder> encoder = use_serial
+            ? [command computeCommandEncoder]
+            : [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!encoder) {
+            report(error, capacity, @"Could not create Metal resident MoE recovery encoder");
+            return false;
+        }
+        SharedGate4 shared_gate = {0};
+        id<MTLResource> __unsafe_unretained shared_buf = nil;
+        bool fuse_shared = (encoder.dispatchType == MTLDispatchTypeSerial) &&
+            count >= 1 && s.experts == 256 && s.k <= 8 &&
+            build_shared_gate4(linear, shared_gate_proj, &route.jobs[7], s.width, &shared_gate, &shared_buf);
+        if (!fuse_shared) {
+            project(linear, encoder, shared_gate_proj, route.jobs[7], 0, shared_gate_proj->rows, count);
+            staging_barrier(linear, encoder);
+        }
+        size_t inject_sel_off = inject_ready ? inject_scratch : route.jobs[3].result;
+        bool encoded = encode_cached(linear, command, &encoder, NULL, cache, &route,
+                                     fuse_shared ? &shared_gate : NULL, shared_buf,
+                                     false, x_h_ready, count, stop, inject_sel_off, &experts);
+        [encoder endEncoding];
+        if (!encoded) {
+            return false;
+        }
+        if (!complete(linear, command, error, capacity)) {
+            return false;
+        }
+        uint32_t status = *(uint32_t *)(storage + experts.status);
+        uint32_t err_bits = (status >> 1) | *(uint32_t *)(storage + experts.status + sizeof(uint32_t));
+        cache->completed = (status == 0 && err_bits == 0);
+        if (!cache->completed) {
+            return false;
+        }
+        for (size_t t = 0; t < count; ++t) {
+            memcpy(residuals[t], storage + route.streams + t * res_bytes, res_bytes);
+        }
+        return true;
+    }
 }

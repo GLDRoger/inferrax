@@ -663,17 +663,24 @@ impl Qwen4Mtp {
                 } else {
                     let mlp = &self.layers[i + advanced - 1].block.mlp;
                     let mut rows_mut = batch;
-                    for (t_base, chunk) in rows_mut.chunks_mut(super::Qwen4::BATCH_TOKENS).enumerate() {
-                        let inputs: Vec<_> = chunk.iter().collect();
-                        let outputs = mlp.selected(c, &inputs)?;
-                        for (j, (row, x)) in chunk.iter_mut().zip(outputs).enumerate() {
-                            if row.selection.is_some() {
-                                inject_scaled(&mut row.residual, &x, &row.inject)?;
-                            } else {
-                                inject(&mut row.residual, &x, &row.inject)?;
+                    let mut row_refs: Vec<&mut crate::linear::attention::RoutedInput> = rows_mut.iter_mut().collect();
+                    if mlp.recover_resident(c, &mut row_refs)? {
+                        for (dst, row) in streams.iter_mut().zip(rows_mut) {
+                            *dst = row.residual;
+                        }
+                    } else {
+                        for (t_base, chunk) in rows_mut.chunks_mut(super::Qwen4::BATCH_TOKENS).enumerate() {
+                            let inputs: Vec<_> = chunk.iter().collect();
+                            let outputs = mlp.selected(c, &inputs)?;
+                            for (j, (row, x)) in chunk.iter_mut().zip(outputs).enumerate() {
+                                if row.selection.is_some() {
+                                    inject_scaled(&mut row.residual, &x, &row.inject)?;
+                                } else {
+                                    inject(&mut row.residual, &x, &row.inject)?;
+                                }
+                                streams[t_base * super::Qwen4::BATCH_TOKENS + j] =
+                                    std::mem::take(&mut row.residual);
                             }
-                            streams[t_base * super::Qwen4::BATCH_TOKENS + j] =
-                                std::mem::take(&mut row.residual);
                         }
                     }
                 }
