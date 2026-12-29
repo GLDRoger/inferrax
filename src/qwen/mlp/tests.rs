@@ -3,6 +3,33 @@ use serde_json::json;
 use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
 #[test]
+fn resident_layout_and_plane_lengths_agree_for_gate_up_and_down() {
+    let q8 = (8, 64);
+    let q4 = (4, 64);
+    for (planes, flags, gu, dn) in [
+        ([q4; 3], 0, 589_824, 589_824),
+        ([(4, 32); 3], 1, 655_360, 655_360),
+        ([q4, q4, (5, 64)], 4, 589_824, 720_896),
+        ([q8; 3], 8, 1_114_112, 1_114_112),
+    ] {
+        assert_eq!(resident_layout(planes), Some(flags));
+        for shared in [0, 2] {
+            assert_eq!(resident_plane_bytes(2048, 512, flags | shared), Some((gu, dn)));
+        }
+    }
+    for other in [q4, (8, 128), (8, 32), (5, 64)] {
+        for j in 0..3 {
+            let mut planes = [q8; 3];
+            planes[j] = other;
+            assert_eq!(resident_layout(planes), None);
+        }
+    }
+    assert_eq!(resident_plane_bytes(2048, 512, 8 | 4), None);
+    assert_eq!(resident_plane_bytes(2048, 512, 8 | 1), None);
+    assert_eq!(resident_plane_bytes(2048, 4_194_304, 8), None);
+}
+
+#[test]
 fn resident_handle_table_keeps_expert_order_and_clears_incomplete_triples() {
     let experts = 256;
     let triple = |id| [Some(3 * id), Some(3 * id + 1), Some(3 * id + 2)];

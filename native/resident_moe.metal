@@ -2356,8 +2356,122 @@ kernel void resident_combine(constant ResidentMoE &s [[buffer(0)]],
 // Flexible mixed-quant resident MoE kernels (flags != 0):
 //   flags bit 0: routed experts are 4-bit group-32 BF16 (else 4-bit group-64 BF16)
 //   flags bit 1: shared expert is 8-bit group-64 BF16 (else 4-bit group-64 BF16)
+//   flags bit 2: routed down projection is 5-bit group-64 BF16
+//   flags bit 3: routed gate, up and down are all 8-bit group-64 BF16
 // Keeps flags == 0 hot kernels completely untouched with zero overhead.
 // ---------------------------------------------------------------------------
+
+// Shared and routed Q8 planes have the same [bytes | BF16 scales | BF16 biases]
+// layout. Grouping slots by expert lets one SIMD reuse a decoded row across up
+// to four verification tokens for both gate+up+SiLU and paired down projections.
+inline bool resident_plane_q8(uint flags, bool is_shared) {
+    return (flags & (is_shared ? 2u : 8u)) != 0u;
+}
+
+// Match the uncached AffineByteK4 projection on Qwen4. Its half-precision
+// dot and four independent K reductions matter near router top-k ties.
+inline bool resident_match_q8_k4(constant ResidentMoE &s) {
+    return (s.flags & 8u) != 0u && s.width == 2048u && s.hidden == 512u;
+}
+
+template <uint N>
+inline void resident_q8_gu_k4_partial(ResidentPlane plane, device const float *x,
+                                      thread const uint (&tokens)[N], uint row,
+                                      uint lane, uint part, thread float (&sum)[N][2]) {
+    constexpr uint cols = 2048u, elems = cols * 512u;
+    auto u = reinterpret_cast<device const uchar *>(plane.up);
+    auto g = reinterpret_cast<device const uchar *>(plane.gate);
+    auto us = reinterpret_cast<device const ushort *>(u + elems);
+    auto gs = reinterpret_cast<device const ushort *>(g + elems);
+    Seq8Row up = seq8_row(u, us, us + elems / 64u, cols, row);
+    Seq8Row gate = seq8_row(g, gs, gs + elems / 64u, cols, row);
+    auto x4 = reinterpret_cast<device const float4 *>(x);
+    uint start = part * 512u;
+    for (uint col = start; col < start + 512u; col += 256u) {
+        uint wi = (col >> 3) + lane, gi = (col >> 6) + (lane >> 3);
+        uint2 pu = up.words[wi], pg = gate.words[wi];
+        half usc = half(unpack_bf16_1(up.scales[gi])), ubi = half(unpack_bf16_1(up.biases[gi]));
+        half gsc = half(unpack_bf16_1(gate.scales[gi])), gbi = half(unpack_bf16_1(gate.biases[gi]));
+        half4 ua = fma(half4(as_type<uchar4>(pu.x)), usc, ubi);
+        half4 ub = fma(half4(as_type<uchar4>(pu.y)), usc, ubi);
+        half4 ga = fma(half4(as_type<uchar4>(pg.x)), gsc, gbi);
+        half4 gb = fma(half4(as_type<uchar4>(pg.y)), gsc, gbi);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            ulong off = ulong(tokens[i]) * (cols / 4u) + (col >> 2) + lane * 2u;
+            half4 xa = half4(x4[off]);
+            half4 xb = half4(x4[off + 1u]);
+            sum[i][0] += float(dot(ua, xa) + dot(ub, xb));
+            sum[i][1] += float(dot(ga, xa) + dot(gb, xb));
+        }
+    }
+}
+
+// One threadgroup per output row, one SIMD per K segment. The two-level
+// reduction order is the same as AffineByteK4 and the one-SIMD Flex path.
+template <uint N>
+inline void resident_q8_gu_finish(constant ResidentMoE &s, device float *y,
+                                  device atomic_uint *invalid, uint row, uint lane, uint sg,
+                                  thread const uint (&slots)[N], thread const float (&sum)[N][2],
+                                  threadgroup float (*partials)[4][2]) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        float vu = simd_sum(sum[i][0]), vg = simd_sum(sum[i][1]);
+        if (lane == 0u) { partials[sg][i][0] = vu; partials[sg][i][1] = vg; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < N) {
+        float up   = (partials[0][lane][0] + partials[1][lane][0]) + (partials[2][lane][0] + partials[3][lane][0]);
+        float gate = (partials[0][lane][1] + partials[1][lane][1]) + (partials[2][lane][1] + partials[3][lane][1]);
+        float v = finish_row(gate, 1.0f) * up;
+        bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
+        uint slot = slots[lane];
+        if (bad) resident_error(invalid, 1u << (slot / (s.k + 1u)));
+        y[ulong(slot) * s.hidden + row] = bad ? 0.0f : v;
+    }
+}
+
+// Qwen4 2048 x 512, all experts Q8 g64. The match owner computes a row
+// for up to four tokens reusing its expert. A slot denotes a token/rank
+// pair, so matches for the same expert need not have the same rank.
+template <uint N>
+inline void resident_q8_gu_match(constant ResidentMoE &s, ResidentPlane plane,
+                                 constant uint *matches, device const float *x,
+                                 device float *y, device atomic_uint *invalid,
+                                 uint2 group, uint lane, uint sg,
+                                 threadgroup float (*partials)[4][2]) {
+    uint slots[N], tokens[N];
+    slots[0] = group.y;
+    #pragma clang loop unroll(full)
+    for (uint i = 1; i < N; ++i) slots[i] = matches[slots[i - 1u]] & 255u;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) tokens[i] = slots[i] / (s.k + 1u);
+    float sum[N][2] = {};
+    resident_q8_gu_k4_partial<N>(plane, x, tokens, group.x, lane, sg, sum);
+    resident_q8_gu_finish<N>(s, y, invalid, group.x, lane, sg, slots, sum, partials);
+}
+
+kernel void resident_gate_up_q8_k4(constant ResidentMoE &s [[buffer(0)]],
+                                   constant ResidentPlane *selected [[buffer(1)]],
+                                   constant uint *matches [[buffer(2)]],
+                                   device const float *x [[buffer(3)]], device float *y [[buffer(4)]],
+                                   constant uint &stop [[buffer(5)]],
+                                   constant uint &mode [[buffer(6)]],
+                                   device atomic_uint *invalid [[buffer(7)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partials[4][4][2];
+    // All exits are uniform across the four SIMDs before the barrier.
+    if (stop || ((mode & 1u) && group.y % (s.k + 1u) == 0u)) return;
+    uint n = (mode & 2u) ? matches[group.y] >> 8 : 1u;
+    if (!n) return;
+    ResidentPlane plane = selected[group.y];
+    if (n == 1u) resident_q8_gu_match<1>(s, plane, matches, x, y, invalid, group, lane, sg, partials);
+    else if (n == 2u) resident_q8_gu_match<2>(s, plane, matches, x, y, invalid, group, lane, sg, partials);
+    else if (n == 3u) resident_q8_gu_match<3>(s, plane, matches, x, y, invalid, group, lane, sg, partials);
+    else resident_q8_gu_match<4>(s, plane, matches, x, y, invalid, group, lane, sg, partials);
+}
 
 // Parallel 4-SIMD-per-row 8-bit group-64 BF16 shared expert gate+up+SiLU,
 // overlapped concurrently with top-k router selection for count = 1..16.
@@ -2382,7 +2496,11 @@ inline void resident_shared_gu_q8_impl(constant ResidentMoE &s, ResidentPlane pl
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x) + ulong(first_tok) * cols4;
 
     float sum[N][2] = {};
-    for (uint col = start; col < start + chunk; col += 256u) {
+    if (resident_match_q8_k4(s)) {
+        uint tokens[N];
+        for (uint i = 0; i < N; ++i) tokens[i] = first_tok + i;
+        resident_q8_gu_k4_partial<N>(plane, x, tokens, row, lane, sg, sum);
+    } else for (uint col = start; col < start + chunk; col += 256u) {
         uint c4 = (col >> 2) + lane * 2u;
         uint gi = (col >> 6) + lg;
         uchar4 ua = uw4[c4], ub = uw4[c4 + 1u];
@@ -2399,22 +2517,9 @@ inline void resident_shared_gu_q8_impl(constant ResidentMoE &s, ResidentPlane pl
             sum[i][1] += dot(wga, xa) + dot(wgb, xb);
         }
     }
-    #pragma clang loop unroll(full)
-    for (uint i = 0; i < N; ++i) {
-        float vu = simd_sum(sum[i][0]), vg = simd_sum(sum[i][1]);
-        if (lane == 0u) { partials[sg][i][0] = vu; partials[sg][i][1] = vg; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < N) {
-        float up   = (partials[0][lane][0] + partials[1][lane][0]) + (partials[2][lane][0] + partials[3][lane][0]);
-        float gate = (partials[0][lane][1] + partials[1][lane][1]) + (partials[2][lane][1] + partials[3][lane][1]);
-        float v = finish_row(gate, 1.0f) * up;
-        bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
-        uint tok = first_tok + lane;
-        if (bad) resident_error(invalid, 1u << tok);
-        ulong slot = ulong(tok) * (s.k + 1u);
-        y[slot * s.hidden + row] = bad ? 0.0f : v;
-    }
+    uint slots[N];
+    for (uint i = 0; i < N; ++i) slots[i] = (first_tok + i) * (s.k + 1u);
+    resident_q8_gu_finish<N>(s, y, invalid, row, lane, sg, slots, sum, partials);
 }
 
 kernel void resident_shared_gate_up_q8(constant ResidentMoE &s [[buffer(0)]],
@@ -2454,7 +2559,27 @@ inline void resident_gate_up_flex_n(constant ResidentMoE &s, ResidentPlane plane
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
     float sum[N][2] = {};
 
-    if (use_q8) {
+    bool k4 = use_q8 && resident_match_q8_k4(s);
+    if (k4) {
+        // The flex grid assigns one SIMD per row. Reproduce the reference
+        // four-SIMD reduction locally, with no extra dispatch or barrier.
+        float partial[4][N][2] = {};
+        #pragma clang loop unroll(full)
+        for (uint p = 0; p < 4u; ++p) {
+            resident_q8_gu_k4_partial<N>(plane, x, tokens, row, lane, p, partial[p]);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                partial[p][i][0] = simd_sum(partial[p][i][0]);
+                partial[p][i][1] = simd_sum(partial[p][i][1]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            for (uint j = 0; j < 2; ++j)
+                sum[i][j] = (partial[0][i][j] + partial[1][i][j]) +
+                            (partial[2][i][j] + partial[3][i][j]);
+        }
+    } else if (use_q8) {
         uint lg = lane >> 3;
         ulong ps = s.width >> 6;
         device const uchar4 *uw4 = reinterpret_cast<device const uchar4 *>(plane.up) + ulong(row) * cols4;
@@ -2564,7 +2689,8 @@ inline void resident_gate_up_flex_n(constant ResidentMoE &s, ResidentPlane plane
     }
     #pragma clang loop unroll(full)
     for (uint i = 0; i < N; ++i) {
-        float up = simd_sum(sum[i][0]), gate = simd_sum(sum[i][1]);
+        float up = k4 ? sum[i][0] : simd_sum(sum[i][0]);
+        float gate = k4 ? sum[i][1] : simd_sum(sum[i][1]);
         if (lane == 0u) {
             float v = finish_row(gate, 1.0f) * up;
             bool bad = !isfinite(up) || !isfinite(gate) || !isfinite(v);
@@ -2589,7 +2715,7 @@ kernel void resident_gate_up_flex(constant ResidentMoE &s [[buffer(0)]],
     uint row = pos.x / 32u;
     if (row >= s.hidden) return;
     ResidentPlane plane = selected[pos.y];
-    bool use_q8 = is_shared && ((s.flags & 2u) != 0u);
+    bool use_q8 = resident_plane_q8(s.flags, is_shared);
     bool use_g32 = !is_shared && ((s.flags & 1u) != 0u);
     if (!(mode & 2u)) {
         uint slots[1] = {pos.y};
@@ -2740,7 +2866,7 @@ kernel void resident_down_flex(constant ResidentMoE &s [[buffer(0)]],
     if (row_pair * 2u >= s.width) return;
     bool is_shared = (pos.y % (s.k + 1u) == 0u);
     ResidentPlane plane = selected[pos.y];
-    bool use_q8 = is_shared && ((s.flags & 2u) != 0u);
+    bool use_q8 = resident_plane_q8(s.flags, is_shared);
     bool use_g32 = !is_shared && ((s.flags & 1u) != 0u);
     bool use_q5 = !is_shared && ((s.flags & 4u) != 0u);
     if (!use_matches) {

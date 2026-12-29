@@ -10,7 +10,7 @@ use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 struct Fixture(PathBuf);
 
 #[derive(Clone, Copy)]
-enum PackedPlanes { Standard, GateOverflow, Distinct, DownOverflow, AttentionOverflow, Mixer, MixerOverflow }
+enum PackedPlanes { Standard, GateOverflow, Distinct, DistinctQ8, DownOverflow, AttentionOverflow, Mixer, MixerOverflow }
 
 #[derive(Default)]
 struct Shard {
@@ -43,9 +43,11 @@ impl Shard {
         self.add(name, "I64", &[values.len()], &values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
     }
 
-    fn distinct_planes(&mut self, base: &str, n: usize, projection: usize, overflow: bool) {
+    fn distinct_planes(&mut self, base: &str, n: usize, projection: usize, kind: PackedPlanes) {
         // Rectangular SwiGLU also exposes a swapped input/output stride on down.
         let (rows, cols) = if projection == 2 { (256, 512) } else { (512, 256) };
+        let q8 = matches!(kind, PackedPlanes::DistinctQ8);
+        let row_bytes = if q8 { cols } else { cols / 2 };
         let shape = |width| if n == 4 { vec![n, rows, width] } else { vec![rows, width] };
         let mut codes = Vec::new();
         let mut scales = Vec::new();
@@ -54,11 +56,13 @@ impl Shard {
             // Shared is a fifth expert, not a copy of switch_mlp[0].
             let id = if n == 1 { 4 } else { plane };
             let tag = 5 * projection + id;
-            codes.extend((0..rows * cols / 2).map(|i| (i * 13 + i / 27 + tag * 37) as u8));
+            codes.extend((0..rows * row_bytes).map(|i| (i * 13 + i / 27 + tag * 37) as u8));
             for group in 0..rows * cols / 64 {
-                let mut scale = 0x3b00 + 24 * projection + 4 * id + group % 4;
+                // A four-step BF16 exponent shift compensates for the extra four code bits.
+                let base_scale = if q8 { 0x3900 } else { 0x3b00 };
+                let mut scale = base_scale + 24 * projection + 4 * id + group % 4;
                 let bias = 0xbc50 + 34 * projection + 6 * id + group % 5;
-                if overflow && projection == 2 && id == 0 {
+                if matches!(kind, PackedPlanes::DownOverflow) && projection == 2 && id == 0 {
                     // Even 15 * 2^123 is finite; only the down dot product overflows.
                     scale = 0x7d00;
                 }
@@ -66,7 +70,7 @@ impl Shard {
                 biases.extend((bias as u16).to_le_bytes());
             }
         }
-        self.add(&format!("{base}.weight"), "U32", &shape(cols / 8), &codes);
+        self.add(&format!("{base}.weight"), "U32", &shape(row_bytes / 4), &codes);
         self.add(&format!("{base}.scales"), "BF16", &shape(cols / 64), &scales);
         self.add(&format!("{base}.biases"), "BF16", &shape(cols / 64), &biases);
     }
@@ -106,7 +110,8 @@ impl Fixture {
             t["linear_value_head_dim"] = json!(2);
             t["linear_conv_kernel_dim"] = json!(2);
         }
-        cfg["quantization"] = json!({"bits":4,"group_size":64,"mode":"affine"});
+        let bits = if matches!(planes, PackedPlanes::DistinctQ8) { 8 } else { 4 };
+        cfg["quantization"] = json!({"bits":bits,"group_size":64,"mode":"affine"});
         fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
         let mut s = Shard { extra_layers: depth - 2, ..Shard::default() };
         let row: Vec<_> = (0..256).map(|i| (i % 7 + 1) as f32 * 0.2).collect();
@@ -171,8 +176,8 @@ impl Fixture {
         for (prefix, n) in [("switch_mlp", 4), ("shared_expert", 1)] {
             for (projection, name) in ["gate", "up", "down"].into_iter().enumerate() {
                 let base = format!("{layer}.mlp.{prefix}.{name}_proj");
-                if matches!(planes, PackedPlanes::Distinct | PackedPlanes::DownOverflow) {
-                    s.distinct_planes(&base, n, projection, matches!(planes, PackedPlanes::DownOverflow));
+                if matches!(planes, PackedPlanes::Distinct | PackedPlanes::DistinctQ8 | PackedPlanes::DownOverflow) {
+                    s.distinct_planes(&base, n, projection, planes);
                     continue;
                 }
                 let shape = |cols| if n == 4 { vec![n,256,cols] } else { vec![256,cols] };
@@ -686,6 +691,57 @@ fn qwen4_resident_distinct_expert_planes_match_cold_tiles_and_singletons() {
         assert_eq!(serial_prompt(&mut c.decoder().unwrap(), tokens), cold, "singletons: {tokens:?}");
         assert_eq!(c.expert_stats().unwrap().bytes_read, reads, "tokens={tokens:?}");
     }
+}
+
+#[test]
+fn qwen4_resident_moe_q8_g64_matches_unfused_logits_and_tree() {
+    let fixture = Fixture::packed_depth(true, PackedPlanes::DistinctQ8, 2);
+    let mut unfused = fixture.open();
+    unfused.set_shared_cache_bytes(4 << 20);
+    unfused.set_kv_fp16(true);
+    // No expert table on the oracle, so it cannot call resident MoE.
+    let mut fused = fixture.open();
+    fused.set_shared_cache_bytes(4 << 20);
+    fused.set_expert_cache_bytes(4 << 20).unwrap();
+    fused.set_kv_fp16(true);
+    let tokens = [0, 1, 1, 0, 1, 1, 1, 0];
+    fused.decoder().unwrap().advance(&tokens).unwrap();
+    let reads = fused.expert_stats().unwrap().bytes_read;
+    // Two layers, three selected experts, three projections, 64 codes + 2 BF16 per group.
+    assert_eq!(reads, 2 * 3 * 3 * 256 * 512 * 68 / 64);
+    let close = |got: &[f32], want: &[f32]| {
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() <= 2e-5 * (1. + b.abs()), "q8 logits: {got:?} vs {want:?}");
+        }
+    };
+    let mut oracle = unfused.decoder().unwrap();
+    for i in 0..tokens.len() {
+        let want = oracle.step(tokens[i]).unwrap();
+        let mut decoder = fused.decoder().unwrap();
+        let before = fused.metal_waits();
+        let got = decoder.prefill(&tokens[..=i]).unwrap();
+        assert_eq!(fused.metal_waits() - before, 2, "q8 span {} fell back", i + 1);
+        close(&got, &want);
+    }
+
+    // Seven draft nodes, including a sibling off the accepted path. Check the
+    // accepted path, the bonus token and the next logits after state repair.
+    let mut decoder = fused.decoder().unwrap();
+    let anchor = decoder.greedy(&tokens).unwrap();
+    let mut next = anchor;
+    let mut expected = Vec::new();
+    for _ in 0..4 {
+        next = greedy_token(&oracle.step(next).unwrap()).unwrap();
+        expected.push(next);
+    }
+    let wrong = |token: u32| (token + 1) % 2;
+    let tree = [anchor, wrong(expected[0]), expected[0], 0, 1,
+                wrong(expected[1]), expected[1], expected[2]];
+    let emitted = decoder.verify_tree_greedy(&tree, &[-1, 0, 0, 1, 1, 2, 2, 6]).unwrap();
+    assert_eq!(emitted, expected);
+    close(&decoder.step(next).unwrap(), &oracle.step(next).unwrap());
+    assert_eq!(fused.expert_stats().unwrap().bytes_read, reads);
 }
 
 #[test]
@@ -2084,6 +2140,15 @@ fn qwen4_wy_nax_deltanet_128_and_qsa_dk256_match_oracle() {
 
 #[test]
 fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
+    check_qwen4_resident_moe_512(false);
+}
+
+#[test]
+fn qwen4_resident_moe_q8_production_shape_matches_unfused() {
+    check_qwen4_resident_moe_512(true);
+}
+
+fn check_qwen4_resident_moe_512(q8: bool) {
     // 1-layer Qwen4 fixture with REAL Qwen4-35B-A3B MoE & QSA dimensions:
     // hidden_size=2048, moe_intermediate_size=512, num_experts=256, k=8, indexer_n_heads=16, D=128.
     // Exercises 3-bucket indirect dispatch (Lo 1..2, Mid 3..4 R=2, Hi 5..8 NAX64 / Metal 3.2 R=2),
@@ -2110,6 +2175,15 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
     t["layer_types"] = json!(["indexed_attention"]);
     t["rope_parameters"] = json!({"rope_theta": 10000.0, "partial_rotary_factor": 0.25});
     cfg["quantization"] = json!({"bits": 4, "group_size": 64, "mode": "affine"});
+    if q8 {
+        cfg["quantization"]["bits"] = json!(8);
+        for kind in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            for part in ["input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"] {
+                let name = format!("language_model.model.layers.0.{kind}.{part}");
+                cfg["quantization"][name] = json!({"bits": 4, "group_size": 64, "mode": "affine"});
+            }
+        }
+    }
     fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
 
     let mut header = serde_json::Map::new();
@@ -2127,18 +2201,20 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
         let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
         add(name, "F32", shape, &bytes);
     };
-    let add_u4 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), base: &str, rows: usize, cols: usize, seed: usize| {
-        let codes: Vec<u8> = (0..rows * (cols / 2))
+    let add_affine = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), base: &str, rows: usize, cols: usize, seed: usize, eight: bool| {
+        let row_bytes = if eight { cols } else { cols / 2 };
+        let scale = if eight { 0x3700u16 } else { 0x3900u16 };
+        let codes: Vec<u8> = (0..rows * row_bytes)
             .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 29) ^ (seed * 31)) & 0xff) as u8)
             .collect();
         let groups = cols / 64;
         let scales: Vec<u8> = (0..rows * groups)
-            .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+            .flat_map(|g| (scale + ((g + seed) % 7) as u16 * 8).to_le_bytes())
             .collect();
         let biases: Vec<u8> = (0..rows * groups)
             .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
             .collect();
-        add(&format!("{base}.weight"), "U32", &[rows, cols / 8], &codes);
+        add(&format!("{base}.weight"), "U32", &[rows, row_bytes / 4], &codes);
         add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
         add(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
     };
@@ -2162,9 +2238,9 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
     for (si, suffix) in ["attn_hyper_connection", "mlp_hyper_connection"].into_iter().enumerate() {
         let base = format!("{layer}.{suffix}");
         add_f32(&mut add, &format!("{base}.hc_norm.weight"), &[8192], &[0.0; 8192]);
-        add_u4(&mut add, &format!("{base}.input_mix_weight_down"), 64, 8192, 1 + si * 3);
-        add_u4(&mut add, &format!("{base}.input_mix_weight_up"), 8192, 64, 2 + si * 3);
-        add_u4(&mut add, &format!("{base}.block_inject_weight"), 4, 8192, 3 + si * 3);
+        add_affine(&mut add, &format!("{base}.input_mix_weight_down"), 64, 8192, 1 + si * 3, false);
+        add_affine(&mut add, &format!("{base}.input_mix_weight_up"), 8192, 64, 2 + si * 3, false);
+        add_affine(&mut add, &format!("{base}.block_inject_weight"), 4, 8192, 3 + si * 3, false);
     }
     for name in ["q", "k"] {
         add_f32(&mut add, &format!("{layer}.self_attn.{name}_norm.weight"), &[256], &[0.0; 256]);
@@ -2191,11 +2267,11 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
     let hidden = 512usize;
     for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
         let base = format!("{layer}.mlp.shared_expert.{name}_proj");
-        add_u4(&mut add, &base, rows, cols, 10 + pi);
+        add_affine(&mut add, &base, rows, cols, 10 + pi, q8);
     }
     for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
         let base = format!("{layer}.mlp.switch_mlp.{name}_proj");
-        let row_bytes = (cols / 8) * 4;
+        let row_bytes = if q8 { cols } else { cols / 2 };
         let groups = cols / 64;
         let mut codes = vec![0u8; 256 * rows * row_bytes];
         for e in 0..256usize {
@@ -2204,9 +2280,10 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
                 *b = seed.wrapping_add((j * 11 + j / 23) as u8);
             }
         }
-        let scales = 0x3a80_u16.to_le_bytes().repeat(256 * rows * groups);
+        let scale = if q8 { 0x3880_u16 } else { 0x3a80_u16 };
+        let scales = scale.to_le_bytes().repeat(256 * rows * groups);
         let biases = 0xbc40_u16.to_le_bytes().repeat(256 * rows * groups);
-        add(&format!("{base}.weight"), "U32", &[256, rows, cols / 8], &codes);
+        add(&format!("{base}.weight"), "U32", &[256, rows, row_bytes / 4], &codes);
         add(&format!("{base}.scales"), "BF16", &[256, rows, groups], &scales);
         add(&format!("{base}.biases"), "BF16", &[256, rows, groups], &biases);
     }
@@ -2225,12 +2302,36 @@ fn qwen4_resident_moe_512_indirect_and_nax64_match_serial() {
     let mut ref_ckpt = f.open();
     ref_ckpt.set_kv_fp16(true);
     ref_ckpt.set_shared_cache_bytes(256 << 20);
-    ref_ckpt.set_expert_cache_bytes(512 << 20).unwrap();
+    if !q8 { ref_ckpt.set_expert_cache_bytes(512 << 20).unwrap(); }
     let mut ref_dec = ref_ckpt.decoder().unwrap();
     let _ = serial_prompt(&mut ref_dec, &prefix);
     let mut want_logits = Vec::new();
     for &tok in &tail {
         want_logits.push(ref_dec.step(tok).unwrap());
+    }
+
+    if q8 {
+        let mut warm = f.open();
+        warm.set_kv_fp16(true);
+        warm.set_shared_cache_bytes(256 << 20);
+        warm.set_expert_cache_bytes(1024 << 20).unwrap();
+        assert_eq!(warm.prewarm_experts(), 3);
+        let reads = warm.expert_stats().unwrap().bytes_read;
+        for span in 1..=tail.len() {
+            let mut dec = warm.decoder().unwrap();
+            dec.advance(&prefix).unwrap();
+            let before = warm.metal_waits();
+            let got = dec.prefill(&tail[..span]).unwrap();
+            assert_eq!(warm.metal_waits() - before, 2, "q8 span {span} fell back");
+            assert_eq!(dec.position(), Some(prefix.len() + span));
+            let want = &want_logits[span - 1];
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() < 3e-2, "q8 span {span}: {got:?} vs {want:?}");
+            }
+            assert_eq!(warm.expert_stats().unwrap().bytes_read, reads);
+        }
+        return;
     }
 
     // 2) Batched spans count = 2, 3, 4, 5, 6, 7, 8 via verify-size chunks (Lo, Mid, Hi/NAX64!).

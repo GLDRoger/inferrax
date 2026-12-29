@@ -138,6 +138,37 @@ fn complete_triples<T>(planes: &mut [[Option<T>; 3]]) -> usize {
     complete
 }
 
+// ResidentMoE.flags in native/resident_moe.metal. A single bit covers all
+// three routed projections, so reject partially converted Q8 experts.
+const ROUTED_Q8: u32 = 1 << 3;
+
+fn resident_layout(planes: [(usize, usize); 3]) -> Option<u32> {
+    match planes {
+        [(4, 64), (4, 64), (4, 64)] => Some(0),
+        [(4, 32), (4, 32), (4, 32)] => Some(1),
+        [(4, 64), (4, 64), (5, 64)] => Some(4),
+        [(8, 64), (8, 64), (8, 64)] => Some(ROUTED_Q8),
+        _ => None,
+    }
+}
+
+fn resident_plane_bytes(width: usize, hidden: usize, flags: u32) -> Option<(u32, u32)> {
+    // Each g64 plane has one BF16 scale and one BF16 bias per 64 elements.
+    // Match the exact byte lengths supplied by the cache before exposing GPU addresses.
+    let groups = width.checked_mul(hidden)? / 64;
+    let (gu, dn) = match flags & !2 {
+        0 => (36, 36),
+        1 => (40, 40),
+        4 => (36, 44),
+        ROUTED_Q8 => (68, 68),
+        _ => return None,
+    };
+    Some((
+        u32::try_from(groups.checked_mul(gu)?).ok()?,
+        u32::try_from(groups.checked_mul(dn)?).ok()?,
+    ))
+}
+
 #[derive(Clone, Copy)]
 struct SharedMeta {
     hidden: usize,
@@ -286,8 +317,7 @@ impl Mlp {
             if hidden % 256 != 0 || hidden > 4_194_304 { return None; }
             let mut addrs = [0u64; 3];
             let mut handles = [std::ptr::null_mut(); 3];
-            let mut routed_g32 = None;
-            let mut routed_down_q5 = false;
+            let mut planes = [(0, 0); 3];
             let mut shared_q8 = None;
             for j in 0..3 {
                 let shared = c.projection_matrix(&shared_names[j], None).ok()?;
@@ -306,42 +336,30 @@ impl Mlp {
                     (8, 128, safetensors::Dtype::BF16) if packed.expanded_g64 => true,
                     _ => return None,
                 };
-                let is_st_g32 = match (qst.bits, qst.group, qst.dtype, j) {
-                    (4, 64, safetensors::Dtype::BF16, _) => false,
-                    (4, 32, safetensors::Dtype::BF16, _) => true,
-                    (5, 64, safetensors::Dtype::BF16, 2) => {
-                        routed_down_q5 = true;
-                        false
-                    }
-                    _ => return None,
-                };
-                if *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
-                    || *routed_g32.get_or_insert(is_st_g32) != is_st_g32
+                if qst.dtype != safetensors::Dtype::BF16
+                    || *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
                 {
                     return None;
                 }
+                planes[j] = (qst.bits, qst.group);
                 addrs[j] = packed.gpu_addr;
                 handles[j] = packed.handle.as_ptr();
             }
-            let flags = u32::from(routed_g32.unwrap_or(false))
-                | (u32::from(shared_q8.unwrap_or(false)) << 1)
-                | (u32::from(routed_down_q5) << 2);
+            let routed = resident_layout(planes)?;
+            if routed == ROUTED_Q8 {
+                static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *DISABLED.get_or_init(|| std::env::var_os("INFERRAX_DISABLE_Q8_MOE").is_some()) {
+                    return None;
+                }
+            }
+            let flags = routed | (u32::from(shared_q8?) << 1);
             let m = SharedMeta { hidden, flags, addrs, handles };
             *shared_meta.borrow_mut() = Some((sid, sgen, m));
             m
         };
         let hidden = meta.hidden;
         let flags = meta.flags;
-        let expected_gu = if (flags & 1) != 0 {
-            (width * hidden / 8 * 5) as u32
-        } else {
-            (width * hidden / 16 * 9) as u32
-        };
-        let expected_dn = if (flags & 4) != 0 {
-            (width * hidden / 16 * 11) as u32
-        } else {
-            expected_gu
-        };
+        let (expected_gu, expected_dn) = resident_plane_bytes(width, hidden, flags)?;
         if cache.uses_slabs() {
             let cid = cache.id();
             let generation = [

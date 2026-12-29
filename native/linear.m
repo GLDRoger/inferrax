@@ -192,6 +192,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     id<MTLComputePipelineState> qsa_score_blocks_nax;
     id<MTLComputePipelineState> gqa_qsa_sparse_split_nax;
     id<MTLComputePipelineState> resident_down_nax;
+    id<MTLComputePipelineState> resident_gate_up_q8_k4;
     id<MTLBuffer> nax_scratch;
     id<MTLBuffer> quant_scratch;
     id<MTLBuffer> qsa_scores;
@@ -502,6 +503,19 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                 return NULL;
             }
             linear->pipelines[i] = pipeline;
+        }
+        // Use the same safe-math library as the original Q8 K4 reduction.
+        // The flex pipeline remains available for A/B tests and unsupported devices.
+        if (!getenv("INFERRAX_DISABLE_Q8_PARALLEL")) {
+            id<MTLFunction> fn = [library newFunctionWithName:@"resident_gate_up_q8_k4"];
+            NSError *q8_error = nil;
+            id<MTLComputePipelineState> gu = fn ? [device newComputePipelineStateWithFunction:fn error:&q8_error] : nil;
+            if (gu && gu.threadExecutionWidth == SimdWidth && gu.maxTotalThreadsPerThreadgroup >= 128) {
+                linear->resident_gate_up_q8_k4 = gu;
+            } else if (q8_error) {
+                fprintf(stderr, "resident_gate_up_q8_k4 unavailable, using flex: %s\n",
+                        q8_error.localizedDescription.UTF8String);
+            }
         }
         // Fast-Math prefill & NAX library (Metal 4.1 / 4.0 MPP or Metal 3.2 simdgroup_matrix).
         {

@@ -4,6 +4,14 @@ typedef struct {
     uint32_t width, hidden, experts, k, normalize, flags;
 } ResidentMoE;
 
+// Match ResidentMoE in resident_moe.metal. Prefill uses a different descriptor.
+enum {
+    ResidentRoutedG32 = 1u,
+    ResidentSharedQ8 = 2u,
+    ResidentRoutedDownQ5 = 4u,
+    ResidentRoutedQ8 = 8u,
+};
+
 typedef struct {
     ResidentMoE shape;
     const uint64_t *addrs;
@@ -24,6 +32,11 @@ static bool plan_cached(const CachedExperts *cache, size_t count, size_t cursor,
     ResidentMoE s = cache->shape;
     if (!s.width || s.width % 256 || s.hidden % 256 ||
         s.experts > 256 || !s.k || s.k > s.experts || s.k > 8) return false;
+    // The Flex kernels address each routed Q8 plane as [u8 | BF16 scales |
+    // BF16 biases] at group size 64. Never combine that stride with g32 or Q5.
+    const uint32_t routed = s.flags & ~ResidentSharedQ8;
+    if (routed != 0u && routed != ResidentRoutedG32 && routed != ResidentRoutedDownQ5 &&
+        routed != ResidentRoutedQ8) return false;
     size_t slots = count * (s.k + 1);
     if (s.hidden) {
         // The intermediate activations are never read by the host. Both
@@ -169,7 +182,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
             uint32_t cnt_u32 = (uint32_t)count;
             size_t sh_rows = (size_t)s.hidden;
             size_t sh_groups = (count == 1) ? 1u : ((count + 3u) / 4u);
-            if ((s.flags & 2u) != 0u && s.width >= 1024 && s.width % 1024 == 0 &&
+            if ((s.flags & ResidentSharedQ8) != 0u && s.width >= 1024 && s.width % 1024 == 0 &&
                 linear->pipelines[ResidentSharedGateUpQ8].maxTotalThreadsPerThreadgroup >= 128) {
                 id<MTLComputePipelineState> sh = linear->pipelines[ResidentSharedGateUpQ8];
                 [encoder setComputePipelineState:sh];
@@ -182,7 +195,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                 [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
                 [encoder dispatchThreadgroups:MTLSizeMake(sh_rows, sh_groups, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if ((s.flags & 2u) == 0u && count <= 16 && s.width >= 1024 && s.width % 1024 == 0 &&
+            } else if ((s.flags & ResidentSharedQ8) == 0u && count <= 16 && s.width >= 1024 && s.width % 1024 == 0 &&
                 linear->pipelines[ResidentSharedGateUpK4].maxTotalThreadsPerThreadgroup >= 128) {
                 id<MTLComputePipelineState> sh = linear->pipelines[ResidentSharedGateUpK4];
                 [encoder setComputePipelineState:sh];
@@ -195,7 +208,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                 [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
                 [encoder dispatchThreadgroups:MTLSizeMake(sh_rows, sh_groups, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if ((s.flags & 2u) == 0u && count >= 2 && s.width >= 512 && s.width % 512 == 0 &&
+            } else if ((s.flags & ResidentSharedQ8) == 0u && count >= 2 && s.width >= 512 && s.width % 512 == 0 &&
                        linear->pipelines[ResidentSharedGateUpK2].maxTotalThreadsPerThreadgroup >= 64) {
                 id<MTLComputePipelineState> sh = linear->pipelines[ResidentSharedGateUpK2];
                 size_t k2_groups = (count + 7u) / 8u;
@@ -209,7 +222,7 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
                 [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
                 [encoder dispatchThreadgroups:MTLSizeMake(sh_rows, k2_groups, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            } else if ((s.flags & 2u) == 0u) {
+            } else if ((s.flags & ResidentSharedQ8) == 0u) {
                 id<MTLComputePipelineState> sh = linear->pipelines[ResidentSharedGateUp];
                 size_t sthreads = sh.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                 [encoder setComputePipelineState:sh];
@@ -241,8 +254,11 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         uint32_t gu_mode = (overlap_shared ? 1u : 0u) | (count >= 2 ? 2u : 0u);
         uint32_t use_m = (count >= 2) ? 1u : 0u;
         size_t match_off = (count >= 2) ? p->matches : p->ids;
-        id<MTLComputePipelineState> gu = linear->pipelines[ResidentGateUpFlex];
-        size_t gthreads = gu.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+        // The K4 grid assigns four SIMD groups to one 2048-column gate/up
+        // row. Its selected slots, matches and hidden outputs use the flex layout.
+        bool parallel_q8 = s.flags == (ResidentRoutedQ8 | ResidentSharedQ8) &&
+            s.width == 2048u && s.hidden == 512u && linear->resident_gate_up_q8_k4 != nil;
+        id<MTLComputePipelineState> gu = parallel_q8 ? linear->resident_gate_up_q8_k4 : linear->pipelines[ResidentGateUpFlex];
         [encoder setComputePipelineState:gu];
         [encoder setBytes:&s length:sizeof(s) atIndex:0];
         [encoder setBuffer:staging offset:p->selected atIndex:1];
@@ -252,8 +268,14 @@ static bool encode_cached(EmlxLinear *linear, id<MTLCommandBuffer> command,
         [encoder setBuffer:staging offset:p->status atIndex:5];
         [encoder setBytes:&gu_mode length:sizeof(gu_mode) atIndex:6];
         [encoder setBuffer:staging offset:p->status + sizeof(uint32_t) atIndex:7];
-        [encoder dispatchThreads:MTLSizeMake((size_t)s.hidden * SimdWidth, count * (s.k + 1u), 1)
-             threadsPerThreadgroup:MTLSizeMake(gthreads, 1, 1)];
+        if (parallel_q8) {
+            [encoder dispatchThreadgroups:MTLSizeMake(s.hidden, count * (s.k + 1u), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            size_t gthreads = gu.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+            [encoder dispatchThreads:MTLSizeMake((size_t)s.hidden * SimdWidth, count * (s.k + 1u), 1)
+                 threadsPerThreadgroup:MTLSizeMake(gthreads, 1, 1)];
+        }
         if (prof && prof->detailed) { prof_stage(prof, command, encoder_ref, ProfMoeDown); encoder = *encoder_ref; }
         else staging_barrier(linear, encoder);
 
