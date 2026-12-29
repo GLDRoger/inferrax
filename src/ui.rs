@@ -1980,7 +1980,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--config-only, --no-launch", "Write harness config & keep server in foreground without spawning CLI"));
             s.push_str(&flag("-- <ARGS...>", "Forward trailing arguments verbatim to the launched harness CLI"));
             s.push_str(&flag("--host <HOST>", "Bind address (default: 127.0.0.1)"));
-            s.push_str(&flag("--port <PORT>", "Listen port (default: 8080; ephemeral auto-port in launcher mode)"));
+            s.push_str(&flag("--port <PORT>", "Listen port (default: 11559; ephemeral auto-port in launcher mode)"));
             s.push_str(&flag("--model-name <NAME>", "Advertised model ID (default: repo or directory name)"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
@@ -2082,7 +2082,7 @@ pub fn print_subcommand_help(cmd: &str) -> Result<(), String> {
             s.push_str(&flag("--thinking, --effort <LEVEL>", "Initial reasoning effort: off, low, medium, high, xhigh (default: high)"));
             s.push_str(&flag("--system <PROMPT>", "Optional system instruction"));
             s.push_str(&flag("--max-model-len <N|32k|131k>", "Max context length (default: 32768 for Qwen4/Mistral5)"));
-            s.push_str(&flag("--max-tokens <N>", "Max generated tokens per turn (default: 2048)"));
+            s.push_str(&flag("--max-tokens <N>", "Max generated tokens per turn (default: unlimited up to max-model-len)"));
             s.push_str(&flag("--shared-cache-mib <MIB|SIZE>", "Shared GPU weight cache (default: auto)"));
             s.push_str(&flag("--expert-cap, --expert-cache-mib", "MoE expert cache budget (e.g. 16g or 8192)"));
             s.push_str(&flag("--kv-cache <fp16|int8|fp32>", "GQA KV cache precision (default: fp16; int8 halves KV RAM/BW)"));

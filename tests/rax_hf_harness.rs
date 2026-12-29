@@ -471,6 +471,7 @@ fn parses_top_level_and_serve_ergonomic_flags_and_legacy_commands() {
     };
     assert_eq!(ta.model, "erfanzar/Qwen4-rax");
     assert_eq!(ta.harness, "xerxes");
+    assert_eq!(ta.port, 11559);
     assert_eq!(ta.max_sequences, 4);
     assert_eq!(ta.max_model_len, Some(131_072));
     assert_eq!(ta.target_quant, Some(QuantFormat::MxFp4));
@@ -1273,6 +1274,10 @@ fn harness_registry_and_ollama_style_launcher_configs() {
         oc_doc["provider"]["inferrax"]["models"]["erfanzar/Qwen4-rax"]["limit"]["context"],
         131_072
     );
+    assert_eq!(
+        oc_doc["provider"]["inferrax"]["models"]["erfanzar/Qwen4-rax"]["limit"]["output"],
+        131_072
+    );
 
     // 4. ClaudeHarness: Anthropic Messages root URL (no /v1), clears ANTHROPIC_API_KEY.
     let ch = ClaudeHarness;
@@ -1284,6 +1289,7 @@ fn harness_registry_and_ollama_style_launcher_configs() {
     assert!(c_plan.env_set.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:8080".into())));
     assert!(c_plan.env_set.contains(&("ANTHROPIC_AUTH_TOKEN".into(), "inferrax".into())));
     assert!(c_plan.env_set.contains(&("ANTHROPIC_API_KEY".into(), String::new())));
+    assert!(c_plan.env_set.contains(&("CLAUDE_CODE_MAX_OUTPUT_TOKENS".into(), "131072".into())));
 
     // 5. CodexHarness: inline `-c` provider config pointing at /v1 responses wire API + env_key.
     let codex_plan = CodexHarness.build_launch_plan(&xerxes_ctx).unwrap();

@@ -42,6 +42,9 @@ use tokenizers::Tokenizer;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Default HTTP listen port for `inferrax serve`.
+pub const DEFAULT_PORT: u16 = 11559;
+
 /// Configuration for [`Server`].
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -457,7 +460,7 @@ impl ServerConfig {
             model_dir,
             model_name,
             host: "127.0.0.1".to_owned(),
-            port: 8080,
+            port: DEFAULT_PORT,
             shared_cache_bytes: 2048 << 20,
             shared_cache_explicit: false,
             expert_cache_bytes: default_expert_cache_bytes(),
@@ -5374,6 +5377,8 @@ fn build_model_card_with_vision(
         "context_length": max_model_len,
         "max_context_length": max_model_len,
         "loaded_context_length": max_model_len,
+        "max_output_tokens": max_model_len,
+        "max_completion_tokens": max_model_len,
         "supports_reasoning": supports_thinking,
         "supports_thinking_type": if supports_thinking { "both" } else { "no" },
         "vision": supports_vision,
@@ -6451,7 +6456,7 @@ fn parse_max_tokens(
             return Ok(usize::try_from(n).unwrap_or(usize::MAX).min(limit));
         }
     }
-    Ok(default)
+    Ok(default.min(limit))
 }
 
 struct ActiveRequestGuard<'a> {
@@ -6711,7 +6716,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
     let max_tokens = match parse_max_tokens(
         &val,
         &["max_completion_tokens", "max_tokens"],
-        2048,
+        state.max_model_len,
         state.max_model_len,
     ) {
         Ok(n) => n,
@@ -7366,7 +7371,7 @@ fn handle_openai_responses(stream: &mut TcpStream, body: &[u8], state: &SharedSt
     let max_tokens = match parse_max_tokens(
         &val,
         &["max_output_tokens", "max_tokens"],
-        4096,
+        state.max_model_len,
         state.max_model_len,
     ) {
         Ok(n) => n,
@@ -8048,7 +8053,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
-    let max_tokens = match parse_max_tokens(&val, &["max_tokens"], 256, state.max_model_len) {
+    let max_tokens = match parse_max_tokens(&val, &["max_tokens"], state.max_model_len, state.max_model_len) {
         Ok(n) => n,
         Err(e) => {
             openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
@@ -8708,7 +8713,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.config.model_name)
         .to_owned();
-    let max_tokens = match parse_max_tokens(&val, &["max_tokens"], 4096, state.max_model_len) {
+    let max_tokens = match parse_max_tokens(&val, &["max_tokens"], state.max_model_len, state.max_model_len) {
         Ok(n) => n,
         Err(e) => {
             anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);

@@ -44,26 +44,26 @@ cargo build --release --locked
 
 # Run 763B DeepSeek-V4.1 (1.4-bit, folded DSpark + SSD Engram) on a 64 GiB Mac
 ./target/release/inferrax serve --model Inferrax/DeepSeek-V4.1-Flash-1.4bit-rax \
-  --cc 1 --kv-cache int8 --max-model-len 131k --prefix-cache-entries 0 --prefix-cache-disk-size 32g --port 8080
+  --cc 1 --kv-cache int8 --max-model-len 131k --prefix-cache-entries 0 --prefix-cache-disk-size 32g --port 11559
 
 # Run 95B-A7B Mistral 5 (pre-packed MXFP4 + built-in MTP) in ~23 GiB RAM on 32-36 GiB Macs
 ./target/release/inferrax serve --model Inferrax/Mistral-Large-5-95B-A7B-mxfp4-rax \
-  --expert-cap 19g --kv-cache int8 --max-model-len 131k --cc 4 --port 8085
+  --expert-cap 19g --kv-cache int8 --max-model-len 131k --cc 4 --port 11559
 
 # Serve Qwen4-35B-A3B (auto-attaches bundled DFlash2; or pass any custom --model / --draft)
 ./target/release/inferrax serve --model Inferrax/Qwen4-35B-A3B-rax \
-  --draft-format mxfp4 --kv-cache int8 --cc 4 --max-model-len 131k --port 8080
+  --draft-format mxfp4 --kv-cache int8 --cc 4 --max-model-len 131k --port 11559
 
 # Serve Muse Glimmer 1.5 30B (auto-attaches bundled DFlash2; 17.3 GiB @ 131K with --kv-cache int8)
 ./target/release/inferrax serve --model Inferrax/Muse-Glimmer-1.5-30B-rax \
-  --kv-cache int8 --max-model-len 131k --port 8080
+  --kv-cache int8 --max-model-len 131k --port 11559
 
 # Serve Inkling-2-Mini (auto-attaches DFlash2; or select bundled DSpark via :mtp.safetensors)
 ./target/release/inferrax serve --model Inferrax/Inkling-2-Mini-rax \
-  --draft-format mxfp8 --expert-cap 16g --max-model-len 131k --port 8080
+  --draft-format mxfp8 --expert-cap 16g --max-model-len 131k --port 11559
 
 # Or point directly at any local SafeTensors checkpoint or third-party Hugging Face repo
-./target/release/inferrax serve --model /path/to/any-mlx-model --draft /path/to/optional-draft --port 8080
+./target/release/inferrax serve --model /path/to/any-mlx-model --draft /path/to/optional-draft --port 11559
 
 # Interactive terminal chat or persistent SSD cache inspection
 ./target/release/inferrax chat  --model Inferrax/Qwen4-35B-A3B-rax --thinking high
@@ -79,7 +79,7 @@ cargo build --release --locked
 Connect Anthropic or OpenAI clients manually (`--config-only` writes harness config without launching):
 
 ```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:8085 ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY="" claude --model Qwen4-35B-A3B
+ANTHROPIC_BASE_URL=http://127.0.0.1:11559 ANTHROPIC_AUTH_TOKEN=inferrax ANTHROPIC_API_KEY="" claude --model Qwen4-35B-A3B
 ```
 
 ## Architecture

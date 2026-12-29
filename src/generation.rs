@@ -805,7 +805,7 @@ pub(super) fn serve(args: ServeArgs) -> Result<(), String> {
         resolved_draft,
     );
     // In launcher mode, pick an ephemeral port unless the user explicitly passed `--port`
-    // so multiple agent sessions can run side-by-side without port 8080 collisions.
+    // so multiple agent sessions can run side-by-side without port 11559 collisions.
     if launch_child && !args.port_explicit {
         cfg.port = 0;
     }
@@ -1762,7 +1762,8 @@ pub(super) fn chat(args: ChatArgs) -> Result<(), String> {
         let req_id = format!("chat-{turn_num}");
         let draft_before = sched.draft_stats();
         let started = Instant::now();
-        let lookup = sched.submit_with_checkpoints(&req_id, prompt_ids, max_tokens, &checkpoints)?;
+        let turn_max_tokens = max_tokens.unwrap_or_else(|| sched.max_model_len());
+        let lookup = sched.submit_with_checkpoints(&req_id, prompt_ids, turn_max_tokens, &checkpoints)?;
         let cached = lookup.cached_tokens;
         let disk_cached = lookup.disk_tokens;
 

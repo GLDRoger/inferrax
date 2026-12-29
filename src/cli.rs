@@ -305,7 +305,7 @@ pub struct ChatArgs {
     pub expert_cache_bytes: usize,
     pub kv_cache: KvCacheMode,
     pub max_model_len: Option<usize>,
-    pub max_tokens: usize,
+    pub max_tokens: Option<usize>,
     pub lookahead: usize,
     pub lookahead_explicit: bool,
     pub no_draft: bool,
@@ -579,7 +579,7 @@ fn parse_serve_args_with_harness(
     let mut model_name: Option<String> = None;
     let mut harness = initial_harness;
     let mut host = "127.0.0.1".to_owned();
-    let mut port: u16 = 8080;
+    let mut port: u16 = crate::server::DEFAULT_PORT;
     let mut port_explicit = false;
     let mut shared_cache_bytes: usize = 2048 << 20;
     let mut shared_cache_explicit = false;
@@ -843,7 +843,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
     let mut expert_cache_bytes: usize = default_expert_cache_bytes();
     let mut kv_cache = KvCacheMode::Fp16;
     let mut max_model_len: Option<usize> = None;
-    let mut max_tokens: usize = 2048;
+    let mut max_tokens: Option<usize> = None;
     let mut lookahead: usize = 0;
     let mut lookahead_explicit = false;
     let mut no_draft = false;
@@ -907,7 +907,7 @@ pub fn parse_chat_args(raw: &[String]) -> Result<ChatArgs, String> {
             }
             "--max-tokens" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;
-                max_tokens = parse_token_count(flag, val, 65536)?;
+                max_tokens = Some(parse_token_count(flag, val, i32::MAX as usize - 1)?);
             }
             "--lookahead" => {
                 let val = take_val(args, &mut i, flag, eq_val)?;

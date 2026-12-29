@@ -118,7 +118,7 @@ pub struct HarnessHttpResponse {
 /// Runtime parameters passed to a launcher [`Harness`] once the local `inferrax` server is bound.
 #[derive(Clone, Debug)]
 pub struct HarnessLaunchContext {
-    /// Bound `host:port` (e.g. `127.0.0.1:8080`).
+    /// Bound `host:port` (e.g. `127.0.0.1:11559`).
     pub addr: String,
     /// Advertised model ID served by `inferrax`.
     pub model_name: String,
@@ -747,6 +747,7 @@ impl Harness for ClaudeHarness {
                 ("ANTHROPIC_AUTH_TOKEN".into(), "inferrax".into()),
                 ("ANTHROPIC_API_KEY".into(), String::new()),
                 ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+                ("CLAUDE_CODE_MAX_OUTPUT_TOKENS".into(), ctx.max_model_len.to_string()),
                 ("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), ctx.model_name.clone()),
                 ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), ctx.model_name.clone()),
                 ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), ctx.model_name.clone()),
@@ -954,7 +955,7 @@ impl Harness for OpenCodeHarness {
                 "name": ctx.model_name,
                 "limit": {
                     "context": ctx.max_model_len,
-                    "output": 16384.min(ctx.max_model_len),
+                    "output": ctx.max_model_len,
                 }
             }),
         );
