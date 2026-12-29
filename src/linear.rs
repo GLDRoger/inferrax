@@ -805,17 +805,23 @@ impl Linear {
     pub(crate) fn pack(&self, width: usize, data: &[u8], affine: Option<Affine<'_>>, budget: usize) -> Option<Packed> {
         let (scales, biases) = affine.map_or((&[][..], &[][..]), |q| (q.scales, q.biases));
         if data.is_empty() || data.len() > budget || scales.len() != biases.len() { return None; }
-        // Bit-exact promotion of 8-bit group-128 BF16 affine weights (e.g. Qwen4 oQ4e
-        // shared_expert) into 8-bit group-64 layout by duplicating each BF16 scale/bias pair.
-        // Enables vectorized 8-bit SIMD, Resident GPU MoE, and batched prefill with zero precision loss.
+        // Bit-exact promotion of 4/5/6/8-bit group-128 F16/BF16 affine weights (e.g. Qwen4 oQ4e
+        // shared_expert and 248K-row 6/8-bit lm_head) into group-64 layout by duplicating each
+        // 2-byte scale/bias entry. Enables vectorized SIMD heads, Resident GPU MoE, and batched
+        // prefill with zero precision loss.
         let promote_g128 = affine.is_some_and(|q| {
-            q.bits == 8
+            matches!(q.bits, 4 | 5 | 6 | 8)
                 && q.group == 128
-                && q.dtype == Dtype::BF16
+                && matches!(q.dtype, Dtype::BF16 | Dtype::F16)
                 && width > 0
                 && width <= 32_768
                 && width.is_multiple_of(128)
-                && data.len() / width <= 32_768
+                && {
+                    let row_bytes = (width * q.bits) / 8;
+                    row_bytes > 0
+                        && data.len().is_multiple_of(row_bytes)
+                        && (data.len() / row_bytes) <= 524_288
+                }
                 && scales.len().is_multiple_of(2)
         });
         let (exp_scales, exp_biases);
@@ -836,7 +842,13 @@ impl Linear {
         } else {
             (scales, biases, false)
         };
-        let lanes = affine.is_some_and(|q| q.lane_packed(width));
+        let lanes = affine.is_some_and(|q| {
+            if expanded_g64 {
+                q.bits == 4 && q.dtype == Dtype::BF16 && width.is_multiple_of(256)
+            } else {
+                q.lane_packed(width)
+            }
+        });
         let mut bytes = 0;
         // SAFETY: source slices cover all requested bytes. The bridge checks
         // alignment and capacity and copies the slices before returning.

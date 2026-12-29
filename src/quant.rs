@@ -1902,8 +1902,8 @@ mod tests {
                 assert!(err < tol, "{fmt:?} Auto M={m} rel_rmse={err:.5} (tol={tol})");
             }
 
-            // 3. Explicit Metal 3.1+ hardware simdgroup_matrix 64x64 path (M1-M4 / Metal 3.2 prefill)
-            for &m in &[17usize, 64] {
+            // 3. Explicit Metal 3.1+ hardware simdgroup_matrix 16x64 & 64x64 paths (M1-M4 / Metal 3.2)
+            for &m in &[6usize, 12, 16, 17, 64] {
                 let x = &x64[..m * cols];
                 let ref_y = cpu_matmul(x, &w_deq, m, rows, cols);
                 let got_y = engine.matmul_with_dispatch(&gpu, x, m, QuantDispatch::Simdgroup).unwrap();
@@ -2078,36 +2078,38 @@ mod tests {
     #[test]
     fn swiglu_all_formats_match_cpu_oracle() {
         let engine = QuantEngine::new().unwrap();
-        let (rows, cols, m) = (256, 256, 5);
-        let wg_f32 = deterministic_data(rows * cols, 0x10101010, 0.1, true);
-        let wu_f32 = deterministic_data(rows * cols, 0x20202020, 0.1, true);
-        let x = deterministic_data(m * cols, 0x30303030, 0.5, false);
-        for fmt in [
-            QuantFormat::Fp16,
-            QuantFormat::Bf16,
-            QuantFormat::MxInt4,
-            QuantFormat::MxFp4,
-            QuantFormat::NvFp4,
-            QuantFormat::MxInt8,
-            QuantFormat::MxFp8,
-            QuantFormat::NvFp8,
-            QuantFormat::Int8Row,
-        ] {
-            let qg = QuantMatrix::from_f32(fmt, rows, cols, &wg_f32).unwrap();
-            let qu = QuantMatrix::from_f32(fmt, rows, cols, &wu_f32).unwrap();
-            let gg = engine.upload(&qg).unwrap();
-            let gu = engine.upload(&qu).unwrap();
-            let ref_g = cpu_matmul(&x, &qg.dequantize_f32(), m, rows, cols);
-            let ref_u = cpu_matmul(&x, &qu.dequantize_f32(), m, rows, cols);
-            let ref_y: Vec<f32> = ref_g
-                .iter()
-                .zip(&ref_u)
-                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
-                .collect();
-            for io_f16 in [false, true] {
-                let got_y = engine.swiglu(&gg, &gu, &x, m, io_f16).unwrap();
-                let err = rel_rmse(&got_y, &ref_y);
-                assert!(err < 0.005, "{fmt:?} swiglu io_f16={io_f16} rel_rmse={err:.5}");
+        for &(rows, cols, m) in &[(256usize, 256usize, 5usize), (96, 256, 16)] {
+            let wg_f32 = deterministic_data(rows * cols, 0x10101010 + rows as u64, 0.1, true);
+            let wu_f32 = deterministic_data(rows * cols, 0x20202020 + rows as u64, 0.1, true);
+            let x = deterministic_data(m * cols, 0x30303030 + m as u64, 0.5, false);
+            for fmt in [
+                QuantFormat::Fp16,
+                QuantFormat::Bf16,
+                QuantFormat::MxInt4,
+                QuantFormat::MxFp4,
+                QuantFormat::NvFp4,
+                QuantFormat::MxInt8,
+                QuantFormat::MxFp8,
+                QuantFormat::NvFp8,
+                QuantFormat::Int8Row,
+                QuantFormat::Int4Row,
+            ] {
+                let qg = QuantMatrix::from_f32(fmt, rows, cols, &wg_f32).unwrap();
+                let qu = QuantMatrix::from_f32(fmt, rows, cols, &wu_f32).unwrap();
+                let gg = engine.upload(&qg).unwrap();
+                let gu = engine.upload(&qu).unwrap();
+                let ref_g = cpu_matmul(&x, &qg.dequantize_f32(), m, rows, cols);
+                let ref_u = cpu_matmul(&x, &qu.dequantize_f32(), m, rows, cols);
+                let ref_y: Vec<f32> = ref_g
+                    .iter()
+                    .zip(&ref_u)
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                    .collect();
+                for io_f16 in [false, true] {
+                    let got_y = engine.swiglu(&gg, &gu, &x, m, io_f16).unwrap();
+                    let err = rel_rmse(&got_y, &ref_y);
+                    assert!(err < 0.005, "{fmt:?} swiglu rows={rows} m={m} io_f16={io_f16} rel_rmse={err:.5}");
+                }
             }
         }
     }

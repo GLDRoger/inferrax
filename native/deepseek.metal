@@ -4041,6 +4041,7 @@ kernel void ds_idx_score_nax(constant DsIdxShape &s [[buffer(0)]],
 // Direct-Strided Metal 4.1 NAX Grouped BF16 wo_a (1 dispatch, 0 group_slice!)
 // Grid: (ceil(o_lora_rank / 64), ceil(count / 64), o_groups), TG: (128, 1, 1).
 // ---------------------------------------------------------------------------
+#if __METAL_VERSION__ >= 410
 kernel void ds_wo_a_grouped_bf16_nax(constant DsWoAShape &s [[buffer(0)]],
                                      device const float *o_in [[buffer(1)]],
                                      device bfloat *wo_a [[buffer(2)]],
@@ -4113,6 +4114,7 @@ kernel void ds_wo_a_grouped_bf16_nax(constant DsWoAShape &s [[buffer(0)]],
         dextents<int, 2>(n_rem, m_rem), array<int, 2>{1, int(out_tok_stride)});
     cT.store(tC);
 }
+#endif // __METAL_VERSION__ >= 410
 
 // ---------------------------------------------------------------------------
 // Metal 4.1 NAX 3-Bit Affine g64 BF16 MoE GEMM for Single-Pass Prefill!

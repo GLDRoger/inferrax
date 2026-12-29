@@ -11,7 +11,9 @@
 mod lookahead;
 
 use crate::{Checkpoint, DFlash2, Decoder, dflash2, kv_store::{KvStore, KvStoreConfig, KvStoreStats}, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use surgecore::{
     engine::{
@@ -61,6 +63,48 @@ struct DeferredSubmit {
     checkpoints: Vec<usize>,
     multimodal: Option<Arc<PromptMultimodal>>,
     wait_lcp: usize,
+}
+
+const MAX_DFLASH_CHECKPOINTS: usize = 8;
+
+/// Saved DFlash2 context at a prefix checkpoint so RAM rewinds and in-process SSD
+/// restores preserve the exact trailing draft context instead of calling `skip_context`.
+enum DFlashCheckpoint {
+    /// Cold prefill checkpoint where the GPU KV ring buffer is empty (`!has_ingested_kv()`).
+    PendingOnly {
+        fed: usize,
+        valid_from: usize,
+        pending: Vec<f32>,
+    },
+    /// Warm checkpoint where rows were already ingested into the GPU KV ring buffer.
+    Full(Rc<dflash2::Session>),
+}
+
+fn dflash_prefix_key(
+    prefix: &[u32],
+    tail: &[u32],
+    image_keys: &[ImageSpanKey],
+    pos: usize,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((pos as u64).to_le_bytes());
+    let take_prefix = pos.min(prefix.len());
+    for &t in &prefix[..take_prefix] {
+        hasher.update(t.to_le_bytes());
+    }
+    let rem = pos.saturating_sub(take_prefix);
+    for &t in &tail[..rem.min(tail.len())] {
+        hasher.update(t.to_le_bytes());
+    }
+    hasher.update(b"|img|");
+    for k in image_keys {
+        if k.start + k.n_tokens <= pos {
+            hasher.update((k.start as u64).to_le_bytes());
+            hasher.update((k.n_tokens as u64).to_le_bytes());
+            hasher.update(k.hash.to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
 }
 
 struct PrefixEntry<'a> {
@@ -182,6 +226,7 @@ pub struct Scheduler<'a> {
     draft_stats: DraftStats,
     prefix_cache_cap: usize,
     prefix_cache: VecDeque<PrefixEntry<'a>>,
+    dflash_checkpoints: VecDeque<([u8; 32], usize, DFlashCheckpoint)>,
     prefix_hits: usize,
     prefix_misses: usize,
     prefix_tokens_read: usize,
@@ -316,6 +361,7 @@ impl<'a> Scheduler<'a> {
             digits: None, dflash, builtin_mtp, head,
             failure: None, draft_stats: DraftStats::default(),
             prefix_cache_cap, prefix_cache: VecDeque::new(),
+            dflash_checkpoints: VecDeque::new(),
             prefix_hits: 0, prefix_misses: 0, prefix_tokens_read: 0,
             kv_store: None, disk_min_tokens: DEFAULT_DISK_MIN_TOKENS, disk_interval: DEFAULT_DISK_INTERVAL,
             disk_min_gain: DEFAULT_DISK_MIN_GAIN, disk_last_export: 0,
@@ -367,6 +413,100 @@ impl<'a> Scheduler<'a> {
     /// Drop all cached warm prefix decoders immediately (the SSD tier is kept).
     pub fn clear_prefix_cache(&mut self) {
         self.prefix_cache.clear();
+        self.dflash_checkpoints.clear();
+    }
+
+    fn save_dflash_checkpoint(&mut self, key: [u8; 32], pos: usize, cp: DFlashCheckpoint) {
+        if let Some(i) = self
+            .dflash_checkpoints
+            .iter()
+            .position(|(k, p, _)| *k == key && *p == pos)
+        {
+            self.dflash_checkpoints.remove(i);
+        }
+        while self.dflash_checkpoints.len() >= MAX_DFLASH_CHECKPOINTS {
+            self.dflash_checkpoints.pop_front();
+        }
+        self.dflash_checkpoints.push_back((key, pos, cp));
+    }
+
+    fn snapshot_dflash_session(df: &DFlash2, sess: &dflash2::Session) -> Option<DFlashCheckpoint> {
+        if !sess.has_ingested_kv() {
+            let (fed, valid_from, pending) = sess.snapshot_pending();
+            Some(DFlashCheckpoint::PendingOnly { fed, valid_from, pending })
+        } else {
+            df.clone_session(sess).ok().map(|s| DFlashCheckpoint::Full(Rc::new(s)))
+        }
+    }
+
+    fn snapshot_dflash_advanced(
+        df: &DFlash2,
+        base: Option<&dflash2::Session>,
+        expected_pos: usize,
+        delta: usize,
+        captured: &[Vec<f32>],
+    ) -> Option<DFlashCheckpoint> {
+        let mut sess = match base {
+            Some(src) if src.has_ingested_kv() => df.clone_session(src).ok()?,
+            Some(src) => {
+                let mut fresh = df.session().ok()?;
+                let (fed, valid_from, pending) = src.snapshot_pending();
+                fresh.restore_pending(fed, valid_from, pending);
+                fresh
+            }
+            None => df.session().ok()?,
+        };
+        if captured.len() < delta {
+            sess.skip_context(delta - captured.len());
+        }
+        if !captured.is_empty() {
+            sess.push_context(captured).ok()?;
+        }
+        if sess.fed_and_pending() != expected_pos {
+            return None;
+        }
+        Self::snapshot_dflash_session(df, &sess)
+    }
+
+    fn restore_dflash_at(
+        &mut self,
+        prefix_tokens: &[u32],
+        image_keys: &[ImageSpanKey],
+        full_prompt: &[u32],
+    ) -> Option<dflash2::Session> {
+        let df = self.dflash?;
+        let pos = prefix_tokens.len();
+        let key = dflash_prefix_key(prefix_tokens, &[], image_keys, pos);
+        let hit_idx = self
+            .dflash_checkpoints
+            .iter()
+            .position(|(k, p, _)| *k == key && *p == pos);
+        let restored = if let Some(idx) = hit_idx {
+            let entry = self.dflash_checkpoints.remove(idx)?;
+            let sess = match &entry.2 {
+                DFlashCheckpoint::PendingOnly { fed, valid_from, pending } => {
+                    df.session().ok().map(|mut s| {
+                        s.restore_pending(*fed, *valid_from, pending.clone());
+                        s
+                    })
+                }
+                DFlashCheckpoint::Full(src) => df.clone_session(src).ok(),
+            };
+            self.dflash_checkpoints.push_back(entry);
+            sess.filter(|s| s.fed_and_pending() == pos)
+        } else {
+            None
+        };
+        let mut s = restored.or_else(|| {
+            df.session().ok().map(|mut fresh| {
+                fresh.skip_context(pos);
+                fresh
+            })
+        })?;
+        s.reset_seen_max_regular();
+        s.observe_prompt(full_prompt);
+        s.push_history(prefix_tokens);
+        Some(s)
     }
 
     /// Delete every persisted SSD prefix state of this model. Returns `(files, bytes)`.
@@ -779,77 +919,66 @@ impl<'a> Scheduler<'a> {
                 best_active = None;
             }
             if let Some((ah, _, active_snap)) = best_active {
-                if let Some(seq) = self.sequences.get_mut(&ah) {
-                    if let Some(mut cloned_dec) = seq.decoder.as_mut().and_then(|d| d.clone_live()) {
-                        let cloned_entry = if let Some(sidx) = active_snap {
-                            let snap_pos = seq.snapshots[sidx].pos();
-                            if cloned_dec.restore_prompt_snapshot(&seq.snapshots[sidx]) {
-                                let toks = seq.fed_tokens[..snap_pos].to_vec();
-                                let mut imgs = seq.image_keys.clone();
-                                imgs.retain(|k| k.start + k.n_tokens <= snap_pos);
-                                let dflash = self.dflash.and_then(|df| {
-                                    df.session().ok().map(|mut s| {
-                                        s.skip_context(snap_pos);
-                                        s.observe_tokens(&toks);
-                                        s.push_history(&toks);
-                                        s
-                                    })
-                                });
-                                let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = seq
-                                    .snapshots
-                                    .iter()
-                                    .filter(|s| s.pos() <= snap_pos)
-                                    .cloned()
-                                    .collect();
-                                if !snaps.iter().any(|s| s.pos() == snap_pos) {
-                                    if let Some(s) = cloned_dec.snapshot_prompt() {
-                                        push_snapshot(&mut snaps, Arc::new(s));
-                                    }
-                                }
-                                trim_entry_snapshots(&mut snaps, 6);
-                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true, true))
-                            } else {
-                                None
-                            }
-                        } else {
-                            let toks = seq.fed_tokens.clone();
-                            let imgs: Vec<ImageSpanKey> = seq
-                                .image_keys
-                                .iter()
-                                .copied()
-                                .filter(|k| k.start + k.n_tokens <= toks.len())
-                                .collect();
-                            let dflash = self.dflash.and_then(|df| {
-                                let cloned = seq.dflash.as_ref().and_then(|src| df.clone_session(src).ok());
-                                let mut s = cloned.or_else(|| {
-                                    df.session().ok().map(|mut fresh| {
-                                        fresh.skip_context(toks.len());
-                                        fresh.observe_tokens(&toks);
-                                        fresh
-                                    })
-                                })?;
-                                s.push_history(&toks);
-                                Some(s)
-                            });
-                            let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = seq
-                                .snapshots
-                                .iter()
-                                .filter(|s| s.pos() <= toks.len())
-                                .cloned()
-                                .collect();
-                            if !snaps.iter().any(|s| s.pos() == toks.len()) {
-                                if let Some(s) = cloned_dec.snapshot_prompt() {
-                                    push_snapshot(&mut snaps, Arc::new(s));
-                                }
-                            }
-                            trim_entry_snapshots(&mut snaps, 6);
-                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false, true))
-                        };
-                        if let Some(ce) = cloned_entry {
-                            matched = Some(ce);
-                            best = None;
+                let active_extracted = self.sequences.get_mut(&ah).and_then(|seq| {
+                    let mut cloned_dec = seq.decoder.as_mut().and_then(|d| d.clone_live())?;
+                    if let Some(sidx) = active_snap {
+                        let snap_pos = seq.snapshots[sidx].pos();
+                        if !cloned_dec.restore_prompt_snapshot(&seq.snapshots[sidx]) {
+                            return None;
                         }
+                        let toks = seq.fed_tokens[..snap_pos].to_vec();
+                        let mut imgs = seq.image_keys.clone();
+                        imgs.retain(|k| k.start + k.n_tokens <= snap_pos);
+                        let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = seq
+                            .snapshots
+                            .iter()
+                            .filter(|s| s.pos() <= snap_pos)
+                            .cloned()
+                            .collect();
+                        if !snaps.iter().any(|s| s.pos() == snap_pos) {
+                            if let Some(s) = cloned_dec.snapshot_prompt() {
+                                push_snapshot(&mut snaps, Arc::new(s));
+                            }
+                        }
+                        trim_entry_snapshots(&mut snaps, 6);
+                        Some((toks, imgs, cloned_dec, None, snaps, true))
+                    } else {
+                        let toks = seq.fed_tokens.clone();
+                        let imgs: Vec<ImageSpanKey> = seq
+                            .image_keys
+                            .iter()
+                            .copied()
+                            .filter(|k| k.start + k.n_tokens <= toks.len())
+                            .collect();
+                        let cloned_df = self.dflash.and_then(|df| {
+                            let mut s = seq.dflash.as_ref().and_then(|src| df.clone_session(src).ok())?;
+                            s.observe_prompt(&tokens);
+                            s.push_history(&toks);
+                            Some(s)
+                        });
+                        let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = seq
+                            .snapshots
+                            .iter()
+                            .filter(|s| s.pos() <= toks.len())
+                            .cloned()
+                            .collect();
+                        if !snaps.iter().any(|s| s.pos() == toks.len()) {
+                            if let Some(s) = cloned_dec.snapshot_prompt() {
+                                push_snapshot(&mut snaps, Arc::new(s));
+                            }
+                        }
+                        trim_entry_snapshots(&mut snaps, 6);
+                        Some((toks, imgs, cloned_dec, cloned_df, snaps, false))
                     }
+                });
+                if let Some((toks, imgs, cloned_dec, existing_df, snaps, was_rewind)) = active_extracted {
+                    let dflash = existing_df.or_else(|| self.restore_dflash_at(&toks, &imgs, &tokens));
+                    matched = Some((
+                        PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps },
+                        was_rewind,
+                        true,
+                    ));
+                    best = None;
                 }
             }
             if let Some((idx, _, rewind_snap)) = best {
@@ -872,71 +1001,64 @@ impl<'a> Scheduler<'a> {
                         || (!small_rewind && self.prefix_cache.len() < self.prefix_cache_cap));
                 if need_clone {
                     if let Some(mut cloned_dec) = self.prefix_cache[idx].decoder.clone_live() {
-                        let entry = &self.prefix_cache[idx];
-                        let cloned_entry = if let Some(sidx) = rewind_snap {
-                            let snap_pos = entry.snapshots[sidx].pos();
-                            if cloned_dec.restore_prompt_snapshot(&entry.snapshots[sidx]) {
-                                let toks = entry.tokens[..snap_pos].to_vec();
-                                let mut imgs = entry.image_keys.clone();
-                                imgs.retain(|k| k.start + k.n_tokens <= snap_pos);
-                                let dflash = self.dflash.and_then(|df| {
-                                    df.session().ok().map(|mut s| {
-                                        s.skip_context(snap_pos);
-                                        s.observe_tokens(&toks);
-                                        s.push_history(&toks);
-                                        s
-                                    })
+                        let clone_extracted = {
+                            let entry = &self.prefix_cache[idx];
+                            if let Some(sidx) = rewind_snap {
+                                let snap_pos = entry.snapshots[sidx].pos();
+                                if cloned_dec.restore_prompt_snapshot(&entry.snapshots[sidx]) {
+                                    let toks = entry.tokens[..snap_pos].to_vec();
+                                    let mut imgs = entry.image_keys.clone();
+                                    imgs.retain(|k| k.start + k.n_tokens <= snap_pos);
+                                    let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = entry
+                                        .snapshots
+                                        .iter()
+                                        .filter(|s| s.pos() <= snap_pos)
+                                        .cloned()
+                                        .collect();
+                                    if !snaps.iter().any(|s| s.pos() == snap_pos) {
+                                        if let Some(s) = cloned_dec.snapshot_prompt() {
+                                            push_snapshot(&mut snaps, Arc::new(s));
+                                        }
+                                    }
+                                    trim_entry_snapshots(&mut snaps, 6);
+                                    Some((toks, imgs, None, snaps, true))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let toks = entry.tokens.clone();
+                                let imgs = entry.image_keys.clone();
+                                let cloned_df = self.dflash.and_then(|df| {
+                                    let mut s = entry.dflash.as_ref().and_then(|src| df.clone_session(src).ok())?;
+                                    s.observe_prompt(&tokens);
+                                    s.push_history(&toks);
+                                    Some(s)
                                 });
                                 let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = entry
                                     .snapshots
                                     .iter()
-                                    .filter(|s| s.pos() <= snap_pos)
+                                    .filter(|s| s.pos() <= toks.len())
                                     .cloned()
                                     .collect();
-                                if !snaps.iter().any(|s| s.pos() == snap_pos) {
+                                if !snaps.iter().any(|s| s.pos() == toks.len()) {
                                     if let Some(s) = cloned_dec.snapshot_prompt() {
                                         push_snapshot(&mut snaps, Arc::new(s));
                                     }
                                 }
                                 trim_entry_snapshots(&mut snaps, 6);
-                                Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, true, true))
-                            } else {
-                                None
+                                Some((toks, imgs, cloned_df, snaps, false))
                             }
-                        } else {
-                            let toks = entry.tokens.clone();
-                            let imgs = entry.image_keys.clone();
-                            let dflash = self.dflash.and_then(|df| {
-                                let cloned = entry.dflash.as_ref().and_then(|src| df.clone_session(src).ok());
-                                let mut s = cloned.or_else(|| {
-                                    df.session().ok().map(|mut fresh| {
-                                        fresh.skip_context(toks.len());
-                                        fresh.observe_tokens(&toks);
-                                        fresh
-                                    })
-                                })?;
-                                s.push_history(&toks);
-                                Some(s)
-                            });
-                            let mut snaps: Vec<Arc<crate::decoder::PromptSnapshot>> = entry
-                                .snapshots
-                                .iter()
-                                .filter(|s| s.pos() <= toks.len())
-                                .cloned()
-                                .collect();
-                            if !snaps.iter().any(|s| s.pos() == toks.len()) {
-                                if let Some(s) = cloned_dec.snapshot_prompt() {
-                                    push_snapshot(&mut snaps, Arc::new(s));
-                                }
-                            }
-                            trim_entry_snapshots(&mut snaps, 6);
-                            Some((PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps }, false, true))
                         };
-                        if let Some(ce) = cloned_entry {
+                        if let Some((toks, imgs, existing_df, snaps, was_rewind)) = clone_extracted {
+                            let dflash = existing_df.or_else(|| self.restore_dflash_at(&toks, &imgs, &tokens));
                             if let Some(kept) = self.prefix_cache.remove(idx) {
                                 self.prefix_cache.push_back(kept);
                             }
-                            matched = Some(ce);
+                            matched = Some((
+                                PrefixEntry { tokens: toks, image_keys: imgs, decoder: cloned_dec, dflash, snapshots: snaps },
+                                was_rewind,
+                                true,
+                            ));
                         }
                     }
                 }
@@ -949,28 +1071,14 @@ impl<'a> Scheduler<'a> {
                                 entry.tokens.truncate(snap_pos);
                                 entry.image_keys.retain(|k| k.start + k.n_tokens <= snap_pos);
                                 entry.snapshots.retain(|s| s.pos() <= snap_pos);
-                                if let Some(df) = self.dflash {
-                                    entry.dflash = df.session().ok().map(|mut s| {
-                                        s.skip_context(snap_pos);
-                                        s.observe_tokens(&entry.tokens);
-                                        s.push_history(&entry.tokens);
-                                        s
-                                    });
-                                }
+                                entry.dflash = self.restore_dflash_at(&entry.tokens, &entry.image_keys, &tokens);
                                 matched = Some((entry, true, false));
                             } else {
                                 self.prefix_cache.push_back(entry);
                             }
                         } else {
                             if entry.dflash.is_none() {
-                                if let Some(df) = self.dflash {
-                                    entry.dflash = df.session().ok().map(|mut s| {
-                                        s.skip_context(entry.tokens.len());
-                                        s.observe_tokens(&entry.tokens);
-                                        s.push_history(&entry.tokens);
-                                        s
-                                    });
-                                }
+                                entry.dflash = self.restore_dflash_at(&entry.tokens, &entry.image_keys, &tokens);
                             }
                             matched = Some((entry, false, false));
                         }
@@ -1047,7 +1155,7 @@ impl<'a> Scheduler<'a> {
             }
         };
         if let Some(session) = &mut dflash {
-            session.observe_tokens(suffix_u32);
+            session.observe_prompt(&tokens);
             session.push_history(suffix_u32);
         }
         let disk_enabled = self.kv_store.is_some();
@@ -1153,14 +1261,7 @@ impl<'a> Scheduler<'a> {
                     tokens.len(), hit.bytes, started.elapsed().as_secs_f64() * 1e3);
             }
             let toks = hit.tokens.to_vec();
-            let dflash = self.dflash.and_then(|df| {
-                df.session().ok().map(|mut s| {
-                    s.skip_context(n);
-                    s.observe_tokens(&toks);
-                    s.push_history(&toks);
-                    s
-                })
-            });
+            let dflash = self.restore_dflash_at(&toks, &hit.image_keys, tokens);
             return Some(PrefixEntry { tokens: toks, image_keys: hit.image_keys.clone(), decoder, dflash, snapshots: Vec::new() });
         }
         if ram_len == 0 {
@@ -1454,6 +1555,7 @@ impl<'a> Scheduler<'a> {
             let mut mid_snaps: Vec<crate::decoder::PromptSnapshot> = Vec::new();
             let mut mid_exports: Vec<(usize, crate::decoder::StateExport)> = Vec::new();
             let mut mid_clones: Vec<(usize, Decoder<'a>)> = Vec::new();
+            let mut mid_dflash_caps: Vec<(usize, Vec<Vec<f32>>)> = Vec::new();
             let mut used_tree = false;
             let mut outputs = if verify {
                 let tree_opt = if active.len() == 1 && last - first == 1 {
@@ -1522,6 +1624,7 @@ impl<'a> Scheduler<'a> {
                         &mut mid_snaps,
                         &mut mid_exports,
                         &mut mid_clones,
+                        &mut mid_dflash_caps,
                     );
                     vec![res.map(|(ids, cap)| (ids, 0, 0, cap))]
                 } else {
@@ -1557,6 +1660,38 @@ impl<'a> Scheduler<'a> {
                     Ok((mut decoder, chunk_tokens, (ids, count, replayed, captured))) => {
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         let advanced = if verify { ids.len() } else { plan.scheduled[i] as usize };
+                        let mut pending_dflash_snaps: Vec<([u8; 32], usize, DFlashCheckpoint)> = Vec::new();
+                        if !verify && !mid_dflash_caps.is_empty() && i == first {
+                            if let Some(df) = self.dflash {
+                                let start_pos = sequence.computed;
+                                if sequence.fed_tokens.len() == start_pos {
+                                    for (cp, cap_tail) in mid_dflash_caps.drain(..) {
+                                        if cp > start_pos && cp <= start_pos + advanced {
+                                            let delta = cp - start_pos;
+                                            if let Some(dcp) = Self::snapshot_dflash_advanced(
+                                                df,
+                                                sequence.dflash.as_ref(),
+                                                cp,
+                                                delta,
+                                                &cap_tail,
+                                            ) {
+                                                let key = dflash_prefix_key(
+                                                    &sequence.fed_tokens,
+                                                    &chunk_tokens[..delta],
+                                                    &sequence.image_keys,
+                                                    cp,
+                                                );
+                                                pending_dflash_snaps.push((key, cp, dcp));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    mid_dflash_caps.clear();
+                                }
+                            } else {
+                                mid_dflash_caps.clear();
+                            }
+                        }
                         let mut disable_dflash = false;
                         if let Some(session) = &mut sequence.dflash {
                             session.observe_tokens(&ids);
@@ -1692,6 +1827,7 @@ impl<'a> Scheduler<'a> {
                                         disk_end = Some((sequence.fed_tokens.clone(), sequence.image_keys.clone(), !keep));
                                     }
                                 }
+                                let mut took_end_snap = disk_end.is_some();
                                 if ram_snaps
                                     && disk_end.is_none()
                                     && sequence.computed > sequence.prefix_offset
@@ -1700,6 +1836,22 @@ impl<'a> Scheduler<'a> {
                                 {
                                     if let Some(s) = decoder.snapshot_prompt() {
                                         push_snapshot(&mut sequence.snapshots, Arc::new(s));
+                                        took_end_snap = true;
+                                    }
+                                }
+                                if took_end_snap && sequence.fed_tokens.len() == sequence.computed {
+                                    if let (Some(df), Some(sess)) = (self.dflash, sequence.dflash.as_ref()) {
+                                        if sess.fed_and_pending() == sequence.computed {
+                                            if let Some(dcp) = Self::snapshot_dflash_session(df, sess) {
+                                                let key = dflash_prefix_key(
+                                                    &sequence.fed_tokens,
+                                                    &[],
+                                                    &sequence.image_keys,
+                                                    sequence.computed,
+                                                );
+                                                pending_dflash_snaps.push((key, sequence.computed, dcp));
+                                            }
+                                        }
                                     }
                                 }
                                 // If any deferred peer waits at this exact chunk boundary (`computed`),
@@ -1860,6 +2012,9 @@ impl<'a> Scheduler<'a> {
                         }
                         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
                         sequence.decoder = Some(decoder);
+                        for (key, pos, dcp) in pending_dflash_snaps {
+                            self.save_dflash_checkpoint(key, pos, dcp);
+                        }
                         for (ptoks, pkeys, pdec, psnaps) in publish_clones {
                             self.push_cloned_prefix(ptoks, pkeys, pdec, psnaps);
                         }
@@ -2011,15 +2166,21 @@ impl<'a> Scheduler<'a> {
         snaps_out: &mut Vec<crate::decoder::PromptSnapshot>,
         exports_out: &mut Vec<(usize, crate::decoder::StateExport)>,
         clones_out: &mut Vec<(usize, Decoder<'a>)>,
+        dflash_caps_out: &mut Vec<(usize, Vec<Vec<f32>>)>,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let mut captured_all = Vec::new();
         let mut rel = 0usize;
         for &cp in checkpoints {
             let next_rel = cp - start_pos;
             let sub = &tokens[rel..next_rel];
-            // Earlier checkpoints in this same scheduled chunk may be entirely
-            // outside the draft window. Still compute their KV and snapshots.
-            let taps = if self.checkpoint.config["model_type"] == "qwen4_moe" {
+            let splits_image = image_keys.iter().any(|k| k.start < cp && k.start + k.n_tokens > cp);
+            let want_snap = !splits_image
+                && (disk_at.contains(&cp) || self.prefix_cache_cap > 0 || clone_at.contains(&cp));
+            // Capture trailing DFlash2 features at saved checkpoints too so RAM/SSD
+            // rewinds restore the exact same draft context window as a cold prefill.
+            let taps = if want_snap && capture_layers.is_some() {
+                capture_layers
+            } else if self.checkpoint.config["model_type"] == "qwen4_moe" {
                 let history = self.dflash.map_or(usize::MAX, DFlash2::capture_history);
                 crate::dflash2::capture_suffix(capture_layers, tokens.len() - next_rel, history)
             } else {
@@ -2034,8 +2195,12 @@ impl<'a> Scheduler<'a> {
                 captured_all.clear();
             }
             captured_all.extend(cap);
+            if want_snap && capture_layers.is_some() && !captured_all.is_empty() {
+                let keep = self.dflash.map_or(0, DFlash2::capture_history);
+                let start_cap = captured_all.len().saturating_sub(keep);
+                dflash_caps_out.push((cp, captured_all[start_cap..].to_vec()));
+            }
             let mut exported = false;
-            let splits_image = image_keys.iter().any(|k| k.start < cp && k.start + k.n_tokens > cp);
             if disk_at.contains(&cp) && !splits_image {
                 if let Some(store) = &self.kv_store {
                     let already = if fed_prefix.len() == start_pos {

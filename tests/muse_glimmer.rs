@@ -2109,3 +2109,109 @@ fn muse_glimmer_oq4e_mixed_bits_dflash2_block16_and_batched_cc4() {
     }
     assert!(sched_df.draft_stats().verified > 0, "expected DFlash2 cc=4 to verify drafts");
 }
+
+/// Regression for Issue #44: DFlash2 cold Request 1 vs warm RAM-rewound Request 2/3 AND
+/// in-process SSD-restored Request 2/3 must preserve the full trailing DFlash2 context
+/// window at checkpoints (instead of calling `skip_context(snap_pos)`), producing bit-exact
+/// outputs AND identical per-request `(verified, accepted, replayed)` draft stats.
+#[test]
+fn muse_glimmer_dflash2_ram_rewind_and_ssd_restore_match_cold_context_and_draft_stats() {
+    let tdir = TempDir::new("df44_target");
+    let ddir = TempDir::new("df44_draft");
+    let _oracle = build_synthetic_target(&tdir.0, TargetQuantLayout::Bf16Hf, 4, 32, 1024, 61616);
+    build_synthetic_draft(&ddir.0, DraftLayout::Bf16DFlash2, 71717);
+
+    let target = unsafe { Checkpoint::open(&tdir.0) }.unwrap();
+    let draft = unsafe { DFlash2::open(&ddir.0, &target) }.unwrap();
+
+    // 90-token prompt with checkpoint at 86 (4-token tail) and token_budget=64 so cold
+    // prefill crosses a chunk boundary AND saves mid-chunk checkpoint 86.
+    let prompt: Vec<u32> = (0..90).map(|i| ((i * 7 + 5) % 58) as u32).collect();
+    let cp = 86usize;
+    let max_new = 24usize;
+    let serial = serial_generate(&target, &prompt, max_new);
+
+    let stats_delta = |before: inferrax::scheduler::DraftStats, after: inferrax::scheduler::DraftStats| {
+        (
+            after.verified - before.verified,
+            after.accepted - before.accepted,
+            after.replayed - before.replayed,
+        )
+    };
+
+    // 1) RAM prefix-cache rewind (prefix_cache_entries = 4, disk cache disabled).
+    let mut sched_ram = Scheduler::with_options(
+        &target,
+        Some(&draft),
+        SchedulerOptions {
+            max_sequences: 2,
+            token_budget: 64,
+            lookahead: 7,
+            max_model_len: None,
+            prefix_cache_entries: 4,
+        },
+    )
+    .unwrap();
+
+    let s0 = sched_ram.draft_stats();
+    let l1 = sched_ram.submit_with_checkpoints("cold", prompt.clone(), max_new, &[cp]).unwrap();
+    assert_eq!(l1.cached_tokens, 0);
+    let out_cold = run_scheduler_to_completion(&mut sched_ram).remove("cold").unwrap();
+    let d_cold = stats_delta(s0, sched_ram.draft_stats());
+    assert_eq!(out_cold, serial, "cold DFlash2 diverged from serial");
+    assert!(d_cold.0 > 0, "expected DFlash2 verification activity on cold run");
+
+    for tag in ["ram-warm-1", "ram-warm-2"] {
+        let sb = sched_ram.draft_stats();
+        let l = sched_ram.submit_with_checkpoints(tag, prompt.clone(), max_new, &[cp]).unwrap();
+        assert_eq!(l.cached_tokens, cp, "{tag} must rewind to RAM checkpoint {cp}");
+        let out = run_scheduler_to_completion(&mut sched_ram).remove(tag).unwrap();
+        let d = stats_delta(sb, sched_ram.draft_stats());
+        assert_eq!(out, out_cold, "{tag} diverged from cold DFlash2");
+        assert_eq!(
+            d, d_cold,
+            "{tag} draft stats {d:?} diverged from cold {d_cold:?} (DFlash2 checkpoint context was lost on RAM rewind)"
+        );
+    }
+
+    // 2) SSD disk-cache restore (prefix_cache_entries = 0, disk cache enabled).
+    let disk_dir = TempDir::new("df44_ssd");
+    let mut sched_ssd = Scheduler::with_options(
+        &target,
+        Some(&draft),
+        SchedulerOptions {
+            max_sequences: 2,
+            token_budget: 64,
+            lookahead: 7,
+            max_model_len: None,
+            prefix_cache_entries: 0,
+        },
+    )
+    .unwrap();
+    sched_ssd.set_disk_min_tokens(16);
+    sched_ssd
+        .open_disk_cache(inferrax::kv_store::KvStoreConfig::new(disk_dir.0.clone(), 1 << 30))
+        .unwrap();
+
+    let s0 = sched_ssd.draft_stats();
+    let l1 = sched_ssd.submit_with_checkpoints("ssd-cold", prompt.clone(), max_new, &[cp]).unwrap();
+    assert_eq!(l1.cached_tokens, 0);
+    let out_ssd_cold = run_scheduler_to_completion(&mut sched_ssd).remove("ssd-cold").unwrap();
+    let d_ssd_cold = stats_delta(s0, sched_ssd.draft_stats());
+    sched_ssd.flush_disk_cache();
+    assert_eq!(out_ssd_cold, serial);
+    assert_eq!(d_ssd_cold, d_cold);
+
+    for tag in ["ssd-warm-1", "ssd-warm-2"] {
+        let sb = sched_ssd.draft_stats();
+        let l = sched_ssd.submit_with_checkpoints(tag, prompt.clone(), max_new, &[cp]).unwrap();
+        assert_eq!(l.disk_tokens, cp, "{tag} must restore from SSD checkpoint {cp}");
+        let out = run_scheduler_to_completion(&mut sched_ssd).remove(tag).unwrap();
+        let d = stats_delta(sb, sched_ssd.draft_stats());
+        assert_eq!(out, out_cold, "{tag} diverged from cold DFlash2");
+        assert_eq!(
+            d, d_cold,
+            "{tag} draft stats {d:?} diverged from cold {d_cold:?} (DFlash2 checkpoint context was lost on SSD restore)"
+        );
+    }
+}

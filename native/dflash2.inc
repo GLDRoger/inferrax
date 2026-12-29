@@ -803,6 +803,76 @@ static void encode_dflash_head(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
+    if (slice.direct && drafts >= 1 && drafts <= 16 && s.quant_fmt == 0u &&
+        (s.bits == 5 || s.bits == 6) && (s.format == 1 || s.format == 2) &&
+        s.group == 64 && s.cols >= 256 && (s.cols % 256) == 0 && count > 0) {
+        NSString *key = (drafts <= 4) ? @"dflash_u56_head_simt_m4"
+                      : (drafts <= 8) ? @"dflash_u56_head_simt_m8"
+                                      : @"dflash_u56_head_simt_m16";
+        id<MTLComputePipelineState> simt_pso = nil;
+        @synchronized(linear->quant_psos) {
+            simt_pso = linear->quant_psos[key];
+            if (!simt_pso) {
+                id<MTLFunction> fn = [linear->library newFunctionWithName:key];
+                if (fn) {
+                    simt_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:nil];
+                    if (simt_pso) linear->quant_psos[key] = simt_pso;
+                }
+            }
+        }
+        if (simt_pso) {
+            id<MTLBuffer> weights = (__bridge id<MTLBuffer>)lm_head->packed;
+            struct { uint32_t cols, rows, m, is_f16; } sp = {
+                s.cols, (uint32_t)count, (uint32_t)drafts,
+                ((s.format == 1u) ? 1u : 0u) | ((uint32_t)s.bits << 8u)
+            };
+            [encoder setComputePipelineState:simt_pso];
+            [encoder setBuffer:x_h_buf offset:x_h_off atIndex:0];
+            [encoder setBuffer:weights offset:slice.weights atIndex:1];
+            [encoder setBuffer:weights offset:slice.scales atIndex:2];
+            [encoder setBuffer:weights offset:slice.biases atIndex:3];
+            [encoder setBuffer:linear->staging offset:slice.result atIndex:4];
+            [encoder setBytes:&sp length:sizeof(sp) atIndex:5];
+            [encoder dispatchThreadgroups:MTLSizeMake((count + 7) / 8, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
+    }
+    if (slice.direct && drafts >= 1 && drafts <= 16 && s.quant_fmt == 0u &&
+        s.bits == 8 && (s.format == 1 || s.format == 2) &&
+        s.group == 64 && s.cols >= 256 && (s.cols % 256) == 0 && count > 0) {
+        NSString *key = (drafts <= 4) ? @"dflash_u8_head_simt_m4"
+                      : (drafts <= 8) ? @"dflash_u8_head_simt_m8"
+                                      : @"dflash_u8_head_simt_m16";
+        id<MTLComputePipelineState> simt_pso = nil;
+        @synchronized(linear->quant_psos) {
+            simt_pso = linear->quant_psos[key];
+            if (!simt_pso) {
+                id<MTLFunction> fn = [linear->library newFunctionWithName:key];
+                if (fn) {
+                    simt_pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:nil];
+                    if (simt_pso) linear->quant_psos[key] = simt_pso;
+                }
+            }
+        }
+        if (simt_pso) {
+            id<MTLBuffer> weights = (__bridge id<MTLBuffer>)lm_head->packed;
+            struct { uint32_t cols, rows, m, is_f16; } sp = {
+                s.cols, (uint32_t)count, (uint32_t)drafts, (s.format == 1u) ? 1u : 0u
+            };
+            bool df_staged = (drafts >= 5);
+            [encoder setComputePipelineState:simt_pso];
+            [encoder setBuffer:x_h_buf offset:x_h_off atIndex:0];
+            [encoder setBuffer:weights offset:slice.weights atIndex:1];
+            [encoder setBuffer:weights offset:slice.scales atIndex:2];
+            [encoder setBuffer:weights offset:slice.biases atIndex:3];
+            [encoder setBuffer:linear->staging offset:slice.result atIndex:4];
+            [encoder setBytes:&sp length:sizeof(sp) atIndex:5];
+            [encoder dispatchThreadgroups:MTLSizeMake(df_staged ? ((count + 7) / 8) : ((count + 3) / 4), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(df_staged ? 256 : 128, 1, 1)];
+            return;
+        }
+    }
     project(linear, encoder, lm_head, slice, 0, count, drafts);
 }
 

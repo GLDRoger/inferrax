@@ -839,17 +839,17 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
         if (fnAfn128) st->attn_flash_nax_hd128 = [dev newComputePipelineStateWithFunction:fnAfn128 error:nil];
         id<MTLFunction> fnAfn128Fp16 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_fp16"];
         if (fnAfn128Fp16) st->attn_flash_nax_hd128_fp16 = [dev newComputePipelineStateWithFunction:fnAfn128Fp16 error:nil];
-        id<MTLFunction> fnAfn128Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_int8"];
-        if (fnAfn128Int8) st->attn_flash_nax_hd128_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Int8 error:nil];
         id<MTLFunction> fnAfn128Bm64Fp16 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_bm64_fp16"];
         if (fnAfn128Bm64Fp16) st->attn_flash_nax_hd128_bm64_fp16 = [dev newComputePipelineStateWithFunction:fnAfn128Bm64Fp16 error:nil];
-        id<MTLFunction> fnAfn128Bm64Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_bm64_int8"];
-        if (fnAfn128Bm64Int8) st->attn_flash_nax_hd128_bm64_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Bm64Int8 error:nil];
         id<MTLFunction> fnPf56 = [fast newFunctionWithName:@"ops_prefill_u56_nax"];
         if (fnPf56) st->prefill_u56_nax = [dev newComputePipelineStateWithFunction:fnPf56 error:nil];
     }
     if (linear->has_native_nax) {
-        // Apple10 (M5+) hardware NAX kernels (Metal 4.1 native MXFP8 + small-M decode/verify NAX).
+        // Apple10 (M5+) hardware NAX kernels (W8A16 int8_t / MXFP8 + small-M decode/verify NAX).
+        id<MTLFunction> fnAfn128Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_int8"];
+        if (fnAfn128Int8) st->attn_flash_nax_hd128_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Int8 error:nil];
+        id<MTLFunction> fnAfn128Bm64Int8 = [fast newFunctionWithName:@"ops_attn_flash_nax_hd128_bm64_int8"];
+        if (fnAfn128Bm64Int8) st->attn_flash_nax_hd128_bm64_int8 = [dev newComputePipelineStateWithFunction:fnAfn128Bm64Int8 error:nil];
         id<MTLFunction> fnMgu8 = [fast newFunctionWithName:@"ops_moe_grouped_gate_up_mxfp8_nax"];
         if (fnMgu8) st->moe_grouped_gate_up_mxfp8_nax = [dev newComputePipelineStateWithFunction:fnMgu8 error:nil];
         id<MTLFunction> fnMdn8 = [fast newFunctionWithName:@"ops_moe_grouped_down_mxfp8_nax"];
@@ -1105,7 +1105,7 @@ static bool ops_encode_proj(EmlxLinear *linear, EmlxOpsState *st, id<MTLComputeC
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return true;
             }
-            if (count >= 16u && (s.cols % 32u) == 0u && st->dense_bf16_gemm_nax) {
+            if (use_nax && count > 16u && (s.cols % 32u) == 0u && st->dense_bf16_gemm_nax) {
                 [enc setComputePipelineState:st->dense_bf16_gemm_nax];
                 [enc setBuffer:x_f32 offset:x_f32_off atIndex:0];
                 [enc setBuffer:wb offset:w_off atIndex:1];
@@ -4083,15 +4083,19 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                     id<MTLBuffer> lg_scratch = ops_buf(c->b[3]);
                     uint32_t xh_bytes = (c->proj.layout.cols * 2u + 255u) & ~255u;
                     uint32_t xs_bytes = (c->proj.layout.cols / 64u) * 4u;
+                    bool has_pre_bufs = (pre_xh != nil && pre_xs != nil &&
+                                         c->b[4].off + (size_t)c->proj.layout.cols * 2u <= pre_xh.length &&
+                                         c->b[5].off + (size_t)xs_bytes <= pre_xs.length);
                     bool can_bh = (is_u4_head && (st->affine4_batch_head_nax != nil || st->affine4_batch_head != nil) &&
-                                   (lh_prepped || (lg_scratch != nil && c->b[3].off + xh_bytes + xs_bytes <= lg_scratch.length)));
+                                   (lh_prepped || has_pre_bufs ||
+                                    (lg_scratch != nil && c->b[3].off + xh_bytes + xs_bytes <= lg_scratch.length)));
                     bool can_legacy_head = (is_u4_head && !can_bh && st->affine4_greedy_head != nil &&
                                             c->proj.layout.cols <= 4096u && c->proj.layout.format == 2u);
                     if (can_bh) {
-                        id<MTLBuffer> use_xh_b = lh_prepped ? pre_xh : lg_scratch;
-                        size_t use_xh_o = lh_prepped ? c->b[4].off : c->b[3].off;
-                        id<MTLBuffer> use_xs_b = lh_prepped ? pre_xs : lg_scratch;
-                        size_t use_xs_o = lh_prepped ? c->b[5].off : (c->b[3].off + xh_bytes);
+                        id<MTLBuffer> use_xh_b = (lh_prepped || has_pre_bufs) ? pre_xh : lg_scratch;
+                        size_t use_xh_o = (lh_prepped || has_pre_bufs) ? c->b[4].off : c->b[3].off;
+                        id<MTLBuffer> use_xs_b = (lh_prepped || has_pre_bufs) ? pre_xs : lg_scratch;
+                        size_t use_xs_o = (lh_prepped || has_pre_bufs) ? c->b[5].off : (c->b[3].off + xh_bytes);
                         if (!lh_prepped) {
                             uint32_t G = c->proj.layout.cols / 64u;
                             uint32_t dims[2] = {1u, c->proj.layout.cols};

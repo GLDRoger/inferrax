@@ -1636,7 +1636,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                                 [enc setBuffer:qsa_blk_mem offset:0 atIndex:3];
                                 [enc setBuffer:a->qsa_scores offset:0 atIndex:4];
                                 [enc setBuffer:a->invalid_flag offset:128 atIndex:5];
-                                [enc dispatchThreadgroups:MTLSizeMake((sub_max_blk + 3u) / 4u, sub_m, 1)
+                                [enc dispatchThreadgroups:MTLSizeMake((sub_max_blk + 3u) / 4u, 1, 1)
                                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                             }
                             SP_MARK(2); // qsa_score

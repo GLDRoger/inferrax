@@ -467,7 +467,8 @@ static inline void ops_aff4_mb_xh_impl(constant OpsMultiAff4Params &p, uint tgid
             ulong xb = ulong(k) * cols4;
             float4 xa0 = float4(xh4[xb + wi0 * 2u]), xb0 = float4(xh4[xb + wi0 * 2u + 1u]);
             float4 xa1 = float4(xh4[xb + wi1 * 2u]), xb1 = float4(xh4[xb + wi1 * 2u + 1u]);
-            acc[k] += dot(float4(w0a), xa0) + dot(float4(w0b), xb0) + dot(float4(w1a), xa1) + dot(float4(w1b), xb1);
+            acc[k] += dot(float4(w0a), xa0) + dot(float4(w0b), xb0);
+            acc[k] += dot(float4(w1a), xa1) + dot(float4(w1b), xb1);
         }
     }
     for (; col < p.cols; col += 256u) {
@@ -557,7 +558,8 @@ kernel void ops_affine4_multi_batch_n16(constant OpsMultiAff4Params &p [[buffer(
                 ulong xb = ulong(k) * cols4;
                 float4 xa0 = float4(xh4[xb + wi0 * 2u]), xb0 = float4(xh4[xb + wi0 * 2u + 1u]);
                 float4 xa1 = float4(xh4[xb + wi1 * 2u]), xb1 = float4(xh4[xb + wi1 * 2u + 1u]);
-                acc[k] += dot(float4(w0a), xa0) + dot(float4(w0b), xb0) + dot(float4(w1a), xa1) + dot(float4(w1b), xb1);
+                acc[k] += dot(float4(w0a), xa0) + dot(float4(w0b), xb0);
+                acc[k] += dot(float4(w1a), xa1) + dot(float4(w1b), xb1);
             }
         }
     }
@@ -13243,15 +13245,15 @@ kernel void ops_attn_flash_nax_hd128(device const float *q_buf [[buffer(0)]],
 
     threadgroup half tg_q[BM * BD];       // 8 KB
     threadgroup union {
-        half kv[BK * BD];                 // 16 KB (INT8/wrap K/V or 8 KB out_h epilogue)
+        half kv[BK * BD];                 // 16 KB (INT8/wrap K/V staging)
         struct {
-            half s[BM * BK];              // 4 KB (half s_acc!)
+            float s[BM * BK];             // 8 KB (FP32 s_acc!)
             half4 rp[96 * 4];             // 3 KB
         } sm;
     } sh;
     threadgroup half tg_p[BM * BK];       // 4 KB
     threadgroup half tg_rq[BM * 16];      // 1 KB
-    threadgroup half tg_scale_o[BM];      // 64 B
+    threadgroup float tg_scale_o[BM];     // 128 B
 
     uint first_t = tile_q0 / gqa;
     uint last_q = min(tile_q0 + uint(BM - 1), total_q - 1u);
@@ -13311,21 +13313,21 @@ kernel void ops_attn_flash_nax_hd128(device const float *q_buf [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
-        BM, BK, BD, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+        BM, BK, BD, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
-        BM, BD, BK, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        BM, BD, BK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc_qk, execution_simdgroups<NSG>> op_qk;
     mpp::tensor_ops::matmul2d<desc_pv, execution_simdgroups<NSG>> op_pv;
 
     auto tQ  = tensor<threadgroup half, extents<int, BD, BM>, tensor_inline>(tg_q, extents<int, BD, BM>());
     auto tKV = tensor<threadgroup half, extents<int, BD, BK>, tensor_inline>(sh.kv, extents<int, BD, BK>());
     auto tP  = tensor<threadgroup half, extents<int, BK, BM>, tensor_inline>(tg_p, extents<int, BK, BM>());
-    auto tS  = tensor<threadgroup half, extents<int, BK, BM>, tensor_inline>(sh.sm.s, extents<int, BK, BM>());
-    auto s_acc = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), half>();
-    auto o_acc = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), half>();
+    auto tS  = tensor<threadgroup float, extents<int, BK, BM>, tensor_inline>(sh.sm.s, extents<int, BK, BM>());
+    auto s_acc = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+    auto o_acc = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
-        if (o_acc.is_valid_element(i)) o_acc[i] = 0.0h;
+        if (o_acc.is_valid_element(i)) o_acc[i] = 0.0f;
     }
 
     device half *k_h_base = const_cast<device half *>(reinterpret_cast<device const half *>(k_cache)) + ulong(kh) * 128ul;
@@ -13461,7 +13463,7 @@ kernel void ops_attn_flash_nax_hd128(device const float *q_buf [[buffer(0)]],
             tg_p[r * 64u + lane + 32u] = half(pb * inv_ln);
             my_m[ri] = m_new;
             my_l[ri] = l_new;
-            if (lane == 0u) tg_scale_o[r] = half(l_old_s * inv_ln);
+            if (lane == 0u) tg_scale_o[r] = l_old_s * inv_ln;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -13494,27 +13496,23 @@ kernel void ops_attn_flash_nax_hd128(device const float *q_buf [[buffer(0)]],
         }
     }
 
-    // o_acc is ALREADY normalized! Store half[32x128] (8 KB) into sh.kv, fuse optional sigmoid gate, write float4!
-    device float4 *out4 = reinterpret_cast<device float4 *>(out);
-    device const float4 *gate4 = reinterpret_cast<device const float4 *>(gate);
-    auto tOut = tensor<threadgroup half, extents<int, BD, BM>, tensor_inline>(sh.kv, extents<int, BD, BM>());
-    o_acc.store(tOut);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup const half4 *out_tg4 = reinterpret_cast<threadgroup const half4 *>(sh.kv);
-    for (uint vi = tid; vi < 1024u; vi += 128u) {
-        uint r = vi >> 5;
-        uint c4 = vi & 31u;
-        uint qf = tile_q0 + r;
-        if (qf < total_q) {
-            uint tr = qf / gqa;
-            uint hr = kh * gqa + (qf % gqa);
-            ulong ooff4 = (ulong(tr) * p.nq + hr) * 32ul + c4;
-            float4 res = float4(out_tg4[vi]);
-            if (p.has_gate != 0u) {
-                float4 g = gate4[ooff4];
-                res /= (float4(1.0f) + exp(-g));
+    // Direct FP32 register epilogue (zero epilogue barrier, full FP32 precision!)
+    bool use_gate = (p.has_gate & 1u) != 0u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
+        if (o_acc.is_valid_element(i)) {
+            auto coord = o_acc.get_multidimensional_index(i);
+            uint d = uint(coord[0]);
+            uint r = uint(coord[1]);
+            uint qf = tile_q0 + r;
+            if (qf < total_q) {
+                uint tr = qf / gqa;
+                uint hr = kh * gqa + (qf % gqa);
+                ulong ooff = (ulong(tr) * p.nq + hr) * 128ul + d;
+                float res = o_acc[i];
+                if (use_gate) res /= (1.0f + exp(-gate[ooff]));
+                out[ooff] = res;
             }
-            out4[ooff4] = res;
         }
     }
 }

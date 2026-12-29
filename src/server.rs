@@ -326,12 +326,19 @@ pub fn recommended_cache_budgets(model: &Checkpoint) -> (usize, usize) {
     } else {
         "model"
     };
+    let q4_head = if model.has("language_model.lm_head.weight") {
+        "language_model.lm_head"
+    } else {
+        "lm_head"
+    };
     let qwen4_wide_shared = model_type == "qwen4_moe_text"
         && [
             format!("{q4_prefix}.layers.0.mlp.shared_expert.gate_proj"),
             format!("{q4_prefix}.layers.0.linear_attn.in_proj_qkv"),
             format!("{q4_prefix}.layers.0.self_attn.q_proj"),
             format!("{q4_prefix}.layers.3.self_attn.q_proj"),
+            format!("{q4_prefix}.layers.3.self_attn.o_proj"),
+            q4_head.to_owned(),
         ]
         .iter()
         .any(|name| {
@@ -4195,6 +4202,7 @@ impl Server {
             Option<VisionConfig>,
             Option<(usize, usize, usize)>,
             usize,
+            usize,
             Option<PathBuf>,
             Option<Arc<crate::kv_store::KvStore>>,
         );
@@ -4240,6 +4248,7 @@ impl Server {
                     };
                     model.set_shared_cache_bytes(shared_budget);
                     model.set_expert_cache_bytes(expert_budget)?;
+                    cfg_for_thread.shared_cache_bytes = shared_budget;
                     cfg_for_thread.expert_cache_bytes = expert_budget;
                     if model_type == "mistral_large5" || model_type.starts_with("deepseek_") {
                         model.preflight_expert_slab()?;
@@ -4443,6 +4452,7 @@ impl Server {
                             resolved_max_len,
                             vision_cfg_public,
                             lora_meta,
+                            cfg_for_thread.shared_cache_bytes,
                             cfg_for_thread.expert_cache_bytes,
                             resolved_disk_dir,
                             opened_kv_store,
@@ -4755,6 +4765,7 @@ impl Server {
             max_model_len,
             vision_config,
             lora_meta,
+            resolved_shared_budget,
             resolved_expert_budget,
             disk_dir,
             kv_store,
@@ -4763,6 +4774,7 @@ impl Server {
             .map_err(|_| "engine thread exited during startup".to_owned())??;
 
         let mut config = config;
+        config.shared_cache_bytes = resolved_shared_budget;
         config.expert_cache_bytes = resolved_expert_budget;
 
         let created_unix = SystemTime::now()

@@ -170,7 +170,7 @@ static EmlxM5State *m5_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         }
         st->p.q2_lm_head_topk_batch[t] = pso;
     }
-    if (linear->has_metal41) {
+    if (linear->has_metal41 && linear->has_native_nax) {
         st->p.nax_q8_16x64 = quant_get_pso(linear, @"quant_nax_int8_g64_hyb_16x64", 0, false);
         st->p.cast_f32_to_f16 = quant_get_pso(linear, @"quant_cast_f32_to_f16", 0, false);
         st->p.m5_clamp_f32 = quant_get_pso(linear, @"quant_apply_m5_clamp_f32", 0, false);
@@ -530,7 +530,7 @@ static bool m5_encode_q8_opt_nax(EmlxLinear *linear, const M5Pipelines *p,
                                  size_t count, float clamp_scale) {
     if (job->layout.quant_fmt != 0u && cast_off != SIZE_MAX &&
         count >= 5u && count <= 16u && job->rows >= 2048u &&
-        linear->has_metal41 && p->cast_f32_to_f16 != nil &&
+        linear->has_metal41 && linear->has_native_nax && p->cast_f32_to_f16 != nil &&
         (clamp_scale == 0.0f || p->m5_clamp_f32 != nil)) {
         uint32_t qfmt = job->layout.quant_fmt - 1u;
         if (job->packed && quant_nax_supported_shape(linear, qfmt, (uint32_t)job->rows, job->layout.cols)) {
@@ -782,6 +782,7 @@ bool emlx_mistral5_forward_batch(void *handle,
         size_t off_nax_cast0 = SIZE_MAX, off_nax_cast1 = SIZE_MAX;
         size_t off_mqa_part_ml = SIZE_MAX, off_mqa_part_o = SIZE_MAX;
         bool use_nax_batch = (count >= 5u && count <= 16u &&
+                              linear->has_native_nax &&
                               (p->nax_q8_16x64 != nil || linear->has_metal41) &&
                               p->cast_f32_to_f16 != nil);
         bool has_any_idx = false;

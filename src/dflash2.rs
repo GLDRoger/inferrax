@@ -1858,14 +1858,7 @@ impl DFlash2 {
             )
         };
         let state = NonNull::new(ptr).ok_or_else(|| metal_error(&error))?;
-        let tail_start = if self.valid_vocab_size >= 200_000 {
-            // Muse Glimmer special tokens live at 200_000..valid_vocab_size (2,048 tail tokens).
-            (200_000usize.min(self.valid_vocab_size - 512) & !63) as u32
-        } else if self.valid_vocab_size >= 163_840 {
-            ((self.valid_vocab_size - 512) & !63) as u32
-        } else {
-            self.valid_vocab_size as u32
-        };
+        let tail_start = compute_tail_start(self.dense_target, self.valid_vocab_size);
         let max_d = self.max_drafts();
         let hidden = self.cfg.hidden as usize;
         let k = self.cfg.selector_top_k as usize;
@@ -3199,6 +3192,28 @@ impl Session {
         self.fed + self.pending.len() / self.concat_dim
     }
 
+    /// True if at least one row has already been ingested into the GPU KV ring buffer.
+    pub(crate) fn has_ingested_kv(&self) -> bool {
+        self.fed > self.valid_from
+    }
+
+    /// Snapshot CPU-only pending rows for a cold prefill checkpoint (`!has_ingested_kv()`).
+    pub(crate) fn snapshot_pending(&self) -> (usize, usize, Vec<f32>) {
+        (self.fed, self.valid_from, self.pending.clone())
+    }
+
+    /// Restore a cold prefill checkpoint's pending rows into a fresh `Session`.
+    pub(crate) fn restore_pending(&mut self, fed: usize, valid_from: usize, pending: Vec<f32>) {
+        self.fed = fed;
+        self.valid_from = valid_from;
+        self.pending = pending;
+    }
+
+    /// Reset prompt vocabulary-tier tracking before re-observing a full prompt on rewind.
+    pub(crate) fn reset_seen_max_regular(&mut self) {
+        self.seen_max_regular = 0;
+    }
+
     /// Advance the logical context counter for prompt prefix positions dropped
     /// before DFlash2's sliding window during fast long-context prefill.
     pub fn skip_context(&mut self, rows: usize) {
@@ -3293,8 +3308,24 @@ impl Session {
         }
     }
 
+    pub(crate) fn observe_prompt(&mut self, tokens: &[u32]) {
+        let mut regs: Vec<u32> = tokens
+            .iter()
+            .copied()
+            .filter(|&u| u < self.tail_start)
+            .collect();
+        if regs.is_empty() {
+            return;
+        }
+        regs.sort_unstable();
+        let idx = (regs.len() * 940 / 1000).min(regs.len() - 1);
+        if regs[idx] > self.seen_max_regular {
+            self.seen_max_regular = regs[idx];
+        }
+    }
+
     pub(crate) fn observe_i32(&mut self, tokens: &[i32]) {
-        // Use the 92nd percentile of prompt regular tokens so a single isolated
+        // Use the 94th percentile of prompt regular tokens so a single isolated
         // chat-template marker (e.g. role name) does not force a wide BPE tier
         // while non-Latin prompts still immediately select their full script range.
         // Any single target-verified output token still widens immediately.
@@ -3310,6 +3341,19 @@ impl Session {
         if regs[idx] > self.seen_max_regular {
             self.seen_max_regular = regs[idx];
         }
+    }
+}
+
+#[inline]
+fn compute_tail_start(dense_target: bool, valid_vocab_size: usize) -> u32 {
+    if dense_target && valid_vocab_size >= 200_000 {
+        // Muse Glimmer special tokens live at 200_000..valid_vocab_size (2,048 tail tokens).
+        (200_000usize.min(valid_vocab_size - 512) & !63) as u32
+    } else if valid_vocab_size >= 163_840 {
+        // Qwen4 special/thinking tokens live in the trailing 512 IDs (248,044..248,320).
+        ((valid_vocab_size - 512) & !63) as u32
+    } else {
+        valid_vocab_size as u32
     }
 }
 
@@ -4289,5 +4333,234 @@ mod tests {
             a.observe_round(da, da.min(4), ctx);
             b.observe_round(db, db.min(4), ctx);
         }
+    }
+
+    #[test]
+    fn tail_start_matches_qwen4_and_muse_glimmer_vocab_layouts() {
+        // Qwen4 (MoE, dense_target=false, vocab=248_320) must score only 512 tail rows (247_808..248_320),
+        // not 48_320 rows starting at 200_000.
+        assert_eq!(compute_tail_start(false, 248_320), 247_808);
+        // Muse Glimmer (dense_target=true, vocab=202_048) keeps 200_000 aligned down to 64.
+        assert_eq!(compute_tail_start(true, 202_048), 200_000);
+        // Smaller vocabularies keep tail_start == valid_vocab_size (full scoring).
+        assert_eq!(compute_tail_start(false, 151_936), 151_936);
+    }
+
+    #[test]
+    fn metal_dflash2_promoted_g128_u6_and_u8_heads_match_cpu_oracle() {
+        use half::f16;
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("emlx-dflash2-g128-head-{}-{id}", std::process::id()));
+        let draft_dir = root.join("draft");
+        fs::create_dir_all(&draft_dir).unwrap();
+
+        let (d, inter, nq, nk, hd, vocab, rank, top_k, gs, ks, window) = (256, 256, 4, 2, 64, 1024, 32, 8, 16, 2, 32);
+        let eps = 1e-6_f32;
+        let theta = 10_000.0_f32;
+        let mask_id = 1020u32;
+        let embed_w = vals(vocab * d, 19, 0.25);
+
+        // Minimal 1-layer draft checkpoint (block_size=16 so drafts=3, 7, 15 all run in one call).
+        let mut st_tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            ("fc.weight".into(), vec![d, d], vals(d * d, 3, 0.1)),
+            ("hidden_norm.weight".into(), vec![d], pos_vals(d, 4)),
+            ("norm.weight".into(), vec![d], pos_vals(d, 5)),
+            ("candidate_selector.hidden_projection.weight".into(), vec![rank, d], vals(rank * d, 6, 0.1)),
+            ("candidate_selector.predecessor_codebook".into(), vec![vocab, rank], vals(vocab * rank, 7, 0.1)),
+            ("candidate_selector.successor_codebook".into(), vec![vocab, rank], vals(vocab * rank, 8, 0.1)),
+            ("layers.0.input_layernorm.weight".into(), vec![d], pos_vals(d, 20)),
+            ("layers.0.post_attention_layernorm.weight".into(), vec![d], pos_vals(d, 21)),
+            ("layers.0.attention_conv.base_kernel".into(), vec![2, ks, d], vals(2 * ks * d, 22, 0.2)),
+            ("layers.0.attention_conv.kernel_projection.weight".into(), vec![2 * ks * d / gs, d], vals((2 * ks * d / gs) * d, 23, 0.1)),
+            ("layers.0.mlp_conv.base_kernel".into(), vec![2, ks, d], vals(2 * ks * d, 24, 0.2)),
+            ("layers.0.mlp_conv.kernel_projection.weight".into(), vec![2 * ks * d / gs, d], vals((2 * ks * d / gs) * d, 25, 0.1)),
+            ("layers.0.self_attn.q_proj.weight".into(), vec![nq * hd, d], vals(nq * hd * d, 26, 0.1)),
+            ("layers.0.self_attn.k_proj.weight".into(), vec![nk * hd, d], vals(nk * hd * d, 27, 0.1)),
+            ("layers.0.self_attn.v_proj.weight".into(), vec![nk * hd, d], vals(nk * hd * d, 28, 0.1)),
+            ("layers.0.self_attn.o_proj.weight".into(), vec![d, nq * hd], vals(d * nq * hd, 29, 0.1)),
+            ("layers.0.self_attn.q_norm.weight".into(), vec![hd], pos_vals(hd, 30)),
+            ("layers.0.self_attn.k_norm.weight".into(), vec![hd], pos_vals(hd, 31)),
+            ("layers.0.mlp.gate_proj.weight".into(), vec![inter, d], vals(inter * d, 32, 0.1)),
+            ("layers.0.mlp.up_proj.weight".into(), vec![inter, d], vals(inter * d, 33, 0.1)),
+            ("layers.0.mlp.down_proj.weight".into(), vec![d, inter], vals(d * inter, 34, 0.1)),
+        ];
+        fs::write(
+            draft_dir.join("config.json"),
+            json!({
+                "hidden_size": d, "intermediate_size": inter, "num_hidden_layers": 1,
+                "num_attention_heads": nq, "num_key_value_heads": nk, "head_dim": hd,
+                "vocab_size": vocab, "block_size": 16, "sliding_window": window,
+                "is_causal": true, "rms_norm_eps": eps, "rope_theta": theta,
+                "dflash_config": {
+                    "block_size": 16, "target_layer_ids": [2], "mask_token_id": mask_id,
+                    "conv_kernel_size": ks, "conv_group_size": gs,
+                    "selector_rank": rank, "selector_top_k": top_k
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let refs: Vec<(&str, &[usize], Vec<f32>)> = st_tensors
+            .iter_mut()
+            .map(|(n, s, v)| (n.as_str(), s.as_slice(), v.clone()))
+            .collect();
+        write_safetensors(&draft_dir.join("model.safetensors"), &refs);
+
+        // Test 6-bit and 8-bit group-128 lm_head with both BF16 and F16 scales/biases
+        // (exercises promote_g128 + dflash_u56_head_simt_m4/m8/m16 + dflash_u8_head_simt_m4/m8/m16).
+        for &(bits, use_f16) in &[(8usize, false), (8, true), (6, false), (6, true)] {
+            let target_dir = root.join(format!("target_b{bits}_{}", if use_f16 { "f16" } else { "bf16" }));
+            fs::create_dir_all(&target_dir).unwrap();
+            let group = 128usize;
+            let words_per_row = (d * bits) / 32;
+            let row_bytes = words_per_row * 4;
+            let mut codes = vec![0u8; vocab * row_bytes];
+            let mut scales = vec![0u8; vocab * (d / group) * 2];
+            let mut biases = vec![0u8; vocab * (d / group) * 2];
+            let mut head_f32 = vec![0.0f32; vocab * d];
+            let qmask = (1u32 << bits) - 1;
+            for r in 0..vocab {
+                for g in 0..(d / group) {
+                    let raw_sc = 0.015 + 0.004 * ((r + g * 3) % 7) as f32;
+                    let raw_bi = -0.3 + 0.05 * ((r * 5 + g) % 5) as f32;
+                    let (sc, bi, sb, bb) = if use_f16 {
+                        let sf = f16::from_f32(raw_sc);
+                        let bf = f16::from_f32(raw_bi);
+                        (sf.to_f32(), bf.to_f32(), sf.to_le_bytes(), bf.to_le_bytes())
+                    } else {
+                        let sf = bf16::from_f32(raw_sc);
+                        let bf = bf16::from_f32(raw_bi);
+                        (sf.to_f32(), bf.to_f32(), sf.to_le_bytes(), bf.to_le_bytes())
+                    };
+                    let poff = (r * (d / group) + g) * 2;
+                    scales[poff..poff + 2].copy_from_slice(&sb);
+                    biases[poff..poff + 2].copy_from_slice(&bb);
+                    for j in 0..group {
+                        let c = g * group + j;
+                        let q = ((r * 11 + c * 17 + g * 5) as u32) & qmask;
+                        head_f32[r * d + c] = (q as f32) * sc + bi;
+                        let bit_pos = c * bits;
+                        let byte_pos = r * row_bytes + (bit_pos / 8);
+                        let bit_off = bit_pos % 8;
+                        let shifted = q << bit_off;
+                        codes[byte_pos] |= (shifted & 0xff) as u8;
+                        if bit_off + bits > 8 {
+                            codes[byte_pos + 1] |= ((shifted >> 8) & 0xff) as u8;
+                        }
+                    }
+                }
+            }
+            let p_dtype = if use_f16 { "F16" } else { "BF16" };
+            fs::write(
+                target_dir.join("config.json"),
+                json!({
+                    "model_type": "qwen4_moe",
+                    "quantization": {"bits": bits, "group_size": group, "mode": "affine"},
+                    "text_config": {
+                        "model_type": "qwen4_moe_text",
+                        "hidden_size": d,
+                        "vocab_size": vocab,
+                        "num_hidden_layers": 6
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            {
+                let mut header = json!({});
+                let mut data = Vec::new();
+                let start = data.len();
+                for &v in &embed_w { data.extend_from_slice(&bf16::from_f32(v).to_le_bytes()); }
+                header["language_model.model.embed_tokens.weight"] = json!({"shape": [vocab, d], "dtype": "BF16", "data_offsets": [start, data.len()]});
+                let s0 = data.len(); data.extend_from_slice(&codes);
+                header["language_model.lm_head.weight"] = json!({"shape": [vocab, words_per_row], "dtype": "U32", "data_offsets": [s0, data.len()]});
+                let s1 = data.len(); data.extend_from_slice(&scales);
+                header["language_model.lm_head.scales"] = json!({"shape": [vocab, d / group], "dtype": p_dtype, "data_offsets": [s1, data.len()]});
+                let s2 = data.len(); data.extend_from_slice(&biases);
+                header["language_model.lm_head.biases"] = json!({"shape": [vocab, d / group], "dtype": p_dtype, "data_offsets": [s2, data.len()]});
+                let mut h = header.to_string().into_bytes();
+                h.resize(h.len().next_multiple_of(8), b' ');
+                let mut out = Vec::with_capacity(8 + h.len() + data.len());
+                out.extend_from_slice(&(h.len() as u64).to_le_bytes());
+                out.extend_from_slice(&h);
+                out.extend_from_slice(&data);
+                fs::write(target_dir.join("model.safetensors"), out).unwrap();
+            }
+
+            let mut target = unsafe { Checkpoint::open(&target_dir) }.unwrap();
+            target.set_shared_cache_bytes(32 << 20);
+            let head_m = target.projection_matrix("language_model.lm_head", None).unwrap();
+            assert!(
+                head_m.packed.is_some_and(|p| p.expanded_g64),
+                "expected {bits}-bit g128 {p_dtype} lm_head to promote to packed g64"
+            );
+            let native_head = NativeProjection::matrix(&head_m).unwrap();
+            let draft = unsafe { DFlash2::open(&draft_dir, &target) }.unwrap();
+            let mut sess = draft.session().unwrap();
+            sess.push_context(&[vals(d, 77, 0.3), vals(d, 78, 0.3)]).unwrap();
+
+            // Exercise m4 (drafts=3), m8 (drafts=7), and m16 (drafts=15) heads against CPU oracle.
+            let mut first = true;
+            for drafts in [3usize, 7, 15] {
+                let block_len = drafts + 1;
+                let mut blk = Vec::with_capacity(block_len * d);
+                blk.extend_from_slice(&embed_w[5 * d..6 * d]);
+                for _ in 0..drafts {
+                    blk.extend_from_slice(&embed_w[mask_id as usize * d..(mask_id as usize + 1) * d]);
+                }
+                let mut out_hidden = vec![0.0f32; drafts * d];
+                let mut out_proj = vec![0.0f32; drafts * rank];
+                let mut topk_ids = vec![0u32; drafts * top_k];
+                let mut topk_vals = vec![0.0f32; drafts * top_k];
+                let mut used_gpu = false;
+                let mut err = [0u8; 4096];
+                let ctx_ptr = if first { sess.pending.as_ptr() } else { ptr::null() };
+                let ctx_pos = if first { 0u32 } else { 2u32 };
+                let ctx_n = if first { 2u32 } else { 0u32 };
+                first = false;
+                let ok1 = unsafe {
+                    emlx_dflash2_step(
+                        draft.linear_ptr, draft.handle.as_ptr(), sess.state.as_ptr(),
+                        ctx_ptr, ctx_pos, ctx_n, 0, blk.as_ptr(), block_len as u32,
+                        ptr::null(), 0, 0,
+                        out_hidden.as_mut_ptr(), out_proj.as_mut_ptr(),
+                        topk_ids.as_mut_ptr(), topk_vals.as_mut_ptr(),
+                        &mut used_gpu, err.as_mut_ptr().cast(), err.len(),
+                    )
+                };
+                assert!(ok1 && !used_gpu);
+                let ok2 = unsafe {
+                    emlx_dflash2_step(
+                        draft.linear_ptr, draft.handle.as_ptr(), sess.state.as_ptr(),
+                        ptr::null(), 2, 0, 0, blk.as_ptr(), block_len as u32,
+                        &native_head, 0, 0,
+                        ptr::null_mut(), out_proj.as_mut_ptr(),
+                        topk_ids.as_mut_ptr(), topk_vals.as_mut_ptr(),
+                        &mut used_gpu, err.as_mut_ptr().cast(), err.len(),
+                    )
+                };
+                assert!(ok2 && used_gpu, "{bits}-bit {p_dtype} drafts={drafts} did not use GPU head");
+                let all_logits = cpu_mm(&out_hidden, &head_f32, d);
+                for p in 0..drafts {
+                    let row = &all_logits[p * vocab..(p + 1) * vocab];
+                    let mut top: Vec<(u32, f32)> = (0..vocab).map(|i| (i as u32, row[i])).collect();
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    top.truncate(top_k);
+                    for c in 0..top_k {
+                        let gid = topk_ids[p * top_k + c];
+                        let gval = topk_vals[p * top_k + c];
+                        let tol = 0.05 + 0.003 * top[c].1.abs();
+                        assert!(
+                            (gval - top[c].1).abs() < tol,
+                            "{bits}-bit {p_dtype} drafts={drafts} pos={p} rank={c}: gpu=({gid},{gval}) vs cpu=({},{}) tol={tol}",
+                            top[c].0, top[c].1
+                        );
+                    }
+                }
+            }
+            drop((sess, draft, target));
+        }
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

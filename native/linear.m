@@ -359,7 +359,11 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
                 options.languageVersion = MTLLanguageVersion4_0;
                 issue = nil;
                 library = [device newLibraryWithSource:source options:options error:&issue];
-                if (library) linear->has_metal40 = true;
+                if (library) {
+                    linear->has_metal40 = true;
+                } else if (issue) {
+                    fprintf(stderr, "Metal 4.0 library compile error: %s\n", issue.localizedDescription.UTF8String);
+                }
             }
         }
 #endif

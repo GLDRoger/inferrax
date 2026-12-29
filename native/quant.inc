@@ -161,9 +161,30 @@ static void quant_prewarm(EmlxLinear *linear, uint32_t fmt) {
     (void)quant_get_pso(linear, @"quant_reduce_splitk_row", 0, false);
     (void)quant_get_pso(linear, @"quant_reduce_swiglu", 0, false);
     (void)quant_get_pso(linear, @"quant_reduce_swiglu_row", 0, false);
-    if (nax) (void)quant_get_pso(linear, nax, 0, false);
-    if (swig) (void)quant_get_pso(linear, swig, 0, false);
-    if (swig_sk) (void)quant_get_pso(linear, swig_sk, 0, false);
+    if (linear->has_native_nax) {
+        if (nax) (void)quant_get_pso(linear, nax, 0, false);
+        if (swig) (void)quant_get_pso(linear, swig, 0, false);
+        if (swig_sk) (void)quant_get_pso(linear, swig_sk, 0, false);
+    } else {
+        NSString *m3_16 = nil, *m3_sw16 = nil;
+        switch (fmt) {
+            case QuantFmtFp16:       m3_16 = @"quant_m3_fp16_16x64";     m3_sw16 = @"quant_m3_swiglu_fp16_16x64"; break;
+            case QuantFmtBf16:       m3_16 = @"quant_m3_bf16_16x64";     m3_sw16 = @"quant_m3_swiglu_bf16_16x64"; break;
+            case QuantFmtInt8Affine: m3_16 = @"quant_m3_int8_g64_16x64"; break;
+            case QuantFmtInt8Row:    m3_16 = @"quant_m3_int8_row_16x64"; m3_sw16 = @"quant_m3_swiglu_int8_row_16x64"; break;
+            case QuantFmtMxInt8:     m3_16 = @"quant_m3_mxint8_16x64";   m3_sw16 = @"quant_m3_swiglu_mxint8_16x64"; break;
+            case QuantFmtInt4Affine: m3_16 = @"quant_m3_int4_g64_16x64"; break;
+            case QuantFmtMxInt4:     m3_16 = @"quant_m3_mxint4_16x64";   m3_sw16 = @"quant_m3_swiglu_mxint4_16x64"; break;
+            case QuantFmtMxFp8:      m3_16 = @"quant_m3_mxfp8_16x64";    m3_sw16 = @"quant_m3_swiglu_mxfp8_16x64"; break;
+            case QuantFmtMxFp4:      m3_16 = @"quant_m3_mxfp4_16x64";    m3_sw16 = @"quant_m3_swiglu_mxfp4_16x64"; break;
+            case QuantFmtNvFp8:      m3_16 = @"quant_m3_nvfp8_16x64";    m3_sw16 = @"quant_m3_swiglu_nvfp8_16x64"; break;
+            case QuantFmtNvFp4:      m3_16 = @"quant_m3_nvfp4_16x64";    m3_sw16 = @"quant_m3_swiglu_nvfp4_16x64"; break;
+            case QuantFmtInt4Row:    m3_16 = @"quant_m3_int4_row_16x64"; m3_sw16 = @"quant_m3_swiglu_int4_row_16x64"; break;
+            default: break;
+        }
+        if (m3_16) (void)quant_get_pso(linear, m3_16, 0, false);
+        if (m3_sw16) (void)quant_get_pso(linear, m3_sw16, 0, false);
+    }
     for (uint32_t m = 1; m <= 8; ++m) {
         if (simt) {
             (void)quant_get_pso(linear, simt, m, false);
@@ -544,31 +565,38 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
 
 simt_fallback:
     if (force_mode == 2) return false;
-    // Hardware Metal 3.1+ simdgroup_matrix 64x64 tiled GEMM for prefill / large-M on
-    // pre-M5 Apple Silicon (M1-M4 on macOS 15/26/27) and Metal 3.2 fallback!
-    // Reuses every weight tile across 64 tokens via native AMX/simdgroup_half8x8 MMA
-    // without touching emulated Metal 4 matmul2d. Keeps inputs <= 16 (decode & verify)
-    // on bit-exact FP32 SIMT. (force_mode == 3 forces this path for unit tests.)
-    if ((force_mode == 3 || (force_mode == 0 && !linear->has_native_nax && inputs > 16u && rows >= 16u)) &&
-        cols >= 64u && (cols % 64u) == 0u) {
+    // Hardware Metal 3.1+ simdgroup_matrix 16x64 / 64x64 tiled GEMM for pre-M5 Apple
+    // Silicon (M1-M4 on macOS 15/26/27) and Metal 3.2 fallback!
+    // - 64x64: prefill / large-M (inputs > 16)
+    // - 16x64: small-M FP16-activation GEMMs (inputs = 5..16, e.g. DFlash2 draft steps)
+    //   reading every weight tile ONCE across all M tokens via native AMX instead of 2-4
+    //   SIMT passes. FP32 target decode/verify (x_f16 == 0, inputs <= 16) stays on bit-exact
+    //   FP32 SIMT. (force_mode == 3 forces this path for unit tests.)
+    bool use_m3_16 = (force_mode == 3 && inputs <= 16u) ||
+                     (force_mode == 0 && !linear->has_native_nax && x_f16 != 0u &&
+                      inputs >= 5u && inputs <= 16u && rows >= 64u);
+    bool use_m3_64 = (force_mode == 3 && inputs > 16u) ||
+                     (force_mode == 0 && !linear->has_native_nax && inputs > 16u && rows >= 16u);
+    if ((use_m3_16 || use_m3_64) && cols >= 64u && (cols % 64u) == 0u) {
         NSString *m3_name = nil;
         switch (fmt) {
-            case QuantFmtFp16:       m3_name = @"quant_m3_fp16_64x64"; break;
-            case QuantFmtBf16:       m3_name = @"quant_m3_bf16_64x64"; break;
-            case QuantFmtInt8Affine: m3_name = @"quant_m3_int8_g64_64x64"; break;
-            case QuantFmtInt8Row:    m3_name = @"quant_m3_int8_row_64x64"; break;
-            case QuantFmtMxInt8:     m3_name = @"quant_m3_mxint8_64x64"; break;
-            case QuantFmtInt4Affine: m3_name = @"quant_m3_int4_g64_64x64"; break;
-            case QuantFmtMxInt4:     m3_name = @"quant_m3_mxint4_64x64"; break;
-            case QuantFmtMxFp8:      m3_name = @"quant_m3_mxfp8_64x64"; break;
-            case QuantFmtMxFp4:      m3_name = @"quant_m3_mxfp4_64x64"; break;
-            case QuantFmtNvFp8:      m3_name = @"quant_m3_nvfp8_64x64"; break;
-            case QuantFmtNvFp4:      m3_name = @"quant_m3_nvfp4_64x64"; break;
-            case QuantFmtInt4Row:    m3_name = @"quant_m3_int4_row_64x64"; break;
+            case QuantFmtFp16:       m3_name = use_m3_16 ? @"quant_m3_fp16_16x64"     : @"quant_m3_fp16_64x64"; break;
+            case QuantFmtBf16:       m3_name = use_m3_16 ? @"quant_m3_bf16_16x64"     : @"quant_m3_bf16_64x64"; break;
+            case QuantFmtInt8Affine: m3_name = use_m3_16 ? @"quant_m3_int8_g64_16x64" : @"quant_m3_int8_g64_64x64"; break;
+            case QuantFmtInt8Row:    m3_name = use_m3_16 ? @"quant_m3_int8_row_16x64" : @"quant_m3_int8_row_64x64"; break;
+            case QuantFmtMxInt8:     m3_name = use_m3_16 ? @"quant_m3_mxint8_16x64"   : @"quant_m3_mxint8_64x64"; break;
+            case QuantFmtInt4Affine: m3_name = use_m3_16 ? @"quant_m3_int4_g64_16x64" : @"quant_m3_int4_g64_64x64"; break;
+            case QuantFmtMxInt4:     m3_name = use_m3_16 ? @"quant_m3_mxint4_16x64"   : @"quant_m3_mxint4_64x64"; break;
+            case QuantFmtMxFp8:      m3_name = use_m3_16 ? @"quant_m3_mxfp8_16x64"    : @"quant_m3_mxfp8_64x64"; break;
+            case QuantFmtMxFp4:      m3_name = use_m3_16 ? @"quant_m3_mxfp4_16x64"    : @"quant_m3_mxfp4_64x64"; break;
+            case QuantFmtNvFp8:      m3_name = use_m3_16 ? @"quant_m3_nvfp8_16x64"    : @"quant_m3_nvfp8_64x64"; break;
+            case QuantFmtNvFp4:      m3_name = use_m3_16 ? @"quant_m3_nvfp4_16x64"    : @"quant_m3_nvfp4_64x64"; break;
+            case QuantFmtInt4Row:    m3_name = use_m3_16 ? @"quant_m3_int4_row_16x64" : @"quant_m3_int4_row_64x64"; break;
             default: break;
         }
         id<MTLComputePipelineState> p_m3 = m3_name ? quant_get_pso(linear, m3_name, 0, false) : nil;
         if (p_m3) {
+            uint32_t m3_bm = use_m3_16 ? 16u : 64u;
             QuantMatParams p = {inputs, rows, cols, x_f16, out_f16, 1u, tensor_scale, 1.0f, stop_addr, clamp_scale, 0u};
             [enc setComputePipelineState:p_m3];
             [enc setBuffer:x_buf offset:x_off atIndex:0];
@@ -586,7 +614,7 @@ simt_fallback:
                 [enc setBuffer:y_buf offset:y_off atIndex:3];
                 [enc setBytes:&p length:sizeof(p) atIndex:4];
             }
-            [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + 63u) / 64u, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + m3_bm - 1u) / m3_bm, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return true;
         }
@@ -902,6 +930,41 @@ static bool encode_quant_swiglu(EmlxLinear *linear, id<MTLComputeCommandEncoder>
         }
     }
 
+    // Hardware Metal 3.1+ simdgroup_matrix 16x64 Fused SwiGLU for pre-M5 Apple Silicon
+    // (M1-M4 without native NAX) and Metal 3.2 fallback when M >= 5.
+    if (!linear->has_native_nax && x_f16 != 0u && inputs >= 5u && rows >= 64u &&
+        cols >= 64u && (cols % 64u) == 0u) {
+        NSString *m3_sw = nil;
+        switch (fmt) {
+            case QuantFmtFp16:    m3_sw = @"quant_m3_swiglu_fp16_16x64"; break;
+            case QuantFmtBf16:    m3_sw = @"quant_m3_swiglu_bf16_16x64"; break;
+            case QuantFmtMxInt4:  m3_sw = @"quant_m3_swiglu_mxint4_16x64"; break;
+            case QuantFmtMxFp4:   m3_sw = @"quant_m3_swiglu_mxfp4_16x64"; break;
+            case QuantFmtNvFp4:   m3_sw = @"quant_m3_swiglu_nvfp4_16x64"; break;
+            case QuantFmtMxInt8:  m3_sw = @"quant_m3_swiglu_mxint8_16x64"; break;
+            case QuantFmtMxFp8:   m3_sw = @"quant_m3_swiglu_mxfp8_16x64"; break;
+            case QuantFmtNvFp8:   m3_sw = @"quant_m3_swiglu_nvfp8_16x64"; break;
+            case QuantFmtInt8Row: m3_sw = @"quant_m3_swiglu_int8_row_16x64"; break;
+            case QuantFmtInt4Row: m3_sw = @"quant_m3_swiglu_int4_row_16x64"; break;
+            default: break;
+        }
+        id<MTLComputePipelineState> p_m3 = m3_sw ? quant_get_pso(linear, m3_sw, 0, false) : nil;
+        if (p_m3) {
+            QuantMatParams p = {inputs, rows, cols, 1u, out_f16, 1u, ts_g, ts_u, 0u, 0.0f, 0u};
+            [enc setComputePipelineState:p_m3];
+            [enc setBuffer:x_buf offset:x_off atIndex:0];
+            [enc setBuffer:w_buf offset:wg_off atIndex:1];
+            [enc setBuffer:w_buf offset:(dense ? wg_off : wg_off + sc_rel) atIndex:2];
+            [enc setBuffer:w_buf offset:wu_off atIndex:3];
+            [enc setBuffer:w_buf offset:(dense ? wu_off : wu_off + sc_rel) atIndex:4];
+            [enc setBuffer:y_buf offset:y_off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + 15u) / 16u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return true;
+        }
+    }
+
     NSString *kname = nil;
     switch (fmt) {
         case QuantFmtFp16:    kname = @"quant_swiglu_fp16"; break;
@@ -1203,6 +1266,38 @@ bool emlx_quant_swiglu(void *linear_handle, uint32_t fmt, uint32_t rows, uint32_
                 [enc setBuffer:y_buf offset:0 atIndex:5];
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + BM - 1u) / BM, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                dispatched = true;
+            }
+        }
+        if (!dispatched && !linear->has_native_nax && io_f16 && inputs >= 5u && rows >= 64u &&
+            cols >= 64u && (cols % 64u) == 0u) {
+            NSString *m3_sw = nil;
+            switch (fmt) {
+                case QuantFmtFp16:    m3_sw = @"quant_m3_swiglu_fp16_16x64"; break;
+                case QuantFmtBf16:    m3_sw = @"quant_m3_swiglu_bf16_16x64"; break;
+                case QuantFmtMxInt4:  m3_sw = @"quant_m3_swiglu_mxint4_16x64"; break;
+                case QuantFmtMxFp4:   m3_sw = @"quant_m3_swiglu_mxfp4_16x64"; break;
+                case QuantFmtNvFp4:   m3_sw = @"quant_m3_swiglu_nvfp4_16x64"; break;
+                case QuantFmtMxInt8:  m3_sw = @"quant_m3_swiglu_mxint8_16x64"; break;
+                case QuantFmtMxFp8:   m3_sw = @"quant_m3_swiglu_mxfp8_16x64"; break;
+                case QuantFmtNvFp8:   m3_sw = @"quant_m3_swiglu_nvfp8_16x64"; break;
+                case QuantFmtInt8Row: m3_sw = @"quant_m3_swiglu_int8_row_16x64"; break;
+                case QuantFmtInt4Row: m3_sw = @"quant_m3_swiglu_int4_row_16x64"; break;
+                default: break;
+            }
+            id<MTLComputePipelineState> p_m3 = m3_sw ? quant_get_pso(linear, m3_sw, 0, false) : nil;
+            if (p_m3) {
+                QuantMatParams p = {inputs, rows, cols, 1u, 1u, 1u, ts_g, ts_u, 0u, 0.0f, 0u};
+                [enc setComputePipelineState:p_m3];
+                [enc setBuffer:x_buf offset:0 atIndex:0];
+                [enc setBuffer:wg_buf offset:0 atIndex:1];
+                [enc setBuffer:wg_buf offset:(dense ? 0 : sc_rel) atIndex:2];
+                [enc setBuffer:wu_buf offset:0 atIndex:3];
+                [enc setBuffer:wu_buf offset:(dense ? 0 : sc_rel) atIndex:4];
+                [enc setBuffer:y_buf offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + 15u) / 16u, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 dispatched = true;
             }
