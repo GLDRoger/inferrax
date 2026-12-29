@@ -3,6 +3,7 @@
 //! allocator overhead and metadata are outside that budget. No routing or prediction occurs.
 
 use crate::linear::{ExpertBuffer, FreeSlabSlices, Linear, Packed, Slab};
+use half::{bf16, f16};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -61,6 +62,8 @@ struct Job {
     bytes: usize,
     storage: Option<ExpertBuffer>,
     lane_bytes: usize,
+    /// Convert F16 scale/bias spans to BF16 in place after reading (2->2 bytes).
+    conv_f16: bool,
     result: mpsc::Sender<Loaded>,
 }
 
@@ -1028,6 +1031,7 @@ impl ExpertCache {
     /// Existing keys are immutable: repeated prefetches retain their original ranges.
     pub(crate) fn schedule(
         &mut self, key: &str, expert: usize, ranges: Vec<(usize, Range<usize>)>, gpu: Option<(&Linear, bool)>,
+        conv_f16: bool,
     ) -> Result<(), String> {
         if self.lookup(key, expert).is_some() {
             return Ok(());
@@ -1165,7 +1169,7 @@ impl ExpertCache {
                 (file, range, off)
             })
             .collect();
-        if self.sender.as_ref().unwrap().send(Job { ranges: placed, bytes, storage, lane_bytes, result }).is_err() {
+        if self.sender.as_ref().unwrap().send(Job { ranges: placed, bytes, storage, lane_bytes, conv_f16, result }).is_err() {
             self.remove(slot);
             return Err("expert reader stopped before scheduling".into());
         }
@@ -1274,7 +1278,7 @@ impl ExpertCache {
         self.reserved += bytes;
         *self.class_bytes.entry(bytes).or_insert(0) += bytes;
         self.append(slot);
-        if self.sender.as_ref().unwrap().send(Job { ranges, bytes, storage: Some(storage), lane_bytes: 0, result }).is_err() {
+        if self.sender.as_ref().unwrap().send(Job { ranges, bytes, storage: Some(storage), lane_bytes: 0, conv_f16: false, result }).is_err() {
             self.remove(slot);
             return Err("expert reader stopped before scheduling".into());
         }
@@ -1682,6 +1686,22 @@ fn read_job(files: &[File], job: &mut Job, shared: &Shared) -> Loaded {
             .map_err(|error| format!("read file {file} at {} ({len} bytes): {error}", range.start))?;
         shared.bytes_read.fetch_add(len, Ordering::Relaxed);
     }
+    if job.conv_f16 && job.ranges.len() == 3 {
+        // ranges = [(file, weights, w_off), (file, scales, s_off), (file, biases, b_off)].
+        // Convert F16 scale/bias spans to BF16 in place so GPU affine kernels decode BF16.
+        for &(_, ref range, dst_off) in &job.ranges[1..] {
+            let len = range.end - range.start;
+            let end = dst_off + len;
+            if end <= data.len() {
+                for i in (dst_off..end).step_by(2) {
+                    let v = f16::from_le_bytes([data[i], data[i + 1]]).to_f32();
+                    let b = bf16::from_f32(v).to_le_bytes();
+                    data[i] = b[0];
+                    data[i + 1] = b[1];
+                }
+            }
+        }
+    }
     if job.lane_bytes != 0 {
         if let Payload::Metal(buffer) = &mut payload { buffer.pack_lanes(job.lane_bytes); }
     }
@@ -1725,7 +1745,7 @@ mod tests {
 
     impl ExpertCache {
         fn prefetch(&mut self, key: &str, expert: usize, ranges: Vec<(usize, Range<usize>)>) -> Result<(), String> {
-            self.schedule(key, expert, ranges, None)
+            self.schedule(key, expert, ranges, None, false)
         }
     }
 
@@ -1813,7 +1833,7 @@ mod tests {
         let bytes: Vec<u8> = (0..weights + 2048).map(|i| (i * 43 + i / 7) as u8).collect();
         let mut cache = ExpertCache::new(vec![input(&bytes)], bytes.len()).unwrap();
         let ranges = vec![(0, 0..weights), (0, weights..weights + 1024), (0, weights + 1024..bytes.len())];
-        cache.schedule("p", 0, ranges, Some((&gpu, true))).unwrap();
+        cache.schedule("p", 0, ranges, Some((&gpu, true)), false).unwrap();
         let plane = cache.get("p", 0).unwrap().unwrap();
         assert!(plane.packed().is_some());
         // Native sequential uint4 layout preserves SafeTensors nibble order verbatim for
@@ -1833,7 +1853,7 @@ mod tests {
             let start = i * plane;
             let cuts = [start, start + 16384, start + 17408, start + plane];
             let ranges = cuts.windows(2).map(|pair| (0, pair[0]..pair[1])).collect();
-            cache.schedule("p", i, ranges, Some((&gpu, false))).unwrap();
+            cache.schedule("p", i, ranges, Some((&gpu, false)), false).unwrap();
             cache.get("p", i).unwrap().unwrap()
         };
         let held = load(0);
@@ -1862,7 +1882,7 @@ mod tests {
             let start = i * plane;
             let cuts = [start, start + 16384, start + 17408, start + plane];
             let ranges = cuts.windows(2).map(|pair| (0, pair[0]..pair[1])).collect();
-            cache.schedule("p", i, ranges, Some((&gpu, false))).unwrap();
+            cache.schedule("p", i, ranges, Some((&gpu, false)), false).unwrap();
             let got = cache.get("p", i).unwrap().unwrap();
             assert!(got.packed().is_some());
             assert_eq!(got.packed().unwrap().offset, i * plane);
@@ -2056,6 +2076,7 @@ mod tests {
                     e,
                     vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
                     Some((&gpu, false)),
+                    false,
                 )
                 .unwrap();
             assert!(cache.get("routed", e).unwrap().unwrap().packed().is_some());
@@ -2071,6 +2092,7 @@ mod tests {
                     e,
                     vec![(0, w_b.clone()), (0, s_b.clone())],
                     Some((&gpu, false)),
+                    false,
                 )
                 .unwrap();
             let p = cache.get("mtp", e).unwrap().unwrap();
@@ -2096,6 +2118,7 @@ mod tests {
                     e,
                     vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
                     Some((&gpu, false)),
+                    false,
                 )
                 .unwrap();
             let _ = cache.get("layers.0.switch_mlp.w1", e).unwrap().unwrap();
@@ -2123,6 +2146,7 @@ mod tests {
                     e,
                     vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
                     Some((&gpu, false)),
+                    false,
                 )
                 .unwrap();
             let _ = cache.get("layers.27.switch_mlp.w1", e).unwrap().unwrap();
@@ -2134,6 +2158,7 @@ mod tests {
                     e,
                     vec![(0, w_b.clone()), (0, s_b.clone())],
                     Some((&gpu, false)),
+                    false,
                 )
                 .unwrap();
             let p = cache.get("layers.27.switch_mlp.w2", e).unwrap().unwrap();
@@ -2157,9 +2182,9 @@ mod tests {
         let mut cache = ExpertCache::new(vec![file], 128 << 20).unwrap();
         cache.preflight_slab(&gpu).unwrap();
         let r40 = vec![(0, 0..(32 << 20)), (0, (32 << 20)..(36 << 20)), (0, (36 << 20)..(40 << 20))];
-        cache.schedule("layers.0.switch_mlp.w1", 0, r40.clone(), Some((&gpu, false))).unwrap();
+        cache.schedule("layers.0.switch_mlp.w1", 0, r40.clone(), Some((&gpu, false)), false).unwrap();
         let _ = cache.get("layers.0.switch_mlp.w1", 0).unwrap().unwrap();
-        cache.schedule("layers.1.switch_mlp.w1", 0, r40, Some((&gpu, false))).unwrap();
+        cache.schedule("layers.1.switch_mlp.w1", 0, r40, Some((&gpu, false)), false).unwrap();
         let _ = cache.get("layers.1.switch_mlp.w1", 0).unwrap().unwrap();
         assert_eq!(cache.slabs.len(), 2);
 
@@ -2208,6 +2233,7 @@ mod tests {
                     e,
                     vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
                     Some((&gpu, false)),
+                    false,
                 )
                 .unwrap();
             assert!(cache.get("routed.w1", e).unwrap().unwrap().packed().is_some());
@@ -2223,6 +2249,7 @@ mod tests {
                     e,
                     vec![(0, w_m.clone()), (0, s_m.clone())],
                     Some((&gpu, false)),
+                    false,
                 )
                 .unwrap();
             let p = cache.get("routed.mxfp4", e).unwrap().unwrap();

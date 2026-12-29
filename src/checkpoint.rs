@@ -62,6 +62,10 @@ struct AffineLayout {
     dtype: Dtype,
     scales: (usize, Range<usize>),
     biases: (usize, Range<usize>),
+    /// F16 scale/bias params converted to BF16 once at layout build
+    /// (8-bit MLX exports store them as F16; GPU affine kernels decode BF16).
+    conv_scales: Option<Box<[u8]>>,
+    conv_biases: Option<Box<[u8]>>,
 }
 
 /// KV cache storage precision for GQA / attention layers.
@@ -99,7 +103,7 @@ pub struct Checkpoint {
     // Zero-copy Metal wrappers around mmap'd shard ranges; declared BEFORE `shards`
     // so Rust's top-to-bottom drop order releases every MTLBuffer before munmap.
     mmap_metal: RefCell<HashMap<(usize, usize, usize), Packed>>,
-    shards: Vec<Mmap>,
+    shards: Vec<Shard>,
     sources: Vec<File>,
     shard_paths: Vec<Option<PathBuf>>,
     prefetched_pages: RefCell<Vec<Vec<u64>>>,
@@ -222,6 +226,213 @@ impl Prepared<'_> {
     }
 }
 
+/// Convert F16 affine scale/bias parameters to BF16 so CPU fast paths and GPU
+/// affine kernels decode a single BF16 convention without silent corruption.
+fn f16_params_to_bf16(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for c in bytes.chunks_exact(2) {
+        let v = f16::from_le_bytes([c[0], c[1]]).to_f32();
+        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
+/// Checkpoint byte storage: file-backed mmaps for shard files plus owned buffers
+/// synthesized by `apply_flat_layout_compat` for split-projection fusions.
+enum Shard {
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl Shard {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Shard::Mapped(m) => &m[..],
+            Shard::Owned(v) => v.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes().len()
+    }
+}
+
+/// Layout compatibility for Mistral Large 5 checkpoints exported with flat
+/// tensor names: aliases flat names to native loader keys and materializes
+/// fused projections (`wqkv_gate`, `qkv_proj`, `conv1d.weight`, `w_decay_beta.weight`)
+/// in the exact row order expected by the Metal kernels. No-op on native layouts.
+fn apply_flat_layout_compat(
+    entries: &mut Vec<Entry>,
+    entry_index: &mut HashMap<String, usize>,
+    entry_names: &mut Vec<String>,
+    shards: &mut Vec<Shard>,
+) -> Result<(), String> {
+    const L0_MARKER: &str = "language_model.model.layers.0.attn_read_logit";
+    const L0_NATIVE: &str = "language_model.model.layers.0.attention_wide_residual.read_logit";
+    if entry_index.contains_key(L0_NATIVE) || !entry_index.contains_key(L0_MARKER) {
+        return Ok(());
+    }
+    const P: &str = "language_model.model.layers.";
+    let mut layers: Vec<usize> = entry_names
+        .iter()
+        .filter_map(|n| n.strip_prefix(P))
+        .filter_map(|r| r.split_once('.'))
+        .filter_map(|(n, _)| n.parse::<usize>().ok())
+        .collect();
+    layers.sort_unstable();
+    layers.dedup();
+
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    for &i in &layers {
+        let b = format!("{P}{i}");
+        let a = format!("{b}.self_attn");
+        let m = format!("{b}.mlp");
+        for (suffix, flat) in [
+            ("attention_wide_residual.read_logit", "attn_read_logit"),
+            ("attention_wide_residual.write_logit", "attn_write_logit"),
+            ("attention_wide_residual.retention_logit", "attn_ret_logit"),
+            ("ffn_wide_residual.read_logit", "ffn_read_logit"),
+            ("ffn_wide_residual.write_logit", "ffn_write_logit"),
+            ("ffn_wide_residual.retention_logit", "ffn_ret_logit"),
+        ] {
+            aliases.push((format!("{b}.{suffix}"), format!("{b}.{flat}")));
+        }
+        aliases.extend([
+            (format!("{b}.input_layernorm.weight"), format!("{b}.input_layernorm_weight")),
+            (format!("{b}.post_attention_layernorm.weight"), format!("{b}.post_attention_layernorm_weight")),
+            (format!("{a}.o_norm.weight"), format!("{a}.o_norm_weight")),
+            (format!("{a}.o_proj.weight"), format!("{a}.wo.weight")),
+            (format!("{a}.o_proj.scales"), format!("{a}.wo.scales")),
+            (format!("{a}.o_proj.biases"), format!("{a}.wo.biases")),
+            (format!("{m}.shortcut_wide_residual.read_logit"), format!("{m}.shortcut_read_logit")),
+            (format!("{m}.shortcut_norm.weight"), format!("{m}.shortcut_norm_weight")),
+            (format!("{m}.routed_expert_norm.weight"), format!("{m}.routed_norm_weight")),
+            (format!("{m}.gate.weight"), format!("{m}.gate_weight")),
+            (format!("{m}.routed_expert_up_proj.weight"), format!("{m}.up_proj.weight")),
+            (format!("{m}.routed_expert_up_proj.scales"), format!("{m}.up_proj.scales")),
+            (format!("{m}.routed_expert_up_proj.biases"), format!("{m}.up_proj.biases")),
+            (format!("{m}.routed_expert_down_proj.weight"), format!("{m}.down_proj.weight")),
+            (format!("{m}.routed_expert_down_proj.scales"), format!("{m}.down_proj.scales")),
+            (format!("{m}.routed_expert_down_proj.biases"), format!("{m}.down_proj.biases")),
+            (format!("{m}.switch_mlp.w1.weight"), format!("{m}.experts_w1.weight")),
+            (format!("{m}.switch_mlp.w1.scales"), format!("{m}.experts_w1.scales")),
+            (format!("{m}.switch_mlp.w1.biases"), format!("{m}.experts_w1.biases")),
+            (format!("{m}.switch_mlp.w2.weight"), format!("{m}.experts_w2.weight")),
+            (format!("{m}.switch_mlp.w2.scales"), format!("{m}.experts_w2.scales")),
+            (format!("{m}.switch_mlp.w2.biases"), format!("{m}.experts_w2.biases")),
+            (format!("{m}.shared_experts.w1.weight"), format!("{m}.shared_w1.weight")),
+            (format!("{m}.shared_experts.w1.scales"), format!("{m}.shared_w1.scales")),
+            (format!("{m}.shared_experts.w1.biases"), format!("{m}.shared_w1.biases")),
+            (format!("{m}.shared_experts.w2.weight"), format!("{m}.shared_w2.weight")),
+            (format!("{m}.shared_experts.w2.scales"), format!("{m}.shared_w2.scales")),
+            (format!("{m}.shared_experts.w2.biases"), format!("{m}.shared_w2.biases")),
+            (format!("{a}.indexer.q_input_norm.weight"), format!("{a}.idx_q_norm_w")),
+            (format!("{a}.indexer.q_input_norm.bias"), format!("{a}.idx_q_norm_b")),
+            (format!("{a}.indexer.k_norm.weight"), format!("{a}.idx_k_norm_w")),
+            (format!("{a}.indexer.k_norm.bias"), format!("{a}.idx_k_norm_b")),
+            (format!("{a}.indexer.wq_b.weight"), format!("{a}.idx_wq_b.weight")),
+            (format!("{a}.indexer.wq_b.scales"), format!("{a}.idx_wq_b.scales")),
+            (format!("{a}.indexer.wq_b.biases"), format!("{a}.idx_wq_b.biases")),
+            (format!("{a}.indexer.wk.weight"), format!("{a}.idx_wk.weight")),
+            (format!("{a}.indexer.wk.scales"), format!("{a}.idx_wk.scales")),
+            (format!("{a}.indexer.wk.biases"), format!("{a}.idx_wk.biases")),
+            (format!("{a}.indexer.weights_proj.weight"), format!("{a}.idx_weights_proj.weight")),
+        ]);
+    }
+    aliases.extend([
+        ("language_model.model.norm.weight".to_string(), "language_model.norm_weight".to_string()),
+        (
+            "language_model.model.wide_residual_readout.read_logit".to_string(),
+            "language_model.wide_readout_logit".to_string(),
+        ),
+    ]);
+    for (native, flat) in aliases {
+        if let Some(&id) = entry_index.get(&flat) {
+            entry_index.entry(native).or_insert(id);
+        }
+    }
+
+    let mut fusions: Vec<(String, Vec<String>, bool)> = Vec::new();
+    for &i in &layers {
+        let b = format!("{P}{i}");
+        let a = format!("{b}.self_attn");
+        let linear = entry_index.contains_key(&format!("{a}.q_conv1d_weight"));
+        if linear {
+            for s in ["weight", "scales", "biases"] {
+                fusions.push((format!("{a}.wqkv_gate.{s}"), vec![
+                    format!("{a}.wq.{s}"),
+                    format!("{a}.wk.{s}"),
+                    format!("{a}.wv.{s}"),
+                    format!("{a}.wo_gate.{s}"),
+                ], false));
+            }
+            fusions.push((format!("{a}.conv1d.weight"), vec![
+                format!("{a}.q_conv1d_weight"),
+                format!("{a}.k_conv1d_weight"),
+                format!("{a}.v_conv1d_weight"),
+            ], true));
+            fusions.push((format!("{a}.w_decay_beta.weight"), vec![
+                format!("{a}.w_decay.weight"),
+                format!("{a}.w_beta.weight"),
+            ], false));
+        } else {
+            for s in ["weight", "scales", "biases"] {
+                fusions.push((format!("{a}.qkv_proj.{s}"), vec![
+                    format!("{a}.wq.{s}"),
+                    format!("{a}.wk.{s}"),
+                    format!("{a}.wv.{s}"),
+                ], false));
+            }
+        }
+    }
+    for (native, parts, conv3d) in fusions {
+        if entry_index.contains_key(&native) {
+            continue;
+        }
+        let Some(ids): Option<Vec<usize>> = parts.iter().map(|p| entry_index.get(p).copied()).collect() else {
+            continue;
+        };
+        let first = &entries[ids[0]];
+        let dtype = first.dtype;
+        let mut rows = 0usize;
+        let mut bytes = Vec::new();
+        let tail: Vec<usize> = first.shape[1..].to_vec();
+        for &id in &ids {
+            let e = &entries[id];
+            if e.dtype != dtype || e.shape[1..] != tail[..] {
+                return Err(format!("flat-layout fusion {native}: part dtype/shape mismatch"));
+            }
+            rows += e.shape[0];
+            bytes.extend_from_slice(&shards[e.shard].bytes()[e.range.clone()]);
+        }
+        let mut shape = vec![rows];
+        shape.extend(tail);
+        if conv3d {
+            shape.push(1);
+        }
+        let shard = shards.len();
+        let range = 0..bytes.len();
+        shards.push(Shard::Owned(bytes));
+        let id = entries.len();
+        entries.push(Entry {
+            shard,
+            range,
+            dtype,
+            shape,
+            rax_quant: None,
+            packed: OnceCell::new(),
+            quant_meta: OnceCell::new(),
+            native_quant: OnceCell::new(),
+            fractional_q4: OnceCell::new(),
+            affine: OnceCell::new(),
+            decoded: OnceCell::new(),
+        });
+        entry_names.push(native.clone());
+        entry_index.insert(native, id);
+    }
+    Ok(())
+}
+
 impl Checkpoint {
     /// Map a trusted local checkpoint. Does not execute checkpoint code.
     ///
@@ -297,7 +508,7 @@ impl Checkpoint {
                 entry_names.push(name);
                 entries.push(entry);
             }
-            shards.push(mmap);
+            shards.push(Shard::Mapped(mmap));
             sources.push(source);
             shard_paths.push(Some(path));
         }
@@ -352,7 +563,7 @@ impl Checkpoint {
                             entry_names.push(name);
                             entries.push(entry);
                         }
-                        shards.push(mmap);
+                        shards.push(Shard::Mapped(mmap));
                         sources.push(source);
                         shard_paths.push(Some(dspark_path));
                     }
@@ -373,6 +584,12 @@ impl Checkpoint {
             None => &[],
         }.iter().map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid eos_token_id"))
             .collect::<Result<Vec<_>, _>>()?;
+        apply_flat_layout_compat(
+            &mut entries,
+            &mut entry_index,
+            &mut entry_names,
+            &mut shards,
+        )?;
         let auto_mtp = config
             .get("mtp_config")
             .is_some_and(Value::is_object)
@@ -473,7 +690,7 @@ impl Checkpoint {
             lora_gpu: RefCell::new(None),
             resident_mtp_cache: RefCell::new(HashMap::new()),
             mmap_metal: RefCell::new(HashMap::new()),
-            shards: parts.shards,
+            shards: parts.shards.into_iter().map(Shard::Mapped).collect(),
             shard_paths: vec![None; parts.sources.len()],
             sources: parts.sources,
             prefetched_pages: RefCell::new(Vec::new()),
@@ -582,7 +799,8 @@ impl Checkpoint {
             let len = src.metadata().map_or(0, |md| md.len());
             field("shard", name.as_bytes());
             field("shard_len", &len.to_le_bytes());
-            if let Some(mmap) = self.shards.get(i) {
+            if let Some(shard) = self.shards.get(i) {
+                let mmap = shard.bytes();
                 if self.is_rax {
                     // Fixed 128-byte RAX header embeds header_sha256 and payload_sha256.
                     field("rax_hdr", &mmap[..mmap.len().min(128)]);
@@ -1087,7 +1305,10 @@ impl Checkpoint {
         unsafe extern "C" {
             fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
         }
-        for mmap in &self.shards {
+        for shard in &self.shards {
+            let Shard::Mapped(mmap) = shard else {
+                continue;
+            };
             if mmap.is_empty() {
                 continue;
             }
@@ -1117,7 +1338,7 @@ impl Checkpoint {
     }
 
     fn data(&self, t: &Entry) -> &[u8] {
-        &self.shards[t.shard][t.range.clone()]
+        &self.shards[t.shard].bytes()[t.range.clone()]
     }
 
     pub fn shape(&self, name: &str) -> Result<&[usize], String> {
@@ -1240,7 +1461,7 @@ impl Checkpoint {
         if let Some(buf) = self.mmap_metal.borrow().get(&key) {
             return Ok(Some((buf.handle.as_ptr(), buf.offset)));
         }
-        let slice = &self.shards[shard][range.clone()];
+        let slice = &self.shards[shard].bytes()[range.clone()];
         // SAFETY: `self.mmap_metal` exclusively owns `Packed` and is declared
         // strictly before `self.shards`, so every MTLBuffer is dropped before
         // `self.shards` unmaps. Returned raw pointers are only used while `&self`
@@ -1273,7 +1494,7 @@ impl Checkpoint {
             return Ok(None);
         }
         let aff = self.affine_layout(base, entry, entry.shape[1])?;
-        if aff.bits != 8 || aff.group != 64 || aff.dtype != Dtype::BF16 {
+        if aff.bits != 8 || aff.group != 64 || aff.dtype != Dtype::BF16 || aff.conv_scales.is_some() {
             return Ok(None);
         }
         let rows = entry.shape[0];
@@ -1311,7 +1532,7 @@ impl Checkpoint {
             return Err(format!("invalid matrix size for {base}: {:?}", t.shape));
         }
         let part = |shard: usize, range: &Range<usize>| {
-            let bytes = &self.shards[shard][range.clone()];
+            let bytes = &self.shards[shard].bytes()[range.clone()];
             let size = bytes.len() / count;
             &bytes[index * size..(index + 1) * size]
         };
@@ -1374,9 +1595,27 @@ impl Checkpoint {
             }
         };
         matrix.width = cols * 32 / layout.bits;
+        fn trim<'a>(conv: Option<&'a [u8]>, bytes: &'a [u8], count: usize, index: usize) -> &'a [u8] {
+            let src = conv.unwrap_or(bytes);
+            let size = src.len() / count;
+            &src[index * size..(index + 1) * size]
+        }
         matrix.affine = Some(Affine {
-            bits: layout.bits, group: layout.group, dtype: layout.dtype,
-            scales: part(layout.scales.0, &layout.scales.1), biases: part(layout.biases.0, &layout.biases.1),
+            bits: layout.bits,
+            group: layout.group,
+            dtype: layout.dtype,
+            scales: trim(
+                layout.conv_scales.as_deref(),
+                &self.shards[layout.scales.0].bytes()[layout.scales.1.clone()],
+                count,
+                index,
+            ),
+            biases: trim(
+                layout.conv_biases.as_deref(),
+                &self.shards[layout.biases.0].bytes()[layout.biases.1.clone()],
+                count,
+                index,
+            ),
         });
         Ok(matrix)
     }
@@ -1588,10 +1827,25 @@ impl Checkpoint {
         {
             return Err(format!("invalid scales/biases for {base}: expected {expected:?}, found {:?} and {:?}", scales.shape, biases.shape));
         }
-        Ok(AffineLayout {
-            bits, group, dtype: scales.dtype,
-            scales: (scales.shard, scales.range.clone()), biases: (biases.shard, biases.range.clone()),
-        })
+        let mut layout = AffineLayout {
+            bits,
+            group,
+            dtype: scales.dtype,
+            scales: (scales.shard, scales.range.clone()),
+            biases: (biases.shard, biases.range.clone()),
+            conv_scales: None,
+            conv_biases: None,
+        };
+        if layout.dtype == Dtype::F16 {
+            let sc = f16_params_to_bf16(&self.shards[layout.scales.0].bytes()[layout.scales.1.clone()]);
+            let bi = f16_params_to_bf16(&self.shards[layout.biases.0].bytes()[layout.biases.1.clone()]);
+            if !sc.is_empty() && sc.len() == layout.scales.1.len() && bi.len() == layout.biases.1.len() {
+                layout.conv_scales = Some(sc.into_boxed_slice());
+                layout.conv_biases = Some(bi.into_boxed_slice());
+                layout.dtype = Dtype::BF16;
+            }
+        }
+        Ok(layout)
     }
 
     fn row_matrix_into(&self, m: Matrix<'_>, base: &str, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
@@ -2290,7 +2544,8 @@ impl Checkpoint {
             add("scales", nq.scales.len())?;
         }
         let lanes = m.affine.is_some_and(|q| q.lane_packed(m.width));
-        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, lanes)))
+        let conv_f16 = self.entry(&format!("{base}.scales")).is_ok_and(|e| e.dtype == Dtype::F16);
+        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, lanes)), conv_f16)
     }
 
     /// Pin an active layer's expert key prefix against eviction while overlapping
@@ -3109,7 +3364,8 @@ impl Checkpoint {
             (w.shard, w.range.start + index * w_per..w.range.start + (index + 1) * w_per),
             (s.shard, s.range.start + index * s_per..s.range.start + (index + 1) * s_per),
         ];
-        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, false)))
+        let conv_f16 = self.entry(&format!("{base}.scales")).is_ok_and(|e| e.dtype == Dtype::F16);
+        cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, false)), conv_f16)
     }
 
     pub(crate) fn prefetch_mxfp4_experts_2(
@@ -3511,7 +3767,7 @@ impl Checkpoint {
     ) -> Result<(), String> {
         dst.fill(0);
         for (shard, range, dst_off) in layout.placed_ranges(index)? {
-            let src = &self.shards[shard][range];
+            let src = &self.shards[shard].bytes()[range];
             dst[dst_off..dst_off + src.len()].copy_from_slice(src);
         }
         Ok(())
@@ -3705,7 +3961,7 @@ impl Checkpoint {
                 let mut s_eff = jt.su.clone();
                 if let Some((cs_sh, cs_off, cs_len)) = jt.cs {
                     let start = cs_off as usize + index * cs_len;
-                    let raw = &self.shards[cs_sh][start..start + cs_len];
+                    let raw = &self.shards[cs_sh].bytes()[start..start + cs_len];
                     for (se, ch) in s_eff.iter_mut().zip(raw.chunks_exact(4)) {
                         *se *= f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                     }
@@ -3714,7 +3970,7 @@ impl Checkpoint {
                 if jt.n_out_eff > 0 {
                     let (oc_sh, oc_off, oc_len) = jt.ocol;
                     let start = oc_off as usize + index * oc_len;
-                    let raw = &self.shards[oc_sh][start..start + oc_len];
+                    let raw = &self.shards[oc_sh].bytes()[start..start + oc_len];
                     for (j, ch) in raw.chunks_exact(4).enumerate() {
                         let c = i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                         if c >= 0 {
@@ -3733,12 +3989,12 @@ impl Checkpoint {
                     so += pair[1];
                 }
                 let (pk_sh, pk_off, pk_len) = jt.packed;
-                let pk_raw = &self.shards[pk_sh][pk_off as usize + index * pk_len..pk_off as usize + (index + 1) * pk_len];
+                let pk_raw = &self.shards[pk_sh].bytes()[pk_off as usize + index * pk_len..pk_off as usize + (index + 1) * pk_len];
                 let (sc_sh, sc_off, sc_len) = jt.scale;
-                let sc_raw = &self.shards[sc_sh][sc_off as usize + index * sc_len..sc_off as usize + (index + 1) * sc_len];
+                let sc_raw = &self.shards[sc_sh].bytes()[sc_off as usize + index * sc_len..sc_off as usize + (index + 1) * sc_len];
                 let (wo_sh, wo_off, wo_len) = jt.wout;
                 let wo_raw = if !valid_oc.is_empty() {
-                    &self.shards[wo_sh][wo_off as usize + index * wo_len..wo_off as usize + (index + 1) * wo_len]
+                    &self.shards[wo_sh].bytes()[wo_off as usize + index * wo_len..wo_off as usize + (index + 1) * wo_len]
                 } else {
                     &[]
                 };
@@ -3813,9 +4069,9 @@ impl Checkpoint {
                     })
                     .collect();
                 let (pk_sh, pk_off, pk_len) = jh.packed;
-                let pk_raw = &self.shards[pk_sh][pk_off as usize + index * pk_len..pk_off as usize + (index + 1) * pk_len];
+                let pk_raw = &self.shards[pk_sh].bytes()[pk_off as usize + index * pk_len..pk_off as usize + (index + 1) * pk_len];
                 let (sc_sh, sc_off, sc_len) = jh.scales;
-                let sc_raw = &self.shards[sc_sh][sc_off as usize + index * sc_len..sc_off as usize + (index + 1) * sc_len];
+                let sc_raw = &self.shards[sc_sh].bytes()[sc_off as usize + index * sc_len..sc_off as usize + (index + 1) * sc_len];
                 let mask = (1u32 << jh.bits) - 1;
                 let row_bytes = jh.w_words * 4;
                 let mut out = vec![0.0f32; jh.rows];
@@ -4440,7 +4696,7 @@ mod tests {
         {
             let mut cache = ckpt.experts.as_ref().unwrap().borrow_mut();
             for id in 0..3 {
-                cache.schedule("older", id, vec![(0, 0..16 << 20)], None).unwrap();
+                cache.schedule("older", id, vec![(0, 0..16 << 20)], None, false).unwrap();
                 // A second use moves the plane to the protected segment.
                 cache.get("older", id).unwrap().unwrap();
                 cache.get("older", id).unwrap().unwrap();
@@ -4797,5 +5053,102 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&dir2).unwrap();
         std::fs::remove_dir_all(&vdir).unwrap();
+    }
+
+    #[test]
+    fn f16_affine_scales_and_biases_match_cpu_oracle() {
+        // 8-bit group-64 affine checkpoint with F16 scales/biases (2D projection + 3D stacked expert).
+        let rows = 8usize;
+        let cols = 64usize;
+        let n_exp = 2usize;
+        let mut data = Vec::new();
+        let mut hdr = serde_json::Map::new();
+        let mut add = |name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+            let s = data.len();
+            data.extend_from_slice(bytes);
+            hdr.insert(name.into(), json!({"dtype": dtype, "shape": shape, "data_offsets": [s, data.len()]}));
+        };
+        let codes2d: Vec<u8> = (0..rows * cols).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let scales2d_f32: Vec<f32> = (0..rows).map(|r| 0.015 * (r as f32 + 1.0)).collect();
+        let biases2d_f32: Vec<f32> = (0..rows).map(|r| -0.75 + 0.2 * r as f32).collect();
+        let to_f16 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|&x| f16::from_f32(x).to_le_bytes()).collect() };
+        add("proj.weight", "U32", &[rows, cols / 4], &codes2d);
+        add("proj.scales", "F16", &[rows, 1], &to_f16(&scales2d_f32));
+        add("proj.biases", "F16", &[rows, 1], &to_f16(&biases2d_f32));
+
+        let codes3d: Vec<u8> = (0..n_exp * rows * cols).map(|i| ((i * 53 + 7) % 256) as u8).collect();
+        let scales3d_f32: Vec<f32> = (0..n_exp * rows).map(|i| 0.012 * ((i % 7) as f32 + 1.0)).collect();
+        let biases3d_f32: Vec<f32> = (0..n_exp * rows).map(|i| -0.5 + 0.1 * (i % 9) as f32).collect();
+        add("sw.weight", "U32", &[n_exp, rows, cols / 4], &codes3d);
+        add("sw.scales", "F16", &[n_exp, rows, 1], &to_f16(&scales3d_f32));
+        add("sw.biases", "F16", &[n_exp, rows, 1], &to_f16(&biases3d_f32));
+
+        let cfg = json!({"quantization": {"bits": 8, "group_size": 64, "mode": "affine"}});
+        let (dir, mut ckpt) = make_temp_ckpt(cfg, serde_json::Value::Object(hdr), &data);
+        ckpt.set_shared_cache_bytes(16 << 20);
+        ckpt.set_expert_cache_bytes(16 << 20).unwrap();
+
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) - 31.5) * 0.03).collect();
+        let got2d = ckpt.project_many(&[("proj", None, x.as_slice())]).unwrap().remove(0);
+        for r in 0..rows {
+            let sc = bf16::from_f32(f16::from_f32(scales2d_f32[r]).to_f32()).to_f32();
+            let bi = bf16::from_f32(f16::from_f32(biases2d_f32[r]).to_f32()).to_f32();
+            let want: f32 = (0..cols).map(|c| (codes2d[r * cols + c] as f32 * sc + bi) * x[c]).sum();
+            assert!((got2d[r] - want).abs() < 1e-3, "2D F16-param row {r}: got={} want={want}", got2d[r]);
+        }
+        // F16-param 2D tensor must NOT be zero-copy aliased as raw BF16 via q8_affine_mmap_ptrs.
+        assert!(ckpt.q8_affine_mmap_ptrs("proj").unwrap().is_none());
+
+        for ei in 0..n_exp {
+            let got3d = ckpt.expert("sw", ei, &x).unwrap();
+            for r in 0..rows {
+                let sc = bf16::from_f32(f16::from_f32(scales3d_f32[ei * rows + r]).to_f32()).to_f32();
+                let bi = bf16::from_f32(f16::from_f32(biases3d_f32[ei * rows + r]).to_f32()).to_f32();
+                let base = (ei * rows + r) * cols;
+                let want: f32 = (0..cols).map(|c| (codes3d[base + c] as f32 * sc + bi) * x[c]).sum();
+                assert!((got3d[r] - want).abs() < 1e-3, "3D F16-param e={ei} r={r}: got={} want={want}", got3d[r]);
+            }
+        }
+        drop(ckpt);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flat_mistral5_layout_compat_aliases_and_fuses_split_projections() {
+        let mut data = Vec::new();
+        let mut hdr = serde_json::Map::new();
+        let mut add_f32 = |name: &str, shape: &[usize], vals: &[f32]| {
+            let s = data.len();
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            hdr.insert(name.into(), json!({"dtype": "F32", "shape": shape, "data_offsets": [s, data.len()]}));
+        };
+        let b = "language_model.model.layers.0";
+        let a = format!("{b}.self_attn");
+        add_f32(&format!("{b}.attn_read_logit"), &[3], &[1.0, 2.0, 3.0]);
+        add_f32(&format!("{a}.q_conv1d_weight"), &[2, 4], &[1.0; 8]);
+        add_f32(&format!("{a}.k_conv1d_weight"), &[2, 4], &[2.0; 8]);
+        add_f32(&format!("{a}.v_conv1d_weight"), &[2, 4], &[3.0; 8]);
+        add_f32(&format!("{a}.w_decay.weight"), &[2, 4], &[4.0; 8]);
+        add_f32(&format!("{a}.w_beta.weight"), &[2, 4], &[5.0; 8]);
+        add_f32("language_model.norm_weight", &[4], &[6.0; 4]);
+
+        let (dir, ckpt) = make_temp_ckpt(json!({}), serde_json::Value::Object(hdr), &data);
+        assert_eq!(ckpt.values(&format!("{b}.attention_wide_residual.read_logit")).unwrap(), vec![1.0, 2.0, 3.0]);
+        assert_eq!(ckpt.values("language_model.model.norm.weight").unwrap(), vec![6.0; 4]);
+        assert_eq!(ckpt.shape(&format!("{a}.conv1d.weight")).unwrap(), &[6, 4, 1]);
+        let conv = ckpt.values(&format!("{a}.conv1d.weight")).unwrap();
+        assert_eq!(&conv[..8], &[1.0; 8]);
+        assert_eq!(&conv[8..16], &[2.0; 8]);
+        assert_eq!(&conv[16..24], &[3.0; 8]);
+        assert_eq!(ckpt.shape(&format!("{a}.w_decay_beta.weight")).unwrap(), &[4, 4]);
+        let db = ckpt.values(&format!("{a}.w_decay_beta.weight")).unwrap();
+        assert_eq!(&db[..8], &[4.0; 8]);
+        assert_eq!(&db[8..16], &[5.0; 8]);
+        // Owned fused shards must not crash release_file_cache().
+        ckpt.release_file_cache();
+        drop(ckpt);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

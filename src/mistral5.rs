@@ -1182,7 +1182,10 @@ impl GpuMtp {
         if idx_cfg_ok {
             let ibase = format!("{attn}.indexer");
             let wq = check_q8_packed(c, &format!("{ibase}.wq_b"))?;
-            let wk = check_bf16_packed(c, &format!("{ibase}.wk"))?;
+            let wk = match check_bf16_packed(c, &format!("{ibase}.wk"))? {
+                Some(v) => Some(v),
+                None => check_q8_packed(c, &format!("{ibase}.wk"))?,
+            };
             let wp = check_bf16_packed(c, &format!("{ibase}.weights_proj"))?;
             if let (Some(wq), Some(wk), Some(wp)) = (wq, wk, wp) {
                 idx_qnorm_w_off = push_aux(&mut aux, c, &format!("{ibase}.q_input_norm.weight"), cfg.hidden)?;
@@ -1376,7 +1379,10 @@ impl GpuMistral5 {
                 if idx_cfg_ok {
                     let ibase = format!("{attn}.indexer");
                     let wq = check_q8_packed(c, &format!("{ibase}.wq_b"))?;
-                    let wk = check_bf16_packed(c, &format!("{ibase}.wk"))?;
+                    let wk = match check_bf16_packed(c, &format!("{ibase}.wk"))? {
+                        Some(v) => Some(v),
+                        None => check_q8_packed(c, &format!("{ibase}.wk"))?,
+                    };
                     let wp = check_bf16_packed(c, &format!("{ibase}.weights_proj"))?;
                     if let (Some(wq), Some(wk), Some(wp)) = (wq, wk, wp) {
                         idx_qnorm_w_off = push_aux(&mut aux, c, &format!("{ibase}.q_input_norm.weight"), cfg.hidden)?;
