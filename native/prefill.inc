@@ -6,6 +6,10 @@ typedef struct {
     uint32_t m, rows, cols, mode;
 } PrefillGemmParams;
 
+// Metal's uint3 has the size of uint4. setBytes copies sizeof(value),
+// including the otherwise unused fourth lane.
+typedef uint32_t PrefillUint3[4];
+
 typedef struct {
     uint64_t w_addr, sc_addr, bi_addr, y_addr;
     uint32_t rows, tile_start, tile_end, pad;
@@ -1325,7 +1329,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
                 // DeltaNet conv -> prepare -> update -> gate
                 uint32_t qk_read = qk_slot & 1u;
                 uint32_t qk_write = qk_read ^ 1u;
-                uint32_t conv_win[3] = {m, qk_read, qk_write};
+                PrefillUint3 conv_win = {m, qk_read, qk_write, 0u};
                 uint32_t qkv_ch = 2u * s.nk * s.dk + s.heads * s.dv;
                 id<MTLBuffer> qkv_conv_buf = a->qkv;
                 bool use_par_conv = (s.conv == 4u && m >= 16u && qkv_ch <= 4u * width &&
@@ -2171,7 +2175,7 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
             if (is_conc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if (sum_slots == 0 && !ranked_mode) {
                 // Degenerate empty-routed fallback: scale accum in-place.
-                uint32_t sp[3] = {(uint32_t)P, width, 0u};
+                PrefillUint3 sp = {(uint32_t)P, width, 0u, 0u};
                 [enc setComputePipelineState:a->pso_scale_init];
                 [enc setBuffer:a->accum offset:0 atIndex:0];
                 [enc setBuffer:a->accum offset:0 atIndex:1];
@@ -2182,7 +2186,7 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
             }
             MSP_MARK(0);
         } else if ((desc->flags & 1u) && shared_overlapped && sum_slots == 0 && !ranked_mode) {
-            uint32_t sp[3] = {(uint32_t)P, width, 0u};
+            PrefillUint3 sp = {(uint32_t)P, width, 0u, 0u};
             [enc setComputePipelineState:a->pso_scale_init];
             [enc setBuffer:a->accum offset:0 atIndex:0];
             [enc setBuffer:a->accum offset:0 atIndex:1];
