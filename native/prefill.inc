@@ -31,11 +31,6 @@ typedef struct {
 } PrefillGqaParams;
 
 typedef struct {
-    uint32_t width, inject;
-    float eps;
-} PrefillHcShape;
-
-typedef struct {
     uint32_t width, kernel_size, dilation, ring_cap, base_pos, span, first;
     float eps;
 } PrefillPleShape;
@@ -1210,7 +1205,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             bool hc0_needs_f32 = !hc0_fuse_pso ||
                 !prefill_proj_uses_half(&desc->hc_attn[0]) ||
                 !prefill_proj_uses_half(&desc->hc_attn[2]);
-            PrefillHcShape hc0 = {(uint32_t)width, hc0_needs_f32 ? 0u : 2u, desc->eps};
+            HcShape hc0 = {(uint32_t)width, hc0_needs_f32 ? 0u : 2u, desc->eps, 0u};
             [enc setComputePipelineState:a->pso_hc_norm_2048];
             [enc setBytes:&hc0 length:sizeof(hc0) atIndex:0];
             [enc setBuffer:a->res_all offset:res_off atIndex:1];
@@ -1756,7 +1751,7 @@ bool emlx_prefill_layer_pre_moe(void *handle, const PrefillPreMoeDesc *desc,
             bool hc1_needs_f32 = !hc1_fuse_pso ||
                 !prefill_proj_uses_half(&desc->hc_mlp[0]) ||
                 !prefill_proj_uses_half(&desc->hc_mlp[2]);
-            PrefillHcShape hc1 = {(uint32_t)width, hc1_needs_f32 ? 1u : 3u, desc->eps};
+            HcShape hc1 = {(uint32_t)width, hc1_needs_f32 ? 1u : 3u, desc->eps, 0u};
             [enc setComputePipelineState:a->pso_hc_norm_2048];
             [enc setBytes:&hc1 length:sizeof(hc1) atIndex:0];
             [enc setBuffer:a->res_all offset:res_off atIndex:1];
@@ -2481,7 +2476,7 @@ bool emlx_prefill_finish(void *handle, const PrefillFinalDesc *desc, float *out_
         for (uint32_t rel = 0; rel < desc->count; rel += fin_slab) {
             uint32_t m = MIN(fin_slab, desc->count - rel);
             size_t res_off = (size_t)(desc->start_tok + rel) * ch * sizeof(float);
-            PrefillHcShape hc = {(uint32_t)width, 0u, desc->eps};
+            HcShape hc = {(uint32_t)width, 0u, desc->eps, 0u};
             [enc setComputePipelineState:a->pso_hc_norm_2048];
             [enc setBytes:&hc length:sizeof(hc) atIndex:0];
             [enc setBuffer:a->res_all offset:res_off atIndex:1];
